@@ -7,9 +7,15 @@ echo "    DỪNG HỆ THỐNG VNPT EDGE CSI & GIẢI PHÓNG TÀI NGUYÊN   "
 echo "=========================================================="
 
 # 1. Dừng các dịch vụ OpenWrt procd cũ để tránh procd tự hồi sinh
-for svc in edge_csi wake_8082 wake-8082-v7-bundle wake-score; do
-    [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop 2>/dev/null || true
-done
+if [ "${EDGE_CSI_STOPPING:-0}" != "1" ]; then
+    for svc in edge_csi wake_8082 wake-8082-v7-bundle wake-score; do
+        [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop 2>/dev/null || true
+    done
+else
+    for svc in wake_8082 wake-8082-v7-bundle wake-score; do
+        [ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" stop 2>/dev/null || true
+    done
+fi
 
 # 2. Dừng supervisor giám sát cổng 8082 nếu có
 if [ -f /tmp/wake_8082_supervisor.pid ]; then

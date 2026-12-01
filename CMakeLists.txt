@@ -65,7 +65,7 @@ add_custom_command(TARGET edge_csi_daemon POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/start_all.sh" "${CMAKE_BINARY_DIR}/start_all.sh"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/stop_all.sh" "${CMAKE_BINARY_DIR}/stop_all.sh"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/capture_wake.sh" "${CMAKE_BINARY_DIR}/capture_wake.sh"
-    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/edge_csi.init" "${CMAKE_BINARY_DIR}/edge_csi"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/edge_csi" "${CMAKE_BINARY_DIR}/edge_csi"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/score.html" "${CMAKE_BINARY_DIR}/score.html"
     COMMENT ">>> Da dong bo cac script .sh, edge_csi, models va web vao: ${CMAKE_BINARY_DIR}"
 )
@@ -108,7 +108,7 @@ if(NOT "${_BUILD_DIR_NAME}" STREQUAL "build_demo")
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/start_all.sh" "${PACKAGE_DIR}/start_all.sh"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/stop_all.sh" "${PACKAGE_DIR}/stop_all.sh"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/capture_wake.sh" "${PACKAGE_DIR}/capture_wake.sh"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/edge_csi.init" "${PACKAGE_DIR}/edge_csi"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/edge_csi" "${PACKAGE_DIR}/edge_csi"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/score.html" "${PACKAGE_DIR}/score.html"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/gioithieu.html" "${PACKAGE_DIR}/gioithieu.html"
         COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/qrcode.min.js" "${PACKAGE_DIR}/qrcode.min.js"

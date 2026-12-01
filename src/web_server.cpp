@@ -7,6 +7,7 @@
 #include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -16,7 +17,32 @@
 #include <sstream>
 
 namespace {
-constexpr size_t kMaximumClientWorkers = 16;
+constexpr size_t kMaximumClientWorkers = 64;
+
+bool isSocketClosed(int fd) {
+    if (fd < 0) return true;
+    pollfd pfd{};
+    pfd.fd = fd;
+    pfd.events = POLLIN | POLLHUP | POLLERR;
+    const int ret = poll(&pfd, 1, 0);
+    if (ret > 0) {
+        if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) {
+            return true;
+        }
+        if (pfd.revents & POLLIN) {
+            char peek_buf;
+            const ssize_t n = recv(fd, &peek_buf, 1, MSG_PEEK | MSG_DONTWAIT);
+            if (n == 0) {
+                // EOF: Client đã chủ động ngắt/đóng kết nối TCP (FIN)
+                return true;
+            }
+            if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
 
 bool equalsIgnoreCase(const std::string &a, const std::string &b) {
     if (a.size() != b.size()) return false;
@@ -93,7 +119,8 @@ int createListener(int port, int backlog) {
 
 std::string httpResponse(const std::string &status,
                          const std::string &content_type,
-                         const std::string &body) {
+                         const std::string &body,
+                         const std::string &cache_control = "no-store") {
     return "HTTP/1.1 " + status +
            "\r\n"
            "Content-Type: " +
@@ -105,7 +132,7 @@ std::string httpResponse(const std::string &status,
            "Access-Control-Allow-Origin: *\r\n"
            "Access-Control-Allow-Methods: GET, POST, OPTIONS, PUT, DELETE\r\n"
            "Access-Control-Allow-Headers: Content-Type, Authorization, X-Requested-With, X-Wake-Token\r\n"
-           "Cache-Control: no-store\r\n"
+           "Cache-Control: " + cache_control + "\r\n"
            "Connection: close\r\n\r\n" +
            body;
 }
@@ -124,7 +151,7 @@ bool WebServer::start() {
     if (is_running_)
         return true;
 
-    const int web_socket = createListener(web_port_, 16);
+    const int web_socket = createListener(web_port_, 64);
     if (web_socket < 0) {
         std::cerr << "[Web] Cannot listen on port " << web_port_ << ": "
                   << std::strerror(errno) << '\n';
@@ -371,7 +398,7 @@ void WebServer::runIngestServer() {
 
 void WebServer::startClientWorker(int client_fd, bool web_client) {
     if (web_client) {
-        struct timeval tv{3, 0};
+        struct timeval tv{2, 0};
         setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
     }
@@ -656,7 +683,11 @@ void WebServer::handleWebClient(int client_fd) {
                              "Web asset not found"));
         return;
     }
-    sendAll(client_fd, httpResponse("200 OK", content_type, body));
+    const std::string cache_control =
+        (path == "/" || path == "/index.html" || path == "/gioithieu" || path == "/gioithieu.html")
+            ? "no-cache"
+            : "public, max-age=60";
+    sendAll(client_fd, httpResponse("200 OK", content_type, body, cache_control));
 }
 
 void WebServer::handleProberApi(int client_fd, const std::string &method,
@@ -1448,15 +1479,22 @@ void WebServer::handleEventStream(int client_fd) {
     constexpr int64_t kPaceMs = 20; // ~50 FPS (20ms) - nhịp mượt mà, triệt tiêu nghẽn socket TCP và quá tải JSON parse
     uint64_t last_sequence = 0;
     auto last_send_time = std::chrono::steady_clock::now();
+    auto last_keepalive_time = std::chrono::steady_clock::now();
 
     while (is_running_) {
+        // Kiểm tra nhanh xem client có đóng kết nối (reload/đóng tab) hay không
+        if (isSocketClosed(client_fd)) {
+            break;
+        }
+
         CSIData frame;
         uint64_t current_sequence = 0;
         bool has_frame = false;
         {
             std::unique_lock<std::mutex> lock(data_mutex_);
+            // Chờ khung dữ liệu mới trong lát cắt ngắn (200ms) để phát hiện ngắt kết nối tức thì khi refresh
             data_changed_.wait_for(
-                lock, std::chrono::seconds(15), [this, last_sequence] {
+                lock, std::chrono::milliseconds(200), [this, last_sequence] {
                     return !is_running_ || sequence_ != last_sequence;
                 });
             if (!is_running_)
@@ -1465,6 +1503,11 @@ void WebServer::handleEventStream(int client_fd) {
             current_sequence = sequence_;
             if (has_frame)
                 frame = latest_frame_;
+        }
+
+        // Kiểm tra lại sau khi thức dậy từ wait_for
+        if (isSocketClosed(client_fd)) {
+            break;
         }
 
         if (has_frame && current_sequence != last_sequence) {
@@ -1489,6 +1532,7 @@ void WebServer::handleEventStream(int client_fd) {
 
             last_send_time = std::chrono::steady_clock::now();
             last_sequence = current_sequence;
+            last_keepalive_time = last_send_time;
             const std::string event =
                 "id: " + std::to_string(current_sequence) +
                 "\n"
@@ -1497,8 +1541,13 @@ void WebServer::handleEventStream(int client_fd) {
                 frame.toJson(false, false) + "\n\n";
             if (!sendAll(client_fd, event))
                 break;
-        } else if (!sendAll(client_fd, ": keep-alive\n\n")) {
-            break;
+        } else {
+            const auto now = std::chrono::steady_clock::now();
+            if (std::chrono::duration_cast<std::chrono::seconds>(now - last_keepalive_time).count() >= 10) {
+                if (!sendAll(client_fd, ": keep-alive\n\n"))
+                    break;
+                last_keepalive_time = now;
+            }
         }
     }
 

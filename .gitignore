@@ -116,3 +116,11 @@ Thumbs.db
 __pycache__/
 *.pyc
 
+# Office Temporary Lock Files
+~$*
+
+# Local AI Agent Skills, Rules & Scratch
+.agents/
+AGENTS.md
+scratch/
+

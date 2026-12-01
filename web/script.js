@@ -1800,12 +1800,27 @@ function acceptFrame(frame) {
     scheduleRender();
 }
 
+let csiEventSource = null;
+
+function cleanupStream() {
+    if (csiEventSource) {
+        try {
+            csiEventSource.close();
+        } catch (_) {}
+        csiEventSource = null;
+    }
+}
+window.addEventListener('beforeunload', cleanupStream);
+window.addEventListener('pagehide', cleanupStream);
+
 function connectStream() {
     if (!('EventSource' in window)) {
         setStatus('offline', 'Browser does not support EventSource');
         return;
     }
+    cleanupStream();
     const source = new EventSource('/events');
+    csiEventSource = source;
     let consecutiveJsonErrors = 0;
     source.addEventListener('csi', event => {
         let frame = null;
