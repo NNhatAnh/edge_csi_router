@@ -118,9 +118,14 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
          << ",\"nss\":" << static_cast<unsigned int>(nss)
          << ",\"channel_bw_code\":" << static_cast<unsigned int>(channel_bw)
          << ",\"packet_bw_code\":" << static_cast<unsigned int>(packet_bw)
+         << ",\"subband_mask\":" << static_cast<unsigned int>(subband_mask)
+         << ",\"is_partial_bw\":" << (is_partial_bw ? "true" : "false")
          << ",\"tones_per_chain\":" << tonesPerChain()
          << ",\"subcarriers_count\":" << tonesPerChain() * chains.size()
          << ",\"motion_score\":" << safeFloat(motion_score)
+         << ",\"doppler_score\":" << safeFloat(doppler_score)
+         << ",\"doppler_hz\":" << safeFloat(doppler_hz)
+         << ",\"doppler_velocity_mps\":" << safeFloat(doppler_velocity_mps)
          << ",\"motion_ready\":" << (motion_ready ? "true" : "false")
          << ",\"motion_window_samples\":" << motion_window_samples
          << ",\"motion_calibrated\":" << (motion_calibrated ? "true" : "false")
@@ -133,6 +138,8 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
          << ",\"breath_bpm\":" << safeFloat(breath_bpm)
          << ",\"breath_wave\":" << safeFloat(breath_wave)
          << ",\"breath_quality\":" << safeFloat(breath_quality)
+         << ",\"breath_bnr\":" << safeFloat(breath_bnr)
+         << ",\"breath_mod_power\":" << safeFloat(breath_mod_power)
          << ",\"breath_phase_span\":" << safeFloat(breath_phase_span)
          << ",\"breath_asymmetry\":" << safeFloat(breath_asymmetry)
          << ",\"breath_rrv\":" << safeFloat(breath_rrv)
@@ -141,6 +148,8 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
          << ",\"is_human_presence\":" << (is_human_presence ? "true" : "false")
          << ",\"is_sleeping\":" << (is_sleeping ? "true" : "false")
          << ",\"presence_status\":\"" << escapeJsonString(presence_status) << "\""
+         << ",\"sensing_regime\":\"" << escapeJsonString(sensing_regime) << "\""
+         << ",\"macro_activity\":\"" << escapeJsonString(macro_activity) << "\""
          << ",\"wave_detected\":" << (wave_detected ? "true" : "false")
          << ",\"wave_confidence\":" << safeFloat(wave_confidence)
          << ",\"wave_status\":\"" << escapeJsonString(wave_status) << "\""
@@ -326,9 +335,20 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
     frame.nss = cfr_header[19];
     frame.channel_bw = cfr_header[20];
     frame.packet_bw = cfr_header[21];
+    frame.subband_mask = readU16(cfr_header + 54);
+    frame.is_partial_bw = false;
 
+    bool has_low_subband_snr = false;
     if (metadata_size >= 70) {
         const uint8_t *meta = record + kRelayHeaderSize;
+        if (frame.channel_bw == 2) {
+            for (size_t sb = 0; sb < 4; ++sb) {
+                if (meta[14 + sb] < 18) {
+                    has_low_subband_snr = true;
+                    break;
+                }
+            }
+        }
         const uint32_t cr7 = readU32(meta + 42);
         if ((cr7 >> 24) == 0xC0) {
             const uint8_t raw_rssi = cr7 & 0xFF;
@@ -388,5 +408,56 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
             chain.phases[tone] = std::atan2(f_q, f_i);
         }
     }
+
+    // Kiểm tra gói khuyết subband 20/40 MHz bị đệm giả đủ 212 tone (gây gai đột biến)
+    if (frame.channel_bw == 2 && raw_tones >= 16) {
+        if ((frame.subband_mask & 0x0F) != 0x0F || has_low_subband_snr) {
+            frame.is_partial_bw = true;
+        } else if (!frame.chains.empty()) {
+            const auto &amps0 = frame.chains[0].amplitudes;
+            const size_t q_sz = raw_tones / 4;
+            float q_means[4]{};
+            float max_q = 0.0f;
+            for (size_t q = 0; q < 4; ++q) {
+                const size_t s = q * q_sz;
+                const size_t e = (q == 3) ? raw_tones : ((q + 1) * q_sz);
+                float sum = 0.0f;
+                for (size_t i = s; i < e; ++i)
+                    sum += amps0[i];
+                q_means[q] = (e > s) ? (sum / static_cast<float>(e - s)) : 0.0f;
+                max_q = std::max(max_q, q_means[q]);
+            }
+            if (max_q > 1.0f) {
+                for (size_t q = 0; q < 4; ++q) {
+                    if (q_means[q] < 0.15f * max_q) {
+                        frame.is_partial_bw = true;
+                        break;
+                    }
+                }
+            }
+        }
+    } else if (frame.channel_bw == 1 && raw_tones >= 8) {
+        const uint16_t m2 = frame.subband_mask & 0x0F;
+        int active_bits = 0;
+        for (int b = 0; b < 4; ++b)
+            active_bits += (m2 >> b) & 1;
+        if (active_bits < 2) {
+            frame.is_partial_bw = true;
+        } else if (!frame.chains.empty()) {
+            const auto &amps0 = frame.chains[0].amplitudes;
+            const size_t half = raw_tones / 2;
+            float h0 = 0.0f, h1 = 0.0f;
+            for (size_t i = 0; i < half; ++i)
+                h0 += amps0[i];
+            for (size_t i = half; i < raw_tones; ++i)
+                h1 += amps0[i];
+            h0 /= static_cast<float>(half);
+            h1 /= static_cast<float>(raw_tones - half);
+            const float max_h = std::max(h0, h1);
+            if (max_h > 1.0f && std::min(h0, h1) < 0.15f * max_h)
+                frame.is_partial_bw = true;
+        }
+    }
+
     return true;
 }

@@ -35,7 +35,15 @@ const i18n = {
         env_nlos: 'Nhiều vật cản',
         path_loss_n: 'Hệ số n:',
         btn_calibrate: 'Hiệu chuẩn',
-        metric_presence: 'NHẬN DIỆN HIỆN DIỆN',
+        metric_presence: 'HIỆN DIỆN & HOẠT ĐỘNG',
+        opt_empty_room: 'Phòng trống',
+        opt_human_present: 'Có người',
+        opt_human_moving: 'Có di chuyển',
+        regime_micro: 'VI MÔ · FARSENSE',
+        regime_macro: 'VĨ MÔ · DOPPLER',
+        regime_calib: 'ĐANG HIỆU CHUẨN',
+        chart_tab_motion: 'Motion Score',
+        chart_tab_breath: 'Sóng FarSense',
         metric_wave: 'CỬ CHỈ VẪY TAY',
         wave_idle: 'KHÔNG CÓ',
         wave_detected: 'PHÁT HIỆN',
@@ -61,7 +69,7 @@ const i18n = {
         ctx_bw: 'Mã băng thông kênh',
         note_eyebrow: 'GHI CHÚ TÍN HIỆU',
         note_title: 'Đọc dữ liệu chính xác',
-        note_p1: 'Motion score là 1 trừ tương quan Pearson giữa vector biên độ hai frame, làm mượt bằng median 30 mẫu. Nền chỉ được hiệu chuẩn sau 40 score ổn định liên tiếp (≤ 0,40; độ lệch chuẩn ≤ 0,035). Bấm “Hiệu chuẩn lại” để xóa baseline và bắt đầu lấy nền mới.',
+        note_p1: 'Motion score dùng bộ lọc trung vị 21 frame (triệt tiêu gai đơn lẻ & gói khuyết subband) kết hợp năng lượng sê dịch Doppler (4–38 Hz) trên tích liên hợp chuẩn hóa RMS. Khi tín hiệu dịu, giữ nguyên tín hiệu gốc CSI Ratio đa cặp độc lập + Hampel/Detrend + FarSense BNR để đo nhịp thở.',
         note_p2: 'Biên độ là giá trị I/Q thô, chưa quy đổi sang dBm. Tính năng Active Probing duy trì xung nhịp liên tục 20-50 Hz kể cả khi người dùng không dùng mạng.',
         footer_title: 'EDGE CSI DASHBOARD',
         footer_right: 'DỮ LIỆU XỬ LÝ TRỰC TIẾP TRÊN ROUTER',
@@ -210,7 +218,15 @@ const i18n = {
         env_nlos: 'Dense NLoS',
         path_loss_n: 'Exponent n:',
         btn_calibrate: 'Calibrate',
-        metric_presence: 'PRESENCE DETECTION',
+        metric_presence: 'PRESENCE & ACTIVITY',
+        opt_empty_room: 'Empty room',
+        opt_human_present: 'Human present',
+        opt_human_moving: 'Moving',
+        regime_micro: 'MICRO · FARSENSE',
+        regime_macro: 'MACRO · DOPPLER',
+        regime_calib: 'CALIBRATING',
+        chart_tab_motion: 'Motion Score',
+        chart_tab_breath: 'FarSense Wave',
         metric_wave: 'HAND-WAVE GESTURE',
         wave_idle: 'NONE',
         wave_detected: 'DETECTED',
@@ -236,7 +252,7 @@ const i18n = {
         ctx_bw: 'Channel bandwidth code',
         note_eyebrow: 'SIGNAL NOTES',
         note_title: 'Accurate Data Reading',
-        note_p1: 'Motion score is 1 minus Pearson correlation between amplitude vectors of consecutive frames, smoothed by median of 30 samples. Baseline calibrates after 40 stable scores (≤ 0.40; std deviation ≤ 0.035). Click “Recalibrate” to reset baseline.',
+        note_p1: 'Motion score applies a 21-frame median de-spike filter (rejecting partial-subband glitches) fused with RMS-normalized conjugate-product Doppler energy (4–38 Hz) for macro motion. In the calm regime, raw baseband CSI Ratio pairs with per-pair AGC tracking, Hampel filtering, and FarSense BNR detect stationary breathing.',
         note_p2: 'Amplitude values are raw I/Q without dBm conversion. Active Probing maintains continuous 20-50 Hz packet rate even when users are idle.',
         footer_title: 'EDGE CSI DASHBOARD',
         footer_right: 'DATA PROCESSED ON-ROUTER',
@@ -428,6 +444,15 @@ const domElements = {
     stabilityLiveDot: document.getElementById('stability-live-dot'),
     motionValue: document.getElementById('motion-value'),
     motionCaption: document.getElementById('motion-caption'),
+    presenceRegimeChip: document.getElementById('presence-regime-chip'),
+    optPresenceEmpty: document.getElementById('opt-presence-empty'),
+    optPresenceHuman: document.getElementById('opt-presence-human'),
+    optPresenceMoving: document.getElementById('opt-presence-moving'),
+    presenceValue: document.getElementById('presence-value'),
+    presenceDetailChip: document.getElementById('presence-detail-chip'),
+    presenceCaption: document.getElementById('presence-caption'),
+    chartModeMotion: document.getElementById('chart-mode-motion'),
+    chartModeBreath: document.getElementById('chart-mode-breath'),
     distanceVal: document.getElementById('distance-val'),
     distanceZoneChip: document.getElementById('distance-zone-chip'),
     distanceCaption: document.getElementById('distance-caption'),
@@ -473,6 +498,7 @@ let currentProberConfig = {
 };
 
 let activeView = 'overview';
+let overviewChartMode = 'motion'; // 'motion' | 'breath'
 let latestFrame = null;
 let motionHistory = [];
 let breathWaveHistory = [];
@@ -716,8 +742,93 @@ function updateStabilityUI(frame, isNewFrame) {
     }
 }
 
+function updatePresenceUI(frame) {
+    const status = frame.presence_status || 'calibrating';
+    const regime = frame.sensing_regime || 'calibrating';
+    const macroActivity = frame.macro_activity || 'none';
+    const bpm = Number(frame.breath_bpm) || 0;
+    const bnr = Number(frame.breath_bnr !== undefined ? frame.breath_bnr : frame.breath_quality) || 0;
+    const motionScore = Number(frame.motion_score) || 0;
+
+    if (domElements.optPresenceEmpty) {
+        domElements.optPresenceEmpty.className = 'presence-opt-pill' + (status === 'empty_room' ? ' active-empty' : '');
+    }
+    if (domElements.optPresenceHuman) {
+        domElements.optPresenceHuman.className = 'presence-opt-pill' + (status === 'human_present' ? ' active-human' : '');
+    }
+    if (domElements.optPresenceMoving) {
+        domElements.optPresenceMoving.className = 'presence-opt-pill' + (status === 'human_moving' ? ' active-moving' : '');
+    }
+
+    if (domElements.presenceRegimeChip) {
+        if (regime === 'macro_motion' || status === 'human_moving') {
+            domElements.presenceRegimeChip.className = 'motion-chip regime-macro';
+            domElements.presenceRegimeChip.textContent = t('regime_macro');
+        } else if (regime === 'micro_farsense' && status !== 'calibrating') {
+            domElements.presenceRegimeChip.className = 'motion-chip regime-micro';
+            domElements.presenceRegimeChip.textContent = t('regime_micro');
+        } else {
+            domElements.presenceRegimeChip.className = 'motion-chip';
+            domElements.presenceRegimeChip.textContent = t('regime_calib');
+        }
+    }
+
+    if (domElements.presenceValue && domElements.presenceDetailChip && domElements.presenceCaption) {
+        if (status === 'human_moving') {
+            const isWave = macroActivity === 'waving' || Boolean(frame.wave_detected);
+            const dopHz = Number(frame.doppler_hz) || 0;
+            const dopVel = Number(frame.doppler_velocity_mps) || 0;
+            const dopScore = Number(frame.doppler_score) || 0;
+            domElements.presenceValue.textContent = isWave
+                ? (currentLang === 'vi' ? 'Vẫy tay!' : 'Waving!')
+                : (currentLang === 'vi' ? 'Có di chuyển' : 'Moving');
+            domElements.presenceDetailChip.className = 'motion-chip motion-active';
+            domElements.presenceDetailChip.textContent = isWave
+                ? 'WAVE'
+                : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : `DFS ${dopScore.toFixed(2)}`);
+            if (isWave) {
+                domElements.presenceCaption.textContent = currentLang === 'vi'
+                    ? `Nhánh vĩ mô · Phát hiện vẫy tay (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`
+                    : `Macro branch · Hand-wave detected (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`;
+            } else if (Math.abs(dopHz) >= 4) {
+                domElements.presenceCaption.textContent = currentLang === 'vi'
+                    ? `Vĩ mô · Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`
+                    : `Macro · Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`;
+            } else {
+                domElements.presenceCaption.textContent = currentLang === 'vi'
+                    ? `Tín hiệu xáo động · Motion ${motionScore.toFixed(2)}`
+                    : `Disturbed signal · Motion ${motionScore.toFixed(2)}`;
+            }
+        } else if (status === 'human_present') {
+            domElements.presenceValue.textContent = frame.breath_valid && bpm > 0
+                ? `${bpm.toFixed(1)} BPM`
+                : t('presence_present');
+            domElements.presenceDetailChip.className = 'motion-chip motion-quiet';
+            domElements.presenceDetailChip.textContent = frame.is_sleeping
+                ? (currentLang === 'vi' ? 'NGỦ' : 'SLEEP')
+                : `BNR ${bnr.toFixed(2)}`;
+            domElements.presenceCaption.textContent = frame.is_sleeping
+                ? (currentLang === 'vi' ? 'Tín hiệu dịu · FarSense nhận diện đang ngủ / thở đều' : 'Calm signal · FarSense steady sleep breathing')
+                : (currentLang === 'vi' ? 'Tín hiệu dịu · FarSense xác nhận có người ngồi im' : 'Calm signal · FarSense stationary breathing');
+        } else if (status === 'empty_room') {
+            domElements.presenceValue.textContent = currentLang === 'vi' ? 'Không người' : 'Empty';
+            domElements.presenceDetailChip.className = 'motion-chip';
+            domElements.presenceDetailChip.textContent = `BNR ${bnr.toFixed(2)}`;
+            domElements.presenceCaption.textContent = currentLang === 'vi'
+                ? 'Tín hiệu dịu · FarSense không thấy nhịp thở'
+                : 'Calm signal · FarSense sees empty noise floor';
+        } else {
+            domElements.presenceValue.textContent = t('presence_calibrating');
+            domElements.presenceDetailChip.className = 'motion-chip';
+            domElements.presenceDetailChip.textContent = 'WAIT';
+            domElements.presenceCaption.textContent = t('caption_calibrating');
+        }
+    }
+}
+
 function updateDomMetrics(frame, isNewFrame, now) {
     updateStabilityUI(frame, isNewFrame);
+    updatePresenceUI(frame);
 
     if (domElements.motionValue) {
         domElements.motionValue.textContent = (Number(frame.motion_score) || 0).toFixed(4);
@@ -743,18 +854,23 @@ function updateDomMetrics(frame, isNewFrame, now) {
     }
 
     if (domElements.motionCaption) {
+        const dopScore = Number(frame.doppler_score) || 0;
+        const dopHz = Number(frame.doppler_hz) || 0;
         if (!frame.motion_ready) {
             domElements.motionCaption.textContent = currentLang === 'vi'
-                ? `Cửa sổ median ${frame.motion_window_samples || 0}/30 frame`
-                : `Median window ${frame.motion_window_samples || 0}/30 frames`;
+                ? `Cửa sổ trung vị ${frame.motion_window_samples || 0}/21 frame`
+                : `Median window ${frame.motion_window_samples || 0}/21 frames`;
         } else if (!frame.motion_calibrated) {
             domElements.motionCaption.textContent = frame.motion_calibration_stable
                 ? (currentLang === 'vi' ? `Hiệu chuẩn nền · ${frame.motion_calibration_frames || 0}/40 mẫu ổn định` : `Calibrating baseline · ${frame.motion_calibration_frames || 0}/40 stable`)
                 : (currentLang === 'vi' ? `Tín hiệu dao động · chờ ổn định ${frame.motion_calibration_frames || 0}/40` : `Jittering · awaiting baseline ${frame.motion_calibration_frames || 0}/40`);
         } else {
+            const dopTxt = Math.abs(dopHz) >= 4
+                ? `${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz`
+                : `DFS ${dopScore.toFixed(3)}`;
             domElements.motionCaption.textContent = currentLang === 'vi'
-                ? `Nền ổn định · Độ lệch chuẩn ≤ 0.035`
-                : `Baseline calibrated · StdDev ≤ 0.035`;
+                ? `Trung vị 21f · ${dopTxt}`
+                : `21f median · ${dopTxt}`;
         }
     }
 
@@ -1717,6 +1833,14 @@ async function requestCalibration() {
             throw new Error(`Calibration request failed: ${details}`);
         }
         motionHistory = [];
+        breathWaveHistory = [];
+        if (domElements.optPresenceEmpty) domElements.optPresenceEmpty.className = 'presence-opt-pill';
+        if (domElements.optPresenceHuman) domElements.optPresenceHuman.className = 'presence-opt-pill';
+        if (domElements.optPresenceMoving) domElements.optPresenceMoving.className = 'presence-opt-pill';
+        if (domElements.presenceRegimeChip) {
+            domElements.presenceRegimeChip.className = 'motion-chip';
+            domElements.presenceRegimeChip.textContent = t('regime_calib');
+        }
         const pv = document.getElementById('presence-value');
         if (pv) pv.textContent = t('presence_calibrating');
         const pc = document.getElementById('presence-caption');
@@ -1724,7 +1848,7 @@ async function requestCalibration() {
         const mv = document.getElementById('motion-value');
         if (mv) mv.textContent = '—';
         const mc = document.getElementById('motion-caption');
-        if (mc) mc.textContent = currentLang === 'vi' ? 'Đang khởi tạo cửa sổ 30 frame' : 'Initializing 30-frame window';
+        if (mc) mc.textContent = currentLang === 'vi' ? 'Đang khởi tạo cửa sổ 20 frame' : 'Initializing 20-frame window';
         setStatus('waiting', t('status_calibrating'));
         scheduleRender();
     } catch (error) {
@@ -1878,9 +2002,27 @@ function drawCurrent() {
     const chain = latestFrame.chains[chainIndex] || latestFrame.chains[0];
 
     if (activeView === 'overview') {
-        const values = motionHistory.map(entry => entry.score);
         const isCalibrated = Boolean(latestFrame.motion_calibrated);
 
+        if (overviewChartMode === 'breath') {
+            const bValues = breathWaveHistory.slice();
+            if (bValues.length === 0) {
+                drawLineChart([0], '#34d399', width, height, 'FarSense wave', false, []);
+            } else {
+                drawLineChart(bValues, '#34d399', width, height, 'FarSense wave', false, []);
+            }
+            const bpmTxt = latestFrame.breath_valid && Number(latestFrame.breath_bpm) > 0
+                ? `${Number(latestFrame.breath_bpm).toFixed(1)} BPM`
+                : t('presence_calibrating');
+            const bnrTxt = (Number(latestFrame.breath_bnr !== undefined ? latestFrame.breath_bnr : latestFrame.breath_quality) || 0).toFixed(3);
+            setLegend([
+                { name: `FarSense (${bpmTxt} · BNR ${bnrTxt})`, color: '#34d399' },
+                { name: `Motion: ${(Number(latestFrame.motion_score) || 0).toFixed(4)}`, color: '#00e5ff' }
+            ]);
+            return;
+        }
+
+        const values = motionHistory.map(entry => entry.score);
         if (values.length === 0) {
             const ratio = Math.max(1, window.devicePixelRatio || 1);
             const left = 62 * ratio;
@@ -1904,8 +2046,8 @@ function drawCurrent() {
             context.textBaseline = 'middle';
             context.fillText(
                 currentLang === 'vi'
-                    ? `Đang tích lũy tương quan (${latestFrame.motion_window_samples || 0}/30 frame)...`
-                    : `Buffering correlation (${latestFrame.motion_window_samples || 0}/30 frames)...`,
+                    ? `Đang tích lũy tương quan (${latestFrame.motion_window_samples || 0}/20 frame)...`
+                    : `Buffering correlation (${latestFrame.motion_window_samples || 0}/20 frames)...`,
                 (left + width - right) / 2,
                 top + plotHeight / 2
             );
@@ -3136,11 +3278,29 @@ function initSidebarQrTabs() {
     tabDoc.onclick = () => switchTab(false);
 }
 
+function initChartModeTabs() {
+    const btnMotion = document.getElementById('chart-mode-motion');
+    const btnBreath = document.getElementById('chart-mode-breath');
+    if (!btnMotion || !btnBreath) return;
+
+    function setChartMode(mode) {
+        overviewChartMode = mode === 'breath' ? 'breath' : 'motion';
+        btnMotion.classList.toggle('active', overviewChartMode === 'motion');
+        btnBreath.classList.toggle('active', overviewChartMode === 'breath');
+        scheduleRender();
+    }
+
+    btnMotion.onclick = () => setChartMode('motion');
+    btnBreath.onclick = () => setChartMode('breath');
+}
+
 window.addEventListener('DOMContentLoaded', () => {
     initSidebarQr();
     initSidebarQrTabs();
+    initChartModeTabs();
 });
 setTimeout(() => {
     initSidebarQr();
     initSidebarQrTabs();
+    initChartModeTabs();
 }, 600);

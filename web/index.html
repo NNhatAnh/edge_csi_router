@@ -232,8 +232,8 @@
                 </div>
             </section>
 
-            <!-- Thống Kê Tín Hiệu CSI (Độ Ổn Định Liên Kết, Khoảng Cách & Motion Score) -->
-            <section class="metric-grid metric-grid-trio" aria-label="CSI metrics">
+            <!-- Thống Kê Tín Hiệu CSI (Độ Ổn Định, Khoảng Cách, Motion Score & Hiện Diện 3 Trạng Thái) -->
+            <section class="metric-grid metric-grid-quad" aria-label="CSI metrics">
                 <!-- Card 1: Độ Ổn Định & Chất Lượng Kết Nối (RSSI + CSI Fusion) -->
                 <article class="metric-card metric-card-stability" id="metric-card-stability">
                     <div class="metric-heading">
@@ -370,6 +370,35 @@
                     </div>
                     <div class="metric-caption" id="motion-caption">Chờ đủ frame để tính tương quan</div>
                 </article>
+
+                <!-- Card 4: Hiện Diện & Chế Độ Thuật Toán (3 Option: Phòng trống / Có người / Có di chuyển) -->
+                <article class="metric-card metric-card-presence" id="metric-card-presence">
+                    <div class="metric-heading">
+                        <div class="dist-heading-left">
+                            <span data-i18n="metric_presence">HIỆN DIỆN &amp; HOẠT ĐỘNG</span>
+                        </div>
+                        <div class="dist-heading-right">
+                            <span class="motion-chip" id="presence-regime-chip" data-i18n="presence_calibrating">ĐANG HIỆU CHUẨN</span>
+                        </div>
+                    </div>
+                    <!-- 3 Option Trạng Thái Tách Nhánh (Tín hiệu dịu -> FarSense Vi mô | Xáo động -> Vĩ mô) -->
+                    <div class="presence-state-tabs" id="presence-state-tabs" role="status" aria-live="polite">
+                        <div class="presence-opt-pill" id="opt-presence-empty" data-state="empty_room" title="Tín hiệu dịu · FarSense không thấy nhịp thở">
+                            <span data-i18n="opt_empty_room">Phòng trống</span>
+                        </div>
+                        <div class="presence-opt-pill" id="opt-presence-human" data-state="human_present" title="Tín hiệu dịu · FarSense phát hiện nhịp thở người ngồi/nằm">
+                            <span data-i18n="opt_human_present">Có người</span>
+                        </div>
+                        <div class="presence-opt-pill" id="opt-presence-moving" data-state="human_moving" title="Tín hiệu xáo động · Kích hoạt thuật toán hành động vĩ mô">
+                            <span data-i18n="opt_human_moving">Có di chuyển</span>
+                        </div>
+                    </div>
+                    <div class="metric-value-row">
+                        <div class="metric-value presence-main-value" id="presence-value">—</div>
+                        <span class="motion-chip" id="presence-detail-chip">—</span>
+                    </div>
+                    <div class="metric-caption" id="presence-caption">Đang tích lũy tín hiệu vi mô &amp; vĩ mô</div>
+                </article>
             </section>
 
             <!-- Biểu Đồ Tín Hiệu Trực Tiếp (Live Chart) -->
@@ -379,10 +408,16 @@
                         <div class="eyebrow" id="chart-kicker">LIVE SIGNAL</div>
                         <h2 id="chart-title">Hoạt động chuyển động</h2>
                     </div>
-                    <label class="chain-control" id="chain-control" hidden>
-                        <span data-i18n="label_chain">CHAIN</span>
-                        <select id="chain-select" aria-label="Chọn antenna chain"></select>
-                    </label>
+                    <div class="chart-heading-actions">
+                        <div class="chart-mode-tabs" id="chart-mode-tabs" role="tablist" aria-label="Chế độ biểu đồ">
+                            <button type="button" class="chart-mode-btn active" id="chart-mode-motion" data-mode="motion" data-i18n="chart_tab_motion">Motion Score</button>
+                            <button type="button" class="chart-mode-btn" id="chart-mode-breath" data-mode="breath" data-i18n="chart_tab_breath">Sóng FarSense</button>
+                        </div>
+                        <label class="chain-control" id="chain-control" hidden>
+                            <span data-i18n="label_chain">CHAIN</span>
+                            <select id="chain-select" aria-label="Chọn antenna chain"></select>
+                        </label>
+                    </div>
                 </div>
                 <div class="chart-wrap">
                     <canvas id="signal-chart" aria-label="Biểu đồ CSI"></canvas>
@@ -399,7 +434,7 @@
         </main>
     </div>
     <script src="/qrcode.min.js"></script>
-    <script src="/script.js?v=2.3.1"></script>
+    <script src="/script.js?v=2.5.0"></script>
 </body>
 
 </html>

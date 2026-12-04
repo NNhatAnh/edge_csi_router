@@ -21,12 +21,17 @@ struct CSIData {
     uint8_t nss = 0;
     uint8_t channel_bw = 0;
     uint8_t packet_bw = 0;
+    uint16_t subband_mask = 0;
+    bool is_partial_bw = false;
     uint16_t amplitude_gain_ratio[5]{};
     std::string ap_mac;
     std::vector<CSIChain> chains;
 
-    // Macro-motion
+    // Macro-motion & Doppler Frequency Shift (DFS)
     float motion_score = 0.0f;
+    float doppler_score = 0.0f;
+    float doppler_hz = 0.0f;
+    float doppler_velocity_mps = 0.0f;
     float motion_threshold_high = 0.0f;
     float motion_threshold_low = 0.0f;
     size_t motion_window_samples = 0;
@@ -36,10 +41,12 @@ struct CSIData {
     bool motion_calibrated = false;
     bool presence_detected = false;
 
-    // Breath (Micro-motion) & Human vs Object Discrimination
+    // Breath (Micro-motion · FarSense) & Human vs Object Discrimination
     float breath_bpm = 0.0f;
     float breath_wave = 0.0f;
     float breath_quality = 0.0f;
+    float breath_bnr = 0.0f;
+    float breath_mod_power = 0.0f;
     float breath_phase_span = 0.0f;
     float breath_asymmetry = 0.0f;
     float breath_rrv = 0.0f;
@@ -48,8 +55,10 @@ struct CSIData {
     bool is_human_presence = false;
     bool is_sleeping = false;
     std::string presence_status = "empty_room";
+    std::string sensing_regime = "calibrating"; // "calibrating", "micro_farsense", "macro_motion"
 
-    // Gesture Detection (Wave - VNPT Sensing 3.2s)
+    // Gesture / Macro Action Detection
+    std::string macro_activity = "none"; // "none", "moving", "waving"
     bool wave_detected = false;
     float wave_confidence = 0.0f;
     std::string wave_status = "idle"; // "idle", "waving", "unavailable"

@@ -595,8 +595,24 @@ h2 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
 }
 
+.metric-grid.metric-grid-quad {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+@media (max-width: 1380px) {
+    .metric-grid.metric-grid-quad {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
 @media (max-width: 1200px) {
     .metric-grid.metric-grid-trio {
+        grid-template-columns: 1fr;
+    }
+}
+
+@media (max-width: 820px) {
+    .metric-grid.metric-grid-quad {
         grid-template-columns: 1fr;
     }
 }
@@ -797,6 +813,113 @@ h2 {
     background: #0284c7;
     color: #ffffff;
     font-weight: 600;
+    box-shadow: 0 1px 4px rgba(2, 132, 199, 0.45);
+}
+
+/* ============================================================================
+   Presence 3-Option Card & Dual-Regime Indicator
+   ============================================================================ */
+.presence-state-tabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 4px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    border-radius: 6px;
+    padding: 3px;
+    margin: 6px 0 8px 0;
+}
+
+.presence-opt-pill {
+    font-size: 11px;
+    font-weight: 500;
+    padding: 5px 4px;
+    border-radius: 4px;
+    color: #64748b;
+    text-align: center;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: all 0.2s ease;
+    border: 1px solid transparent;
+    user-select: none;
+}
+
+.presence-opt-pill.active-empty {
+    background: rgba(59, 130, 246, 0.2);
+    border-color: rgba(96, 165, 250, 0.45);
+    color: #93c5fd;
+    font-weight: 700;
+}
+
+.presence-opt-pill.active-human {
+    background: rgba(0, 229, 255, 0.2);
+    border-color: rgba(0, 229, 255, 0.55);
+    color: #5eead4;
+    font-weight: 700;
+    box-shadow: 0 0 10px rgba(0, 229, 255, 0.22);
+}
+
+.presence-opt-pill.active-moving {
+    background: rgba(255, 127, 157, 0.24);
+    border-color: rgba(255, 127, 157, 0.58);
+    color: #fda4af;
+    font-weight: 700;
+    box-shadow: 0 0 10px rgba(255, 127, 157, 0.28);
+}
+
+.presence-main-value {
+    font-size: 28px;
+}
+
+.motion-chip.regime-micro {
+    background: rgba(16, 185, 129, 0.16);
+    border-color: rgba(16, 185, 129, 0.45);
+    color: #6ee7b7;
+}
+
+.motion-chip.regime-macro {
+    background: rgba(245, 158, 11, 0.2);
+    border-color: rgba(245, 158, 11, 0.5);
+    color: #fcd34d;
+}
+
+.chart-heading-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+}
+
+.chart-mode-tabs {
+    display: flex;
+    gap: 4px;
+    background: rgba(15, 23, 42, 0.65);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+    border-radius: 7px;
+    padding: 2px;
+}
+
+.chart-mode-btn {
+    border: none;
+    background: transparent;
+    color: #94a3b8;
+    font-family: "DM Mono", monospace;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 10px;
+    border-radius: 5px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.chart-mode-btn:hover {
+    color: #e2e8f0;
+}
+
+.chart-mode-btn.active {
+    background: #0284c7;
+    color: #ffffff;
     box-shadow: 0 1px 4px rgba(2, 132, 199, 0.45);
 }
 
@@ -4104,7 +4227,7 @@ iframe {
     .wifi-card-info-left, .wifi-card-info-right { flex-wrap: wrap; }
     .wifi-station-table th, .wifi-station-table td { padding: 8px 10px; white-space: nowrap; }
 
-    .metric-grid, .metric-grid.metric-grid-trio { grid-template-columns: 1fr; gap: 12px; }
+    .metric-grid, .metric-grid.metric-grid-trio, .metric-grid.metric-grid-quad { grid-template-columns: 1fr; gap: 12px; }
     .chart-wrap { height: 280px; }
 
     /* Tab Cử chỉ chữ V: iframe 8082 chiếm gần hết màn hình */

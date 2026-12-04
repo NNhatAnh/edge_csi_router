@@ -292,24 +292,38 @@ void WebServer::publish(const CSIData &frame) {
     // Đánh giá độ ổn định và chất lượng kết nối của client (kết hợp RSSI + CSI)
     link_stability_estimator_.process(latest_frame_);
 
-    // Quyết định hiện diện hợp nhất 3 trạng thái cốt lõi:
-    // 1. Chuyển động vĩ mô (người đi lại / cử động) - đồng bộ cờ presence_detected đã qua bộ lọc Hysteresis & Deadband từ motion_detector_
+    // Quyết định hiện diện hợp nhất 3 trạng thái cốt lõi + chuyển nhánh Vi mô (FarSense) / Vĩ mô:
+    // 1. Tín hiệu bị xáo động (Chuyển động vĩ mô / bước đi / vẫy tay) -> nhánh Vĩ mô
     const bool is_macro_moving =
-        latest_frame_.motion_calibrated && latest_frame_.presence_detected;
-    // 2. Vi chuyển động nhịp thở (người ngồi yên thức hoặc nằm ngủ)
+        (latest_frame_.motion_calibrated && latest_frame_.presence_detected) ||
+        (latest_frame_.presence_status == "human_moving") ||
+        latest_frame_.wave_detected;
+    // 2. Tín hiệu dịu -> nhánh Vi mô FarSense phân biệt Phòng trống vs Có người (ngồi im / thở nhẹ)
     const bool is_micro_breathing = latest_frame_.is_human_presence;
 
-    // Có người = Đang di chuyển HOẶC Đang ngồi/ngủ có nhịp thở
     latest_frame_.presence_detected = is_macro_moving || is_micro_breathing;
 
     if (is_macro_moving) {
         latest_frame_.presence_status = "human_moving";
-    } else if (is_micro_breathing) {
-        latest_frame_.presence_status = "human_present";
-    } else if (latest_frame_.presence_status == "calibrating") {
-        // Giữ trạng thái đang khởi tạo dữ liệu của breath_detector
+        latest_frame_.sensing_regime = "macro_motion";
+        latest_frame_.macro_activity =
+            latest_frame_.wave_detected ? "waving" : "moving";
     } else {
-        latest_frame_.presence_status = "empty_room";
+        latest_frame_.macro_activity =
+            latest_frame_.wave_detected ? "waving" : "none";
+        if (is_micro_breathing) {
+            latest_frame_.presence_status = "human_present";
+            latest_frame_.sensing_regime = "micro_farsense";
+        } else if (latest_frame_.presence_status == "calibrating" ||
+                   !latest_frame_.motion_calibrated) {
+            latest_frame_.presence_status = "calibrating";
+            latest_frame_.sensing_regime = "calibrating";
+        } else {
+            latest_frame_.presence_status = "empty_room";
+            if (latest_frame_.sensing_regime != "micro_farsense") {
+                latest_frame_.sensing_regime = "micro_farsense";
+            }
+        }
     }
 
     has_frame_ = true;
@@ -327,6 +341,9 @@ void WebServer::resetMotionCalibration() {
         link_stability_estimator_.reset();
         if (has_frame_) {
             latest_frame_.motion_score = 0.0f;
+            latest_frame_.doppler_score = 0.0f;
+            latest_frame_.doppler_hz = 0.0f;
+            latest_frame_.doppler_velocity_mps = 0.0f;
             latest_frame_.motion_threshold_high = 0.0f;
             latest_frame_.motion_threshold_low = 0.0f;
             latest_frame_.motion_window_samples = 0;
@@ -336,10 +353,17 @@ void WebServer::resetMotionCalibration() {
             latest_frame_.motion_calibrated = false;
             latest_frame_.presence_detected = false;
             latest_frame_.breath_valid = false;
+            latest_frame_.breath_bpm = 0.0f;
+            latest_frame_.breath_wave = 0.0f;
+            latest_frame_.breath_quality = 0.0f;
+            latest_frame_.breath_bnr = 0.0f;
+            latest_frame_.breath_mod_power = 0.0f;
             latest_frame_.is_human_presence = false;
             latest_frame_.is_sleeping = false;
             latest_frame_.breath_regularity = 0.0f;
             latest_frame_.presence_status = "calibrating";
+            latest_frame_.sensing_regime = "calibrating";
+            latest_frame_.macro_activity = "none";
             ++sequence_;
         }
     }
@@ -594,8 +618,8 @@ void WebServer::handleWebClient(int client_fd) {
             body =
                 has_frame_
                     ? latest_frame_.toJson()
-                    : "{\"has_data\":false,\"subcarriers_count\":0,\"motion_"
-                      "score\":0,"
+                    : "{\"has_data\":false,\"subcarriers_count\":0,\"subband_mask\":0,\"is_partial_bw\":false,\"motion_"
+                      "score\":0,\"doppler_score\":0,\"doppler_hz\":0,\"doppler_velocity_mps\":0,"
                       "\"motion_ready\":false,\"motion_window_samples\":0,"
                       "\"motion_calibrated\":false,\"motion_calibration_"
                       "frames\":0,"
@@ -603,12 +627,14 @@ void WebServer::handleWebClient(int client_fd) {
                       "\"motion_threshold_high\":0,\"motion_threshold_low\":0,"
                       "\"presence_detected\":false,\"breath_bpm\":0,\"breath_"
                       "wave\":0,"
-                      "\"breath_quality\":0,\"breath_phase_span\":0,\"breath_"
+                      "\"breath_quality\":0,\"breath_bnr\":0,\"breath_mod_power\":0,"
+                      "\"breath_phase_span\":0,\"breath_"
                       "asymmetry\":0,"
                       "\"breath_rrv\":0,\"breath_regularity\":0,\"breath_"
                       "valid\":false,\"is_human_presence\":false,"
                       "\"is_sleeping\":false,\"presence_status\":\"empty_"
-                      "room\",\"wave_detected\":false,\"wave_confidence\":0,"
+                      "room\",\"sensing_regime\":\"calibrating\",\"macro_"
+                      "activity\":\"none\",\"wave_detected\":false,\"wave_confidence\":0,"
                       "\"wave_status\":\"idle\",\"wave_samples_in_window\":0,"
                       "\"wave_raw_prob\":0,\"wave_reason\":\"idle\",\"chains\":[]}";
         }

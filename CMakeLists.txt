@@ -1,6 +1,5 @@
 cmake_minimum_required(VERSION 3.10)
 
-# Tự động nạp Toolchain ARM64 cho Router OpenWrt nếu có trình biên dịch chéo
 if(NOT DEFINED CMAKE_TOOLCHAIN_FILE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/arm64_toolchain.cmake")
     find_program(_AARCH64_GCC aarch64-linux-gnu-gcc)
     if(_AARCH64_GCC)
@@ -16,9 +15,6 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_C_STANDARD 99)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-# ==============================================================================
-# TARGET 1: EDGE_CSI_DAEMON (CỔNG 5243 - MOTION SCORE & DASHBOARD CHÍNH)
-# ==============================================================================
 add_executable(edge_csi_daemon
   src/main.cpp
   src/csi_parser.cpp
@@ -38,9 +34,6 @@ target_compile_options(edge_csi_daemon PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(edge_csi_daemon PRIVATE pthread m)
 target_link_options(edge_csi_daemon PRIVATE -static)
 
-# ==============================================================================
-# TARGET 2: WAKE-SCORE-WEB (CỔNG 8082 - Demo công nghệ Wi-Fi Sensing MODEL M5R)
-# ==============================================================================
 add_executable(wake-score-web
   src/wake_score_web/server.cpp
 )
@@ -50,15 +43,11 @@ target_compile_options(wake-score-web PRIVATE -Wall -O2)
 target_link_libraries(wake-score-web PRIVATE pthread m)
 target_link_options(wake-score-web PRIVATE -static)
 
-# Đồng bộ binary wake-score-web vào thư mục gốc để lưu trữ dự phòng
 add_custom_command(TARGET wake-score-web POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:wake-score-web>" "${CMAKE_SOURCE_DIR}/wake-score-web"
     COMMAND chmod +x "${CMAKE_SOURCE_DIR}/wake-score-web" 2>/dev/null || true
 )
 
-# ==============================================================================
-# 1. TỰ ĐỘNG ĐỒNG BỘ ĐẦY ĐỦ TỆP RUNTIME VÀO THƯ MỤC BUILD (${CMAKE_BINARY_DIR})
-# ==============================================================================
 add_custom_command(TARGET edge_csi_daemon POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/web" "${CMAKE_BINARY_DIR}/web"
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/models" "${CMAKE_BINARY_DIR}/models"
@@ -67,6 +56,9 @@ add_custom_command(TARGET edge_csi_daemon POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/capture_wake.sh" "${CMAKE_BINARY_DIR}/capture_wake.sh"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/edge_csi" "${CMAKE_BINARY_DIR}/edge_csi"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/score.html" "${CMAKE_BINARY_DIR}/score.html"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/gioithieu.html" "${CMAKE_BINARY_DIR}/gioithieu.html"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/qrcode.min.js" "${CMAKE_BINARY_DIR}/qrcode.min.js"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/wifi.jpg" "${CMAKE_BINARY_DIR}/wifi.jpg"
     COMMENT ">>> Da dong bo cac script .sh, edge_csi, models va web vao: ${CMAKE_BINARY_DIR}"
 )
 
@@ -91,54 +83,19 @@ if(UNIX)
     endif()
 endif()
 
-# ==============================================================================
-# 2. TỔNG HỢP GÓI TRIỂN KHAI CHO LINUX ROUTER (/root/build_demo)
-# ==============================================================================
-get_filename_component(_BUILD_DIR_NAME "${CMAKE_BINARY_DIR}" NAME)
+option(KEEP_CMAKE_FILES "Giu lai file trung gian CMake sau khi build" OFF)
 
-if(NOT "${_BUILD_DIR_NAME}" STREQUAL "build_demo")
-    set(PACKAGE_DIR "${CMAKE_BINARY_DIR}/build_demo")
-
-    add_custom_target(dist ALL
-        COMMAND ${CMAKE_COMMAND} -E make_directory "${PACKAGE_DIR}"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:edge_csi_daemon>" "${PACKAGE_DIR}/edge_csi_daemon"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:wake-score-web>" "${PACKAGE_DIR}/wake-score-web"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/web" "${PACKAGE_DIR}/web"
-        COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/models" "${PACKAGE_DIR}/models"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/start_all.sh" "${PACKAGE_DIR}/start_all.sh"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/stop_all.sh" "${PACKAGE_DIR}/stop_all.sh"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/capture_wake.sh" "${PACKAGE_DIR}/capture_wake.sh"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/edge_csi" "${PACKAGE_DIR}/edge_csi"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/score.html" "${PACKAGE_DIR}/score.html"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/gioithieu.html" "${PACKAGE_DIR}/gioithieu.html"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/qrcode.min.js" "${PACKAGE_DIR}/qrcode.min.js"
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/wifi.jpg" "${PACKAGE_DIR}/wifi.jpg"
+if(NOT KEEP_CMAKE_FILES)
+    add_custom_target(clean_runtime_dir ALL
+        COMMAND ${CMAKE_COMMAND} -E remove_directory "${CMAKE_BINARY_DIR}/CMakeFiles"
+        COMMAND ${CMAKE_COMMAND} -E remove_directory "${CMAKE_BINARY_DIR}/build_demo"
+        COMMAND ${CMAKE_COMMAND} -E remove -f
+            "${CMAKE_BINARY_DIR}/CMakeCache.txt"
+            "${CMAKE_BINARY_DIR}/Makefile"
+            "${CMAKE_BINARY_DIR}/cmake_install.cmake"
+            "${CMAKE_BINARY_DIR}/compile_commands.json"
         DEPENDS edge_csi_daemon wake-score-web
-        COMMENT ">>> Dang tong hop goi trien khai sach vao: ${PACKAGE_DIR}"
-    )
-
-    if(EXISTS "${CMAKE_SOURCE_DIR}/wake_native")
-        add_custom_command(TARGET dist POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/wake_native" "${PACKAGE_DIR}/wake_native"
-            COMMAND chmod +x "${PACKAGE_DIR}/wake_native" 2>/dev/null || true
-        )
-    endif()
-
-    if(UNIX)
-        add_custom_command(TARGET dist POST_BUILD
-            COMMAND chmod +x "${PACKAGE_DIR}/edge_csi_daemon"
-                             "${PACKAGE_DIR}/wake-score-web"
-                             "${PACKAGE_DIR}/start_all.sh"
-                             "${PACKAGE_DIR}/stop_all.sh"
-                             "${PACKAGE_DIR}/capture_wake.sh"
-                             "${PACKAGE_DIR}/edge_csi" 2>/dev/null || true
-            COMMENT ">>> Da phan quyen thuc thi (chmod +x) cho cac file trong ${PACKAGE_DIR}"
-        )
-    endif()
-else()
-    add_custom_target(dist ALL
-        DEPENDS edge_csi_daemon wake-score-web
-        COMMENT ">>> Thu muc build da la build_demo, toan bo file san sang o goc thu muc."
+        COMMENT ">>> Da don sach file trung gian CMake: ${CMAKE_BINARY_DIR} chi con file chay"
     )
 endif()
 
