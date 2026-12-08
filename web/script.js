@@ -23,27 +23,29 @@ const i18n = {
         metric_sc: 'SUBCARRIERS',
         metric_chains: 'ANTENNA CHAINS',
         metric_stability: 'ĐỘ ỔN ĐỊNH & CHẤT LƯỢNG',
-        lbl_signal: 'Sóng:',
-        lbl_smoothness: 'Độ mượt:',
-        lbl_space: 'Không gian:',
+        lbl_signal: 'Sóng',
+        lbl_smoothness: 'Độ mượt',
+        lbl_space: 'Không gian',
         tech_details_show: '[+] Chi tiết kỹ thuật',
         tech_details_hide: '[-] Thu gọn',
-        metric_motion: 'MOTION SCORE',
+        metric_motion: 'NĂNG LƯỢNG DOPPLER',
         metric_distance: 'KHOẢNG CÁCH',
         env_los: 'Truyền thẳng',
         env_standard: 'Tiêu chuẩn',
         env_nlos: 'Nhiều vật cản',
         path_loss_n: 'Hệ số n:',
         btn_calibrate: 'Hiệu chuẩn',
-        metric_presence: 'HIỆN DIỆN & HOẠT ĐỘNG',
-        opt_empty_room: 'Phòng trống',
-        opt_human_present: 'Có người',
+        metric_presence: 'CHUYỂN ĐỘNG & CỬ CHỈ',
+        opt_empty_room: 'Tĩnh lặng',
         opt_human_moving: 'Có di chuyển',
-        regime_micro: 'VI MÔ · FARSENSE',
-        regime_macro: 'VĨ MÔ · DOPPLER',
+        regime_macro: 'VĨ MÔ · DOPPLER 42S',
         regime_calib: 'ĐANG HIỆU CHUẨN',
-        chart_tab_motion: 'Motion Score',
-        chart_tab_breath: 'Sóng FarSense',
+        chart_tab_motion: 'Đường Doppler (dB)',
+        chart_tab_heatmap: 'Heatmap Doppler',
+        dkpi_energy: 'NĂNG LƯỢNG',
+        dkpi_vel: 'VẬN TỐC v(t)',
+        dkpi_acc: 'GIA TỐC a(t)',
+        dkpi_rms: 'RMS 42 SÓNG',
         metric_wave: 'CỬ CHỈ VẪY TAY',
         wave_idle: 'KHÔNG CÓ',
         wave_detected: 'PHÁT HIỆN',
@@ -55,12 +57,11 @@ const i18n = {
         caption_waiting_csi: 'Chờ dữ liệu CSI',
         caption_framerate: 'Tốc độ nhận gần nhất',
         presence_moving: 'CÓ CHUYỂN ĐỘNG',
-        presence_present: 'CÓ NGƯỜI',
-        presence_empty: 'KHÔNG CÓ NGƯỜI',
+        presence_empty: 'TĨNH LẶNG',
         presence_calibrating: 'ĐANG HIỆU CHUẨN',
         caption_moving: 'Phát hiện chuyển động người / bước đi / cử động',
-        caption_empty: 'Phòng trống tĩnh · Không phát hiện người',
-        caption_calibrating: 'Đang tích lũy tín hiệu pha để phân tích',
+        caption_empty: 'Không phát hiện chuyển động vĩ mô',
+        caption_calibrating: 'Đang tích lũy tín hiệu Doppler để hiệu chuẩn nền',
         label_chain: 'CHAIN',
         chart_empty_title: 'Đang chờ dữ liệu CSI',
         chart_empty_desc: 'Kết nối relay stream trên router để bắt đầu quan sát',
@@ -69,7 +70,7 @@ const i18n = {
         ctx_bw: 'Mã băng thông kênh',
         note_eyebrow: 'GHI CHÚ TÍN HIỆU',
         note_title: 'Đọc dữ liệu chính xác',
-        note_p1: 'Motion score dùng bộ lọc trung vị 21 frame (triệt tiêu gai đơn lẻ & gói khuyết subband) kết hợp năng lượng sê dịch Doppler (4–38 Hz) trên tích liên hợp chuẩn hóa RMS. Khi tín hiệu dịu, giữ nguyên tín hiệu gốc CSI Ratio đa cặp độc lập + Hampel/Detrend + FarSense BNR để đo nhịp thở.',
+        note_p1: 'Hệ thống phân tích chuyển động vĩ mô bằng STFT Doppler 2,5–45 Hz trên 42 sóng mang siêu phẳng tự hiệu chuẩn (bù AGC Block 2–3, lọc Hampel, Butterworth HP 2 Hz, Energy Gate mềm).',
         note_p2: 'Biên độ là giá trị I/Q thô, chưa quy đổi sang dBm. Tính năng Active Probing duy trì xung nhịp liên tục 20-50 Hz kể cả khi người dùng không dùng mạng.',
         footer_title: 'EDGE CSI DASHBOARD',
         footer_right: 'DỮ LIỆU XỬ LÝ TRỰC TIẾP TRÊN ROUTER',
@@ -206,27 +207,29 @@ const i18n = {
         metric_sc: 'SUBCARRIERS',
         metric_chains: 'ANTENNA CHAINS',
         metric_stability: 'STABILITY & QUALITY',
-        lbl_signal: 'Signal:',
-        lbl_smoothness: 'Smoothness:',
-        lbl_space: 'Space:',
+        lbl_signal: 'Signal',
+        lbl_smoothness: 'Smoothness',
+        lbl_space: 'Space',
         tech_details_show: '[+] Tech details',
         tech_details_hide: '[-] Collapse',
-        metric_motion: 'MOTION SCORE',
+        metric_motion: 'DOPPLER ENERGY',
         metric_distance: 'DISTANCE',
         env_los: 'Direct LoS',
         env_standard: 'Standard',
         env_nlos: 'Dense NLoS',
         path_loss_n: 'Exponent n:',
         btn_calibrate: 'Calibrate',
-        metric_presence: 'PRESENCE & ACTIVITY',
-        opt_empty_room: 'Empty room',
-        opt_human_present: 'Human present',
+        metric_presence: 'MOTION & ACTIVITY',
+        opt_empty_room: 'Static',
         opt_human_moving: 'Moving',
-        regime_micro: 'MICRO · FARSENSE',
-        regime_macro: 'MACRO · DOPPLER',
+        regime_macro: 'MACRO · DOPPLER 42S',
         regime_calib: 'CALIBRATING',
-        chart_tab_motion: 'Motion Score',
-        chart_tab_breath: 'FarSense Wave',
+        chart_tab_motion: 'Doppler Line (dB)',
+        chart_tab_heatmap: 'Doppler Heatmap',
+        dkpi_energy: 'ENERGY',
+        dkpi_vel: 'VELOCITY v(t)',
+        dkpi_acc: 'ACCEL a(t)',
+        dkpi_rms: '42-TONE RMS',
         metric_wave: 'HAND-WAVE GESTURE',
         wave_idle: 'NONE',
         wave_detected: 'DETECTED',
@@ -238,12 +241,11 @@ const i18n = {
         caption_waiting_csi: 'Waiting for CSI data',
         caption_framerate: 'Latest received rate',
         presence_moving: 'MOTION DETECTED',
-        presence_present: 'HUMAN PRESENT',
-        presence_empty: 'EMPTY ROOM',
+        presence_empty: 'STATIC',
         presence_calibrating: 'CALIBRATING',
         caption_moving: 'Detected body movement / walking / gestures',
-        caption_empty: 'Static empty room · No human detected',
-        caption_calibrating: 'Accumulating phase signals for analysis',
+        caption_empty: 'Static channel · No macro motion detected',
+        caption_calibrating: 'Accumulating Doppler baseline for analysis',
         label_chain: 'CHAIN',
         chart_empty_title: 'Waiting for CSI data',
         chart_empty_desc: 'Connect the router relay stream to begin telemetry',
@@ -252,7 +254,7 @@ const i18n = {
         ctx_bw: 'Channel bandwidth code',
         note_eyebrow: 'SIGNAL NOTES',
         note_title: 'Accurate Data Reading',
-        note_p1: 'Motion score applies a 21-frame median de-spike filter (rejecting partial-subband glitches) fused with RMS-normalized conjugate-product Doppler energy (4–38 Hz) for macro motion. In the calm regime, raw baseband CSI Ratio pairs with per-pair AGC tracking, Hampel filtering, and FarSense BNR detect stationary breathing.',
+        note_p1: 'Macro activity is analyzed via 2.5–45 Hz STFT Doppler over 42 auto-calibrated flattones (Block 2–3 AGC compensation, Hampel(7,3), 2 Hz Butterworth HP, and soft Energy Gate).',
         note_p2: 'Amplitude values are raw I/Q without dBm conversion. Active Probing maintains continuous 20-50 Hz packet rate even when users are idle.',
         footer_title: 'EDGE CSI DASHBOARD',
         footer_right: 'DATA PROCESSED ON-ROUTER',
@@ -443,16 +445,27 @@ const domElements = {
     stabilityCaption: document.getElementById('stability-caption'),
     stabilityLiveDot: document.getElementById('stability-live-dot'),
     motionValue: document.getElementById('motion-value'),
+    motionUnit: document.getElementById('motion-unit'),
     motionCaption: document.getElementById('motion-caption'),
     presenceRegimeChip: document.getElementById('presence-regime-chip'),
     optPresenceEmpty: document.getElementById('opt-presence-empty'),
-    optPresenceHuman: document.getElementById('opt-presence-human'),
     optPresenceMoving: document.getElementById('opt-presence-moving'),
     presenceValue: document.getElementById('presence-value'),
     presenceDetailChip: document.getElementById('presence-detail-chip'),
     presenceCaption: document.getElementById('presence-caption'),
     chartModeMotion: document.getElementById('chart-mode-motion'),
-    chartModeBreath: document.getElementById('chart-mode-breath'),
+    chartModeHeatmap: document.getElementById('chart-mode-heatmap'),
+    dopplerKpiBar: document.getElementById('doppler-kpi-bar'),
+    dkpiF90: document.getElementById('dkpi-f90'),
+    dkpiF90Pk: document.getElementById('dkpi-f90-pk'),
+    dkpiEnergy: document.getElementById('dkpi-energy'),
+    dkpiEnergyPk: document.getElementById('dkpi-energy-pk'),
+    dkpiVel: document.getElementById('dkpi-vel'),
+    dkpiVelPk: document.getElementById('dkpi-vel-pk'),
+    dkpiAcc: document.getElementById('dkpi-acc'),
+    dkpiAccPk: document.getElementById('dkpi-acc-pk'),
+    dkpiRms: document.getElementById('dkpi-rms'),
+    dkpiRmsPk: document.getElementById('dkpi-rms-pk'),
     distanceVal: document.getElementById('distance-val'),
     distanceZoneChip: document.getElementById('distance-zone-chip'),
     distanceCaption: document.getElementById('distance-caption'),
@@ -498,10 +511,10 @@ let currentProberConfig = {
 };
 
 let activeView = 'overview';
-let overviewChartMode = 'motion'; // 'motion' | 'breath'
+let overviewChartMode = 'heatmap'; // 'heatmap' | 'motion'
 let latestFrame = null;
+let latestDopplerSnapshot = null;
 let motionHistory = [];
-let breathWaveHistory = [];
 let receiveTimes = [];
 let frameRate = 0;
 let lastFrameAt = 0;
@@ -596,37 +609,37 @@ function updateStabilityUI(frame, isNewFrame) {
         let captionText = '';
 
         if (score >= 85) {
-            ratingText = currentLang === 'vi' ? 'Xuất sắc (Rất mượt mà)' : 'Excellent (Very Smooth)';
+            ratingText = currentLang === 'vi' ? 'Xuất sắc · Rất mượt' : 'Excellent · Smooth';
             ratingClass = 'stability-rating-badge rating-excellent';
             chipText = currentLang === 'vi' ? 'XUẤT SẮC' : 'EXCELLENT';
             chipCls = 'motion-chip chip-los';
             captionText = currentLang === 'vi'
-                ? 'Tác vụ phù hợp: Xem video 4K/8K, Họp trực tuyến HD, Game ping thấp'
-                : 'Suitable tasks: 4K/8K streaming, HD video conference, Low-ping gaming';
+                ? 'Phù hợp: Video 4K/8K, họp HD, game'
+                : 'Best for: 4K/8K video, HD calls, gaming';
         } else if (score >= 70) {
-            ratingText = currentLang === 'vi' ? 'Tốt (Ổn định)' : 'Good (Stable)';
+            ratingText = currentLang === 'vi' ? 'Tốt · Ổn định' : 'Good · Stable';
             ratingClass = 'stability-rating-badge rating-good';
             chipText = currentLang === 'vi' ? 'ỔN ĐỊNH' : 'STABLE';
             chipCls = 'motion-chip chip-multipath';
             captionText = currentLang === 'vi'
-                ? 'Tác vụ phù hợp: Xem phim Full HD, Họp video Meet/Teams, Lướt web nhanh'
-                : 'Suitable tasks: Full HD streaming, Video meetings, Fast web browsing';
+                ? 'Phù hợp: Phim Full HD, họp trực tuyến'
+                : 'Good for: Full HD video, meetings, web';
         } else if (score >= 50) {
-            ratingText = currentLang === 'vi' ? 'Khá (Bình thường)' : 'Fair (Normal)';
+            ratingText = currentLang === 'vi' ? 'Khá · Bình thường' : 'Fair · Normal';
             ratingClass = 'stability-rating-badge rating-fair';
             chipText = currentLang === 'vi' ? 'BÌNH THƯỜNG' : 'NORMAL';
             chipCls = 'motion-chip chip-dynamic';
             captionText = currentLang === 'vi'
-                ? 'Tác vụ phù hợp: Lướt mạng xã hội, Nghe nhạc, Đọc tin tức'
-                : 'Suitable tasks: Social media, Music streaming, News browsing';
+                ? 'Phù hợp: Lướt web, mạng xã hội, nhạc'
+                : 'Fair for: Social media, music, browsing';
         } else {
-            ratingText = currentLang === 'vi' ? 'Yếu (Chập chờn)' : 'Poor (Unstable)';
+            ratingText = currentLang === 'vi' ? 'Yếu · Chập chờn' : 'Poor · Unstable';
             ratingClass = 'stability-rating-badge rating-poor';
-            chipText = currentLang === 'vi' ? 'SÓNG YẾU' : 'WEAK SIGNAL';
+            chipText = currentLang === 'vi' ? 'SÓNG YẾU' : 'WEAK';
             chipCls = 'motion-chip chip-weak';
             captionText = currentLang === 'vi'
-                ? 'Khuyến nghị: Tín hiệu suy giảm, nên di chuyển thiết bị lại gần router hơn'
-                : 'Recommendation: Signal degraded, consider moving closer to router';
+                ? 'Sóng yếu · Đưa thiết bị gần router hơn'
+                : 'Weak signal · Move closer to router';
         }
 
         if (domElements.stabilityRatingLabel) {
@@ -643,54 +656,88 @@ function updateStabilityUI(frame, isNewFrame) {
         const rssi = frame.rssi_comb_db !== undefined ? Number(frame.rssi_comb_db) : -60;
         if (domElements.pillSignalVal) {
             if (rssi >= -50) {
-                domElements.pillSignalVal.textContent = currentLang === 'vi' ? `Rất mạnh (${rssi} dBm)` : `Very strong (${rssi} dBm)`;
-                if (domElements.pillSignal) domElements.pillSignal.className = 'friendly-pill pill-status-excellent';
+                domElements.pillSignalVal.textContent = currentLang === 'vi' ? `Mạnh (${rssi})` : `Strong (${rssi})`;
+                if (domElements.pillSignal) {
+                    domElements.pillSignal.className = 'friendly-pill pill-status-excellent';
+                    domElements.pillSignal.title = currentLang === 'vi' ? `Rất mạnh (${rssi} dBm)` : `Very strong (${rssi} dBm)`;
+                }
             } else if (rssi >= -65) {
-                domElements.pillSignalVal.textContent = currentLang === 'vi' ? `Tốt (${rssi} dBm)` : `Good (${rssi} dBm)`;
-                if (domElements.pillSignal) domElements.pillSignal.className = 'friendly-pill pill-status-good';
+                domElements.pillSignalVal.textContent = currentLang === 'vi' ? `Tốt (${rssi})` : `Good (${rssi})`;
+                if (domElements.pillSignal) {
+                    domElements.pillSignal.className = 'friendly-pill pill-status-good';
+                    domElements.pillSignal.title = currentLang === 'vi' ? `Tốt (${rssi} dBm)` : `Good (${rssi} dBm)`;
+                }
             } else if (rssi >= -75) {
-                domElements.pillSignalVal.textContent = currentLang === 'vi' ? `Khá (${rssi} dBm)` : `Fair (${rssi} dBm)`;
-                if (domElements.pillSignal) domElements.pillSignal.className = 'friendly-pill pill-status-warn';
+                domElements.pillSignalVal.textContent = currentLang === 'vi' ? `Khá (${rssi})` : `Fair (${rssi})`;
+                if (domElements.pillSignal) {
+                    domElements.pillSignal.className = 'friendly-pill pill-status-warn';
+                    domElements.pillSignal.title = currentLang === 'vi' ? `Khá (${rssi} dBm)` : `Fair (${rssi} dBm)`;
+                }
             } else {
-                domElements.pillSignalVal.textContent = currentLang === 'vi' ? `Yếu (${rssi} dBm)` : `Weak (${rssi} dBm)`;
-                if (domElements.pillSignal) domElements.pillSignal.className = 'friendly-pill pill-status-bad';
+                domElements.pillSignalVal.textContent = currentLang === 'vi' ? `Yếu (${rssi})` : `Weak (${rssi})`;
+                if (domElements.pillSignal) {
+                    domElements.pillSignal.className = 'friendly-pill pill-status-bad';
+                    domElements.pillSignal.title = currentLang === 'vi' ? `Yếu (${rssi} dBm)` : `Weak (${rssi} dBm)`;
+                }
             }
         }
 
         // 3. Friendly Pill 2: Smoothness / stability
         if (domElements.pillJitterVal) {
             if (varTime <= 0.025) {
-                domElements.pillJitterVal.textContent = currentLang === 'vi' ? 'Rất cao (Không trễ)' : 'High (Zero Lag)';
-                if (domElements.pillJitter) domElements.pillJitter.className = 'friendly-pill pill-status-excellent';
+                domElements.pillJitterVal.textContent = currentLang === 'vi' ? 'Rất mượt' : 'High';
+                if (domElements.pillJitter) {
+                    domElements.pillJitter.className = 'friendly-pill pill-status-excellent';
+                    domElements.pillJitter.title = currentLang === 'vi' ? 'Rất cao (Không trễ)' : 'High (Zero Lag)';
+                }
             } else if (varTime <= 0.070) {
-                domElements.pillJitterVal.textContent = currentLang === 'vi' ? 'Tốt (Dao động nhẹ)' : 'Good (Slight Jitter)';
-                if (domElements.pillJitter) domElements.pillJitter.className = 'friendly-pill pill-status-good';
+                domElements.pillJitterVal.textContent = currentLang === 'vi' ? 'Ổn định' : 'Good';
+                if (domElements.pillJitter) {
+                    domElements.pillJitter.className = 'friendly-pill pill-status-good';
+                    domElements.pillJitter.title = currentLang === 'vi' ? 'Tốt (Dao động nhẹ)' : 'Good (Slight Jitter)';
+                }
             } else {
-                domElements.pillJitterVal.textContent = currentLang === 'vi' ? 'Có dao động / Cử động' : 'Dynamic / Movement';
-                if (domElements.pillJitter) domElements.pillJitter.className = 'friendly-pill pill-status-warn';
+                domElements.pillJitterVal.textContent = currentLang === 'vi' ? 'Dao động' : 'Dynamic';
+                if (domElements.pillJitter) {
+                    domElements.pillJitter.className = 'friendly-pill pill-status-warn';
+                    domElements.pillJitter.title = currentLang === 'vi' ? 'Có dao động / Cử động' : 'Dynamic / Movement';
+                }
             }
         }
 
         // 4. Friendly Pill 3: Space / Environment
         if (domElements.pillEnvVal) {
             if (statusText === 'clean_los' || losRatio >= 0.70) {
-                domElements.pillEnvVal.textContent = currentLang === 'vi' ? 'Trực diện (LoS)' : 'Direct LoS';
-                if (domElements.pillEnv) domElements.pillEnv.className = 'friendly-pill pill-status-excellent';
+                domElements.pillEnvVal.textContent = currentLang === 'vi' ? 'Trực diện' : 'Direct LoS';
+                if (domElements.pillEnv) {
+                    domElements.pillEnv.className = 'friendly-pill pill-status-excellent';
+                    domElements.pillEnv.title = currentLang === 'vi' ? 'Trực diện (LoS)' : 'Direct LoS';
+                }
             } else if (statusText === 'multipath_stable' || losRatio >= 0.35) {
-                domElements.pillEnvVal.textContent = currentLang === 'vi' ? 'Trong phòng' : 'Indoor Room';
-                if (domElements.pillEnv) domElements.pillEnv.className = 'friendly-pill pill-status-good';
+                domElements.pillEnvVal.textContent = currentLang === 'vi' ? 'Trong phòng' : 'Indoor';
+                if (domElements.pillEnv) {
+                    domElements.pillEnv.className = 'friendly-pill pill-status-good';
+                    domElements.pillEnv.title = currentLang === 'vi' ? 'Trong phòng (Đa đường ổn định)' : 'Indoor Room';
+                }
             } else if (statusText === 'deep_fade') {
                 domElements.pillEnvVal.textContent = currentLang === 'vi' ? 'Lõm sóng' : 'Deep Fade';
-                if (domElements.pillEnv) domElements.pillEnv.className = 'friendly-pill pill-status-bad';
+                if (domElements.pillEnv) {
+                    domElements.pillEnv.className = 'friendly-pill pill-status-bad';
+                    domElements.pillEnv.title = currentLang === 'vi' ? 'Lõm sóng tần số (Deep Fade)' : 'Deep Fade';
+                }
             } else {
-                domElements.pillEnvVal.textContent = currentLang === 'vi' ? 'Góc khuất' : 'Blocked / NLoS';
-                if (domElements.pillEnv) domElements.pillEnv.className = 'friendly-pill pill-status-warn';
+                domElements.pillEnvVal.textContent = currentLang === 'vi' ? 'Khuất NLoS' : 'NLoS';
+                if (domElements.pillEnv) {
+                    domElements.pillEnv.className = 'friendly-pill pill-status-warn';
+                    domElements.pillEnv.title = currentLang === 'vi' ? 'Góc khuất (NLoS)' : 'Blocked / NLoS';
+                }
             }
         }
 
         // 5. Update Caption
         if (domElements.stabilityCaption) {
             domElements.stabilityCaption.textContent = captionText;
+            domElements.stabilityCaption.title = captionText;
         }
 
         // 6. Update Technical details (Collapsible)
@@ -700,7 +747,8 @@ function updateStabilityUI(frame, isNewFrame) {
                 : (currentLang === 'vi' ? 'Ổn định' : 'Stable');
         }
         if (domElements.techFadeVal) {
-            domElements.techFadeVal.textContent = `${fadeRatio.toFixed(1)}x` + (deepFadeWarn ? (currentLang === 'vi' ? ' (Cảnh báo)' : ' (Warn)') : '');
+            domElements.techFadeVal.textContent = `${fadeRatio.toFixed(1)}x` + (deepFadeWarn ? ' (!)' : '');
+            domElements.techFadeVal.title = `${fadeRatio.toFixed(1)}x` + (deepFadeWarn ? (currentLang === 'vi' ? ' (Cảnh báo Deep Fade)' : ' (Deep Fade Warning)') : '');
         }
         if (domElements.techKVal) {
             domElements.techKVal.textContent = `${kRician.toFixed(1)}`;
@@ -744,32 +792,23 @@ function updateStabilityUI(frame, isNewFrame) {
 
 function updatePresenceUI(frame) {
     const status = frame.presence_status || 'calibrating';
-    const regime = frame.sensing_regime || 'calibrating';
     const macroActivity = frame.macro_activity || 'none';
-    const bpm = Number(frame.breath_bpm) || 0;
-    const bnr = Number(frame.breath_bnr !== undefined ? frame.breath_bnr : frame.breath_quality) || 0;
     const motionScore = Number(frame.motion_score) || 0;
 
     if (domElements.optPresenceEmpty) {
         domElements.optPresenceEmpty.className = 'presence-opt-pill' + (status === 'empty_room' ? ' active-empty' : '');
-    }
-    if (domElements.optPresenceHuman) {
-        domElements.optPresenceHuman.className = 'presence-opt-pill' + (status === 'human_present' ? ' active-human' : '');
     }
     if (domElements.optPresenceMoving) {
         domElements.optPresenceMoving.className = 'presence-opt-pill' + (status === 'human_moving' ? ' active-moving' : '');
     }
 
     if (domElements.presenceRegimeChip) {
-        if (regime === 'macro_motion' || status === 'human_moving') {
-            domElements.presenceRegimeChip.className = 'motion-chip regime-macro';
-            domElements.presenceRegimeChip.textContent = t('regime_macro');
-        } else if (regime === 'micro_farsense' && status !== 'calibrating') {
-            domElements.presenceRegimeChip.className = 'motion-chip regime-micro';
-            domElements.presenceRegimeChip.textContent = t('regime_micro');
-        } else {
+        if (status === 'calibrating') {
             domElements.presenceRegimeChip.className = 'motion-chip';
             domElements.presenceRegimeChip.textContent = t('regime_calib');
+        } else {
+            domElements.presenceRegimeChip.className = 'motion-chip regime-macro';
+            domElements.presenceRegimeChip.textContent = t('regime_macro');
         }
     }
 
@@ -788,35 +827,25 @@ function updatePresenceUI(frame) {
                 : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : `DFS ${dopScore.toFixed(2)}`);
             if (isWave) {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
-                    ? `Nhánh vĩ mô · Phát hiện vẫy tay (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`
-                    : `Macro branch · Hand-wave detected (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`;
+                    ? `Phát hiện vẫy tay (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`
+                    : `Hand-wave detected (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`;
             } else if (Math.abs(dopHz) >= 4) {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
-                    ? `Vĩ mô · Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`
-                    : `Macro · Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`;
+                    ? `Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`
+                    : `Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`;
             } else {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
                     ? `Tín hiệu xáo động · Motion ${motionScore.toFixed(2)}`
                     : `Disturbed signal · Motion ${motionScore.toFixed(2)}`;
             }
-        } else if (status === 'human_present') {
-            domElements.presenceValue.textContent = frame.breath_valid && bpm > 0
-                ? `${bpm.toFixed(1)} BPM`
-                : t('presence_present');
-            domElements.presenceDetailChip.className = 'motion-chip motion-quiet';
-            domElements.presenceDetailChip.textContent = frame.is_sleeping
-                ? (currentLang === 'vi' ? 'NGỦ' : 'SLEEP')
-                : `BNR ${bnr.toFixed(2)}`;
-            domElements.presenceCaption.textContent = frame.is_sleeping
-                ? (currentLang === 'vi' ? 'Tín hiệu dịu · FarSense nhận diện đang ngủ / thở đều' : 'Calm signal · FarSense steady sleep breathing')
-                : (currentLang === 'vi' ? 'Tín hiệu dịu · FarSense xác nhận có người ngồi im' : 'Calm signal · FarSense stationary breathing');
         } else if (status === 'empty_room') {
-            domElements.presenceValue.textContent = currentLang === 'vi' ? 'Không người' : 'Empty';
-            domElements.presenceDetailChip.className = 'motion-chip';
-            domElements.presenceDetailChip.textContent = `BNR ${bnr.toFixed(2)}`;
-            domElements.presenceCaption.textContent = currentLang === 'vi'
-                ? 'Tín hiệu dịu · FarSense không thấy nhịp thở'
-                : 'Calm signal · FarSense sees empty noise floor';
+            const dopEnergy = Number(frame.doppler_energy_db) || 0;
+            domElements.presenceValue.textContent = t('presence_empty');
+            domElements.presenceDetailChip.className = 'motion-chip motion-quiet';
+            domElements.presenceDetailChip.textContent = Boolean(frame.doppler_ready)
+                ? `${dopEnergy.toFixed(1)} dB`
+                : 'QUIET';
+            domElements.presenceCaption.textContent = t('caption_empty');
         } else {
             domElements.presenceValue.textContent = t('presence_calibrating');
             domElements.presenceDetailChip.className = 'motion-chip';
@@ -830,8 +859,18 @@ function updateDomMetrics(frame, isNewFrame, now) {
     updateStabilityUI(frame, isNewFrame);
     updatePresenceUI(frame);
 
+    const isDopplerReady = Boolean(frame.doppler_ready);
+    const energyDb = Number(frame.doppler_energy_db) || 0;
+    const dopHz = Number(frame.doppler_hz) || 0;
+    const dopVel = Number(frame.doppler_velocity_mps) || 0;
+
     if (domElements.motionValue) {
-        domElements.motionValue.textContent = (Number(frame.motion_score) || 0).toFixed(4);
+        domElements.motionValue.textContent = isDopplerReady
+            ? energyDb.toFixed(1)
+            : (Number(frame.motion_score) || 0).toFixed(4);
+    }
+    if (domElements.motionUnit) {
+        domElements.motionUnit.textContent = isDopplerReady ? 'dB' : '';
     }
 
     const thresHigh = Number(frame.motion_threshold_high) || 0;
@@ -843,7 +882,8 @@ function updateDomMetrics(frame, isNewFrame, now) {
             motionChipEl.textContent = currentLang === 'vi' ? 'CHỜ NỀN' : 'CALIB';
         } else {
             const score = Number(frame.motion_score) || 0;
-            if (score >= thresHigh) {
+            const isMoving = Boolean(frame.presence_detected && frame.presence_status === 'human_moving') || (score >= thresHigh);
+            if (isMoving) {
                 motionChipEl.className = 'motion-chip motion-active';
                 motionChipEl.textContent = currentLang === 'vi' ? 'ĐỘNG' : 'MOTION';
             } else {
@@ -854,23 +894,18 @@ function updateDomMetrics(frame, isNewFrame, now) {
     }
 
     if (domElements.motionCaption) {
-        const dopScore = Number(frame.doppler_score) || 0;
-        const dopHz = Number(frame.doppler_hz) || 0;
-        if (!frame.motion_ready) {
+        if (isDopplerReady) {
             domElements.motionCaption.textContent = currentLang === 'vi'
-                ? `Cửa sổ trung vị ${frame.motion_window_samples || 0}/21 frame`
-                : `Median window ${frame.motion_window_samples || 0}/21 frames`;
+                ? `f₉₀: ${dopHz.toFixed(1)} Hz · ${dopVel.toFixed(2)} m/s`
+                : `f₉₀: ${dopHz.toFixed(1)} Hz · ${dopVel.toFixed(2)} m/s`;
         } else if (!frame.motion_calibrated) {
-            domElements.motionCaption.textContent = frame.motion_calibration_stable
-                ? (currentLang === 'vi' ? `Hiệu chuẩn nền · ${frame.motion_calibration_frames || 0}/40 mẫu ổn định` : `Calibrating baseline · ${frame.motion_calibration_frames || 0}/40 stable`)
-                : (currentLang === 'vi' ? `Tín hiệu dao động · chờ ổn định ${frame.motion_calibration_frames || 0}/40` : `Jittering · awaiting baseline ${frame.motion_calibration_frames || 0}/40`);
-        } else {
-            const dopTxt = Math.abs(dopHz) >= 4
-                ? `${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz`
-                : `DFS ${dopScore.toFixed(3)}`;
             domElements.motionCaption.textContent = currentLang === 'vi'
-                ? `Trung vị 21f · ${dopTxt}`
-                : `21f median · ${dopTxt}`;
+                ? `Hiệu chuẩn 42 sóng · ${frame.motion_calibration_frames || 0}/40`
+                : `Calibrating 42 tones · ${frame.motion_calibration_frames || 0}/40`;
+        } else {
+            domElements.motionCaption.textContent = currentLang === 'vi'
+                ? `Tín hiệu dự phòng · Motion ${(Number(frame.motion_score) || 0).toFixed(3)}`
+                : `Fallback mode · Motion ${(Number(frame.motion_score) || 0).toFixed(3)}`;
         }
     }
 
@@ -1586,8 +1621,10 @@ async function setView(view) {
         if (chartPanel) { chartPanel.hidden = false; chartPanel.style.display = ''; }
         if (overviewTechPanel) { overviewTechPanel.hidden = false; overviewTechPanel.style.display = ''; }
         if (gestureVPanel) { gestureVPanel.hidden = true; gestureVPanel.style.display = 'none'; }
-        document.getElementById('chart-kicker').textContent = viewDict[view].kicker;
-        document.getElementById('chart-title').textContent = viewDict[view].chart;
+        updateOverviewChartHeader();
+        if (overviewChartMode === 'heatmap' || overviewChartMode === 'motion') {
+            pollDopplerHeatmap();
+        }
     }
 
     const chainCtrl = document.getElementById('chain-control');
@@ -1833,9 +1870,8 @@ async function requestCalibration() {
             throw new Error(`Calibration request failed: ${details}`);
         }
         motionHistory = [];
-        breathWaveHistory = [];
+        latestDopplerSnapshot = null;
         if (domElements.optPresenceEmpty) domElements.optPresenceEmpty.className = 'presence-opt-pill';
-        if (domElements.optPresenceHuman) domElements.optPresenceHuman.className = 'presence-opt-pill';
         if (domElements.optPresenceMoving) domElements.optPresenceMoving.className = 'presence-opt-pill';
         if (domElements.presenceRegimeChip) {
             domElements.presenceRegimeChip.className = 'motion-chip';
@@ -1904,11 +1940,16 @@ function acceptFrame(frame) {
             frameRate = average > 0 ? 1000 / average : 0;
         }
 
-        const score = Number(frame.motion_score) || 0;
-        motionHistory.push({ time: now, score: score });
+        const val = frame.doppler_ready
+            ? (Number(frame.doppler_energy_db) || 0)
+            : (Number(frame.motion_score) || 0);
+        motionHistory.push({
+            time: now,
+            score: val,
+            isDb: Boolean(frame.doppler_ready),
+            f90: Number(frame.doppler_hz) || 0
+        });
         if (motionHistory.length > 180) motionHistory.shift();
-        breathWaveHistory.push(Number(frame.breath_wave) || 0);
-        if (breathWaveHistory.length > 240) breathWaveHistory.shift();
     }
 
     if (activeView === 'gesture_v' && isNewFrame) {
@@ -1921,7 +1962,11 @@ function acceptFrame(frame) {
         updateDomMetrics(frame, isNewFrame, now);
     }
 
-    scheduleRender();
+    const dopplerPolledView = activeView === 'overview' &&
+        (overviewChartMode === 'heatmap' || (overviewChartMode === 'motion' && Boolean(latestDopplerSnapshot?.ready)));
+    if (!dopplerPolledView) {
+        scheduleRender();
+    }
 }
 
 let csiEventSource = null;
@@ -1986,10 +2031,193 @@ function resizeCanvas() {
     scheduleRender();
 }
 
+const DOPPLER_COLOR_LUT = (() => {
+    const stops = [
+        [0.00, [13, 22, 34]],
+        [0.22, [20, 48, 88]],
+        [0.45, [14, 116, 144]],
+        [0.68, [234, 179, 8]],
+        [0.86, [249, 115, 22]],
+        [1.00, [239, 68, 68]]
+    ];
+    const lut = new Array(256);
+    for (let k = 0; k < 256; k++) {
+        const t = k / 255;
+        let col = 'rgb(239,68,68)';
+        for (let i = 0; i < stops.length - 1; i++) {
+            const [t0, c0] = stops[i];
+            const [t1, c1] = stops[i + 1];
+            if (t <= t1) {
+                const f = (t - t0) / Math.max(1e-6, t1 - t0);
+                const r = Math.round(c0[0] + f * (c1[0] - c0[0]));
+                const g = Math.round(c0[1] + f * (c1[1] - c0[1]));
+                const b = Math.round(c0[2] + f * (c1[2] - c0[2]));
+                col = `rgb(${r},${g},${b})`;
+                break;
+            }
+        }
+        lut[k] = col;
+    }
+    return lut;
+})();
+
+function dopplerColor(dbVal) {
+    const idx = Math.max(0, Math.min(255, Math.round((Number(dbVal) || 0) * (255 / 30))));
+    return DOPPLER_COLOR_LUT[idx];
+}
+
+function updateDopplerKpiUI(mon) {
+    const m = mon?.metrics;
+    if (!m) return;
+    const pkLbl = currentLang === 'vi' ? 'Đỉnh 10s' : '10s peak';
+    if (domElements.dkpiF90) domElements.dkpiF90.textContent = `${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz`;
+    if (domElements.dkpiF90Pk) domElements.dkpiF90Pk.textContent = `${pkLbl}: ${Number(m.doppler_f90_peak_hz || 0).toFixed(1)} Hz`;
+    if (domElements.dkpiEnergy) domElements.dkpiEnergy.textContent = `${Number(m.energy_db || 0).toFixed(1)} dB`;
+    if (domElements.dkpiEnergyPk) domElements.dkpiEnergyPk.textContent = `${pkLbl}: ${Number(m.energy_peak_db || 0).toFixed(1)} dB`;
+    if (domElements.dkpiVel) domElements.dkpiVel.textContent = `${Number(m.velocity_mps || 0).toFixed(2)} m/s`;
+    if (domElements.dkpiVelPk) domElements.dkpiVelPk.textContent = `${pkLbl}: ${Number(m.velocity_peak_mps || 0).toFixed(2)} m/s`;
+    if (domElements.dkpiAcc) domElements.dkpiAcc.textContent = `${Number(m.accel_mps2 || 0).toFixed(1)} m/s²`;
+    if (domElements.dkpiAccPk) domElements.dkpiAccPk.textContent = `${pkLbl}: ${Number(m.accel_peak_mps2 || 0).toFixed(1)} m/s²`;
+    if (domElements.dkpiRms) domElements.dkpiRms.textContent = `${Number(m.rms_db || 0).toFixed(2)} dB`;
+    if (domElements.dkpiRmsPk) domElements.dkpiRmsPk.textContent = `${pkLbl}: ${Number(m.rms_peak_db || 0).toFixed(2)} dB`;
+}
+
+function drawDopplerHeatmap(mon, width, height) {
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const padL = 54 * ratio, padR = 54 * ratio, padT = 14 * ratio, padB = 28 * ratio;
+    const plotW = Math.max(40, width - padL - padR), plotH = Math.max(40, height - padT - padB);
+    const end = Math.max(10, mon?.end_t ?? 0), start = end - 10;
+    const fMin = 2.5, fMax = 45.0;
+    const x = tv => padL + plotW * (tv - start) / 10;
+    const y = f => padT + plotH * (fMax - Math.max(fMin, Math.min(fMax, f))) / (fMax - fMin);
+
+    context.fillStyle = '#0d1622';
+    context.fillRect(padL, padT, plotW, plotH);
+
+    const times = mon?.doppler_t ?? [], cols = mon?.doppler_db ?? [], freqs = mon?.freqs_hz ?? [];
+    if (mon?.ready && times.length && cols.length && freqs.length) {
+        context.save();
+        context.beginPath();
+        context.rect(padL, padT, plotW, plotH);
+        context.clip();
+        const stepW = Math.max(2 * ratio, plotW * 0.085 / 10 + ratio);
+        const cellH = plotH / freqs.length + ratio;
+        for (let j = 0; j < times.length; j++) {
+            const tj = times[j];
+            if (tj < start - 0.15 || tj > end + 0.1) continue;
+            const x0 = x(tj) - stepW * 0.5;
+            const col = cols[j];
+            for (let fi = 0; fi < freqs.length; fi++) {
+                context.fillStyle = dopplerColor(col[fi] ?? 0);
+                const y0 = padT + plotH - (fi + 1) * (plotH / freqs.length);
+                context.fillRect(x0, y0, stepW, cellH);
+            }
+        }
+        const f90Pts = (mon.doppler_f90 ?? []).filter(([, v]) => Number.isFinite(v));
+        if (f90Pts.length >= 2) {
+            context.beginPath();
+            f90Pts.forEach(([pt, pv], idx) => {
+                const px = x(pt);
+                const py = y(Math.max(fMin, pv));
+                if (idx === 0) context.moveTo(px, py);
+                else context.lineTo(px, py);
+            });
+            context.strokeStyle = 'rgba(255,255,255,0.92)';
+            context.lineWidth = 2 * ratio;
+            context.setLineDash([5 * ratio, 4 * ratio]);
+            context.stroke();
+            context.setLineDash([]);
+        }
+        context.restore();
+    } else {
+        const calFrames = Number(latestFrame?.motion_calibration_frames || 0);
+        context.save();
+        context.fillStyle = 'rgba(159, 179, 197, 0.85)';
+        context.font = `${12.5 * ratio}px "DM Mono", monospace`;
+        context.textAlign = 'center';
+        context.textBaseline = 'middle';
+        context.fillText(
+            currentLang === 'vi'
+                ? `Đang hiệu chuẩn 42 sóng Doppler (${calFrames}/160 mẫu nền)...`
+                : `Calibrating 42-tone Doppler (${calFrames}/160 baseline frames)...`,
+            padL + plotW / 2,
+            padT + plotH / 2
+        );
+        context.restore();
+    }
+
+    // Lưới tần số 5..45 Hz
+    context.font = `${11 * ratio}px "DM Mono", monospace`;
+    context.textBaseline = 'middle';
+    for (const fTick of [5, 15, 25, 35, 45]) {
+        const gy = y(fTick);
+        context.strokeStyle = 'rgba(255,255,255,0.12)';
+        context.lineWidth = 1 * ratio;
+        context.setLineDash([3 * ratio, 4 * ratio]);
+        context.beginPath();
+        context.moveTo(padL, gy);
+        context.lineTo(padL + plotW, gy);
+        context.stroke();
+        context.setLineDash([]);
+        context.fillStyle = '#9fb3c5';
+        context.textAlign = 'right';
+        context.fillText(`${fTick} Hz`, padL - 6 * ratio, gy);
+    }
+
+    // Thanh thang màu dB bên phải (0 -> +30 dB theo chuẩn STFT Heatmap)
+    const barX = padL + plotW + 10 * ratio;
+    const barW = 10 * ratio;
+    const barGrad = context.createLinearGradient(0, padT + plotH, 0, padT);
+    barGrad.addColorStop(0.00, '#0d1622');
+    barGrad.addColorStop(0.22, '#143058');
+    barGrad.addColorStop(0.45, '#0e7490');
+    barGrad.addColorStop(0.68, '#eab308');
+    barGrad.addColorStop(0.86, '#f97316');
+    barGrad.addColorStop(1.00, '#ef4444');
+    context.fillStyle = barGrad;
+    context.fillRect(barX, padT, barW, plotH);
+    context.strokeStyle = 'rgba(255,255,255,0.18)';
+    context.lineWidth = 1 * ratio;
+    context.strokeRect(barX, padT, barW, plotH);
+
+    context.fillStyle = '#9fb3c5';
+    context.font = `${10 * ratio}px "DM Mono", monospace`;
+    context.textAlign = 'left';
+    context.textBaseline = 'top';
+    context.fillText('+30', barX + barW + 4 * ratio, padT);
+    context.textBaseline = 'middle';
+    context.fillText('+15', barX + barW + 4 * ratio, padT + plotH / 2);
+    context.textBaseline = 'bottom';
+    context.fillText('0 dB', barX + barW + 4 * ratio, padT + plotH);
+
+    // Mốc thời gian 10s
+    context.fillStyle = '#a9b8c7';
+    context.font = `${12 * ratio}px "DM Mono", monospace`;
+    context.textBaseline = 'alphabetic';
+    context.textAlign = 'left';
+    context.fillText(`${start.toFixed(1)} s`, padL, height - 7 * ratio);
+    context.textAlign = 'right';
+    context.fillText(`${end.toFixed(1)} s`, padL + plotW, height - 7 * ratio);
+}
+
 function drawCurrent() {
     const width = canvas.width;
     const height = canvas.height;
     context.clearRect(0, 0, width, height);
+
+    if (activeView === 'overview' && overviewChartMode === 'heatmap') {
+        if (latestDopplerSnapshot || (latestFrame && Array.isArray(latestFrame.chains) && latestFrame.chains.length > 0)) {
+            emptyOverlay.hidden = true;
+            const mon = latestDopplerSnapshot || { ready: false, end_t: 10, metrics: {} };
+            drawDopplerHeatmap(mon, width, height);
+            const m = mon.metrics || {};
+            setLegend([
+                { name: `STFT (2.5–45 Hz · f₉₀: ${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz)`, color: '#f97316' },
+                { name: `v(t): ${Number(m.velocity_mps || 0).toFixed(2)} m/s · Năng lượng: ${Number(m.energy_db || 0).toFixed(1)} dB`, color: '#ffffff' }
+            ]);
+            return;
+        }
+    }
 
     if (!latestFrame || !Array.isArray(latestFrame.chains) || latestFrame.chains.length === 0) {
         emptyOverlay.hidden = false;
@@ -2004,25 +2232,12 @@ function drawCurrent() {
     if (activeView === 'overview') {
         const isCalibrated = Boolean(latestFrame.motion_calibrated);
 
-        if (overviewChartMode === 'breath') {
-            const bValues = breathWaveHistory.slice();
-            if (bValues.length === 0) {
-                drawLineChart([0], '#34d399', width, height, 'FarSense wave', false, []);
-            } else {
-                drawLineChart(bValues, '#34d399', width, height, 'FarSense wave', false, []);
-            }
-            const bpmTxt = latestFrame.breath_valid && Number(latestFrame.breath_bpm) > 0
-                ? `${Number(latestFrame.breath_bpm).toFixed(1)} BPM`
-                : t('presence_calibrating');
-            const bnrTxt = (Number(latestFrame.breath_bnr !== undefined ? latestFrame.breath_bnr : latestFrame.breath_quality) || 0).toFixed(3);
-            setLegend([
-                { name: `FarSense (${bpmTxt} · BNR ${bnrTxt})`, color: '#34d399' },
-                { name: `Motion: ${(Number(latestFrame.motion_score) || 0).toFixed(4)}`, color: '#00e5ff' }
-            ]);
-            return;
-        }
-
-        const values = motionHistory.map(entry => entry.score);
+        const stftLineValues = (latestDopplerSnapshot && latestDopplerSnapshot.ready && Array.isArray(latestDopplerSnapshot.energy_db) && latestDopplerSnapshot.energy_db.length >= 2)
+            ? latestDopplerSnapshot.energy_db.map(pt => Number(pt[1]) || 0)
+            : [];
+        const values = stftLineValues.length > 0
+            ? stftLineValues
+            : motionHistory.map(entry => entry.score);
         if (values.length === 0) {
             const ratio = Math.max(1, window.devicePixelRatio || 1);
             const left = 62 * ratio;
@@ -2046,22 +2261,29 @@ function drawCurrent() {
             context.textBaseline = 'middle';
             context.fillText(
                 currentLang === 'vi'
-                    ? `Đang tích lũy tương quan (${latestFrame.motion_window_samples || 0}/20 frame)...`
-                    : `Buffering correlation (${latestFrame.motion_window_samples || 0}/20 frames)...`,
+                    ? `Đang hiệu chuẩn 42 sóng Doppler (${latestFrame.motion_calibration_frames || 0}/160)...`
+                    : `Calibrating 42-tone Doppler (${latestFrame.motion_calibration_frames || 0}/160)...`,
                 (left + width - right) / 2,
                 top + plotHeight / 2
             );
             context.restore();
         } else {
-            drawLineChart(values, '#00e5ff', width, height, 'Motion score', false, []);
+            const isDb = Boolean(latestFrame.doppler_ready || stftLineValues.length > 0);
+            drawLineChart(values, '#00e5ff', width, height, isDb ? 'Doppler (dB)' : 'Motion score', false, []);
         }
 
+        const isDb = Boolean(latestFrame.doppler_ready);
         const legend = [
-            { name: `Motion score: ${(Number(latestFrame.motion_score) || 0).toFixed(4)}`, color: '#00e5ff' }
+            {
+                name: isDb
+                    ? `Năng lượng Doppler: ${(Number(latestFrame.doppler_energy_db) || 0).toFixed(1)} dB · f₉₀: ${(Number(latestFrame.doppler_hz) || 0).toFixed(1)} Hz`
+                    : `Motion score: ${(Number(latestFrame.motion_score) || 0).toFixed(4)}`,
+                color: '#00e5ff'
+            }
         ];
         if (!isCalibrated) {
             legend.push({
-                name: currentLang === 'vi' ? `Đang hiệu chuẩn (${latestFrame.motion_calibration_frames || 0}/40)` : `Calibrating (${latestFrame.motion_calibration_frames || 0}/40)`,
+                name: currentLang === 'vi' ? `Đang hiệu chuẩn 42 sóng (${latestFrame.motion_calibration_frames || 0}/160)` : `Calibrating 42 tones (${latestFrame.motion_calibration_frames || 0}/160)`,
                 color: '#8fa0b7'
             });
         }
@@ -2184,6 +2406,16 @@ function setLegend(items) {
 // ============================================================================
 let cfrState = {
     running: false,
+    profile: 'demo',
+    probe_interval_ms: 10,
+    probe_protocol: 'mixed',
+    record_raw: false,
+    strict_80mhz: false,
+    filter_mac: false,
+    raw_bytes: 0,
+    sha256: '',
+    stimulus: { sent: 0, replies: 0, timeouts: 0, missed: 0, actual_hz: 0 },
+    stimulus_available: false,
     target_mac: '',
     target_ip: '',
     iface: '',
@@ -2206,6 +2438,8 @@ const cfrElements = {
     startBtn: document.getElementById('cfr-start-btn'),
     stopBtn: document.getElementById('cfr-stop-btn'),
     downloadBtn: document.getElementById('cfr-download-btn'),
+    stimulusBtn: document.getElementById('cfr-stimulus-btn'),
+    recordRawChk: document.getElementById('cfr-record-raw-chk'),
     bandwidthSelect: document.getElementById('cfr-bandwidth-select'),
     bandwidthDisplay: document.getElementById('cfr-bandwidth-display'),
     bwHint: document.getElementById('cfr-bw-hint'),
@@ -2215,6 +2449,8 @@ const cfrElements = {
     chipsetDisplay: document.getElementById('cfr-chipset-display'),
     pidDisplay: document.getElementById('cfr-pid-display'),
     uptimeDisplay: document.getElementById('cfr-uptime-display'),
+    stimulusDisplay: document.getElementById('cfr-stimulus-display'),
+    rawShaDisplay: document.getElementById('cfr-raw-sha-display'),
     errorBanner: document.getElementById('cfr-error-banner')
 };
 
@@ -2411,6 +2647,37 @@ function renderCfrUI() {
         cfrElements.uptimeDisplay.textContent = formatUptime(cfrState.uptime_sec);
     }
 
+    document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
+        btn.classList.toggle('active', btn.dataset.profile === cfrState.profile);
+        btn.disabled = cfrState.running;
+    });
+    document.querySelectorAll('#cfr-rate-chips .cfr-bw-chip').forEach(btn => {
+        const ms = parseInt(btn.dataset.ms, 10);
+        btn.classList.toggle('active', ms === Number(cfrState.probe_interval_ms));
+    });
+    if (cfrElements.recordRawChk) {
+        cfrElements.recordRawChk.checked = Boolean(cfrState.record_raw);
+        cfrElements.recordRawChk.disabled = cfrState.running;
+    }
+    if (cfrElements.stimulusBtn) {
+        cfrElements.stimulusBtn.disabled = !cfrState.stimulus_available;
+    }
+    if (cfrElements.stimulusDisplay) {
+        const st = cfrState.stimulus || {};
+        const hz = Number(st.actual_hz || 0);
+        const hzTxt = hz > 0 ? hz.toFixed(0) : (cfrState.running ? Math.round(1000 / Math.max(1, cfrState.probe_interval_ms)) : 0);
+        cfrElements.stimulusDisplay.textContent = `${st.sent || 0} / ${st.replies || 0} / ${st.missed || 0} · ${hzTxt} Hz`;
+    }
+    if (cfrElements.rawShaDisplay) {
+        const rb = Number(cfrState.raw_bytes) || 0;
+        const sizeStr = rb >= 1048576 ? `${(rb / 1048576).toFixed(2)} MB` : (rb >= 1024 ? `${(rb / 1024).toFixed(1)} KB` : `${rb} B`);
+        const shaShort = cfrState.sha256 ? cfrState.sha256.slice(0, 12) + '…' : '/api/cfr/raw';
+        cfrElements.rawShaDisplay.textContent = `${sizeStr} · ${shaShort}`;
+        if (cfrState.sha256) {
+            cfrElements.rawShaDisplay.title = `SHA-256: ${cfrState.sha256}\nStream URL: ${window.location.origin}/api/cfr/raw`;
+        }
+    }
+
     if (cfrElements.errorBanner) {
         if (cfrState.last_error && !cfrState.running) {
             cfrElements.errorBanner.textContent = `[Lỗi] ${cfrState.last_error}`;
@@ -2438,6 +2705,13 @@ async function fetchCfrStatus() {
         const data = await res.json();
         const prevRunning = cfrState.running;
         cfrState.running = Boolean(data.running);
+        if (cfrState.running && data.profile) cfrState.profile = data.profile;
+        if (cfrState.running && data.probe_interval_ms) cfrState.probe_interval_ms = Number(data.probe_interval_ms);
+        if (cfrState.running && typeof data.record_raw === 'boolean') cfrState.record_raw = data.record_raw;
+        cfrState.raw_bytes = Number(data.raw_bytes) || 0;
+        cfrState.sha256 = data.sha256 || '';
+        cfrState.stimulus = data.stimulus || cfrState.stimulus;
+        cfrState.stimulus_available = Boolean(data.stimulus_available);
         cfrState.target_mac = data.target_mac || '';
         cfrState.target_ip = data.target_ip || '';
         cfrState.iface = data.iface || '';
@@ -2470,7 +2744,6 @@ async function fetchCfrStatus() {
                 frameRate = 0;
                 receiveTimes = [];
                 motionHistory = [];
-                breathWaveHistory = [];
                 setStatus('waiting', cfrState.last_error || t('caption_waiting_csi'));
                 scheduleRender();
             }
@@ -2548,7 +2821,12 @@ async function startCfrCapture(target = null) {
     } else if (cfrElements.bandwidthSelect) {
         bandwidth = parseInt(cfrElements.bandwidthSelect.value, 10) || 0;
     }
-    const period = 10;
+    const profile = cfrState.profile || 'demo';
+    const isDataset = (profile === 'dataset');
+    const cfrPeriod = isDataset ? 0 : 10;
+    const probeIntervalMs = Number(cfrState.probe_interval_ms) || (isDataset ? 3 : 10);
+    const probeProtocol = isDataset ? 'icmp' : 'mixed';
+    const recordRaw = Boolean(cfrState.record_raw);
     const autoProbe = true;
 
     try {
@@ -2557,11 +2835,17 @@ async function startCfrCapture(target = null) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
                 action: 'start',
+                profile: profile,
                 mac: mac,
                 ip: ip,
                 iface: iface,
                 bandwidth: bandwidth,
-                period: period,
+                period: cfrPeriod,
+                probe_interval_ms: probeIntervalMs,
+                probe_protocol: probeProtocol,
+                record_raw: recordRaw,
+                strict_80mhz: isDataset,
+                filter_mac: isDataset,
                 auto_probe: autoProbe
             })
         });
@@ -2580,10 +2864,14 @@ async function startCfrCapture(target = null) {
             cfrState.hw = data.hw || '';
             cfrState.pid = data.pid || -1;
             cfrState.uptime_sec = 0;
+            cfrState.raw_bytes = Number(data.raw_bytes) || 0;
+            cfrState.sha256 = data.sha256 || '';
+            cfrState.stimulus = data.stimulus || { sent: 0, replies: 0, timeouts: 0, missed: 0, actual_hz: 0 };
+            cfrState.stimulus_available = Boolean(data.stimulus_available);
             cfrState.last_error = '';
             cfrState.bandwidth = Number(data.bandwidth) || bandwidth;
-            if (data.latest_file) cfrState.latest_file = data.latest_file;
-            if (data.latest_file_size) cfrState.latest_file_size = Number(data.latest_file_size);
+            cfrState.latest_file = data.latest_file || '';
+            cfrState.latest_file_size = Number(data.latest_file_size) || 0;
             renderCfrUI();
             if (autoProbe) loadProberStatus();
         } else {
@@ -2623,7 +2911,6 @@ async function stopCfrCapture(clearMaster = true) {
             frameRate = 0;
             receiveTimes = [];
             motionHistory = [];
-            breathWaveHistory = [];
             setStatus('waiting', t('caption_waiting_csi'));
             scheduleRender();
             await fetchCfrStatus();
@@ -3144,9 +3431,56 @@ if (cfrElements.stopBtn) {
 }
 if (cfrElements.downloadBtn) {
     cfrElements.downloadBtn.addEventListener('click', () => {
-        window.location.href = '/api/cfr/download';
+        window.location.href = '/api/cfr/download?file=raw';
     });
 }
+if (cfrElements.stimulusBtn) {
+    cfrElements.stimulusBtn.addEventListener('click', () => {
+        window.location.href = '/api/cfr/download?file=stimulus';
+    });
+}
+if (cfrElements.recordRawChk) {
+    cfrElements.recordRawChk.addEventListener('change', () => {
+        if (cfrState.running) return;
+        cfrState.record_raw = Boolean(cfrElements.recordRawChk.checked);
+        renderCfrUI();
+    });
+}
+document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+        if (cfrState.running) return;
+        const prof = btn.dataset.profile === 'dataset' ? 'dataset' : 'demo';
+        cfrState.profile = prof;
+        if (prof === 'dataset') {
+            cfrState.probe_interval_ms = 3;
+            cfrState.probe_protocol = 'icmp';
+            cfrState.record_raw = true;
+            if (cfrElements.bandwidthSelect && !cfrElements.bandwidthSelect.options[2]?.disabled) {
+                cfrElements.bandwidthSelect.value = '2';
+                cfrElements.bandwidthSelect.dispatchEvent(new Event('change'));
+            }
+        } else {
+            cfrState.probe_interval_ms = 10;
+            cfrState.probe_protocol = 'mixed';
+            cfrState.record_raw = false;
+        }
+        renderCfrUI();
+    });
+});
+document.querySelectorAll('#cfr-rate-chips .cfr-bw-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+        const ms = parseInt(btn.dataset.ms, 10) || 10;
+        cfrState.probe_interval_ms = ms;
+        renderCfrUI();
+        if (cfrState.running) {
+            fetch('/api/cfr', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ action: 'update_period', period: cfrState.profile === 'dataset' ? 0 : 10, probe_interval_ms: ms })
+            }).catch(() => {});
+        }
+    });
+});
 if (cfrElements.bandwidthSelect) {
     cfrElements.bandwidthSelect.addEventListener('change', () => {
         const val = parseInt(cfrElements.bandwidthSelect.value, 10) || 0;
@@ -3278,20 +3612,89 @@ function initSidebarQrTabs() {
     tabDoc.onclick = () => switchTab(false);
 }
 
+let dopplerPollTimer = null;
+let dopplerFetchInFlight = false;
+let lastRenderedDopplerEndT = -1;
+let lastRenderedDopplerReady = false;
+let chartTabsInitialized = false;
+
+function updateOverviewChartHeader() {
+    if (activeView !== 'overview') return;
+    const kickerEl = document.getElementById('chart-kicker');
+    const titleEl = document.getElementById('chart-title');
+    if (!kickerEl || !titleEl) return;
+    const viewDict = i18n[currentLang]?.views || i18n.vi.views;
+    if (overviewChartMode === 'heatmap') {
+        kickerEl.textContent = 'DOPPLER STFT HEATMAP';
+        titleEl.textContent = currentLang === 'vi'
+            ? 'Phổ Doppler thời gian thực (STFT · 2,5 – 45 Hz) & đường f₉₀'
+            : 'Real-Time Doppler Spectrum (STFT · 2.5 – 45 Hz) & f₉₀ Track';
+    } else {
+        kickerEl.textContent = viewDict.overview.kicker;
+        titleEl.textContent = currentLang === 'vi'
+            ? 'Biên độ năng lượng Doppler theo thời gian (10 giây)'
+            : 'Doppler Energy Over Time (10s Rolling)';
+    }
+}
+
+async function pollDopplerHeatmap() {
+    if (activeView !== 'overview' || (overviewChartMode !== 'heatmap' && overviewChartMode !== 'motion')) return;
+    if (dopplerFetchInFlight) return;
+    dopplerFetchInFlight = true;
+    try {
+        const res = await fetch('/api/doppler');
+        if (!res.ok) return;
+        const mon = await res.json();
+        latestDopplerSnapshot = mon;
+        updateDopplerKpiUI(mon);
+        const endT = Number(mon?.end_t ?? -1);
+        const ready = Boolean(mon?.ready);
+        if (endT !== lastRenderedDopplerEndT || ready !== lastRenderedDopplerReady || !ready) {
+            lastRenderedDopplerEndT = endT;
+            lastRenderedDopplerReady = ready;
+            scheduleRender();
+        }
+    } catch (_) {
+    } finally {
+        dopplerFetchInFlight = false;
+    }
+}
+
 function initChartModeTabs() {
     const btnMotion = document.getElementById('chart-mode-motion');
-    const btnBreath = document.getElementById('chart-mode-breath');
-    if (!btnMotion || !btnBreath) return;
+    const btnHeatmap = document.getElementById('chart-mode-heatmap');
+    const kpiBar = document.getElementById('doppler-kpi-bar');
+    if (!btnMotion) return;
 
     function setChartMode(mode) {
-        overviewChartMode = mode === 'breath' ? 'breath' : 'motion';
+        if (mode === 'heatmap') overviewChartMode = 'heatmap';
+        else overviewChartMode = 'motion';
+
         btnMotion.classList.toggle('active', overviewChartMode === 'motion');
-        btnBreath.classList.toggle('active', overviewChartMode === 'breath');
+        if (btnHeatmap) btnHeatmap.classList.toggle('active', overviewChartMode === 'heatmap');
+        if (kpiBar) kpiBar.hidden = (overviewChartMode !== 'heatmap');
+
+        updateOverviewChartHeader();
+
+        if (overviewChartMode === 'heatmap' || overviewChartMode === 'motion') {
+            pollDopplerHeatmap();
+            if (!dopplerPollTimer) {
+                dopplerPollTimer = setInterval(pollDopplerHeatmap, 250);
+            }
+        } else if (dopplerPollTimer) {
+            clearInterval(dopplerPollTimer);
+            dopplerPollTimer = null;
+        }
         scheduleRender();
     }
 
     btnMotion.onclick = () => setChartMode('motion');
-    btnBreath.onclick = () => setChartMode('breath');
+    if (btnHeatmap) btnHeatmap.onclick = () => setChartMode('heatmap');
+
+    if (!chartTabsInitialized) {
+        chartTabsInitialized = true;
+        setChartMode(overviewChartMode);
+    }
 }
 
 window.addEventListener('DOMContentLoaded', () => {

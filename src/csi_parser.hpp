@@ -16,6 +16,7 @@ struct CSIChain {
 struct CSIData {
     uint64_t timestamp_ns = 0;
     uint64_t chip_tsf_us = 0;
+    uint64_t raw_chip_tsf_us = 0;
     uint16_t phy_ppdu_id = 0;
     uint8_t num_chains = 0;
     uint8_t nss = 0;
@@ -23,15 +24,21 @@ struct CSIData {
     uint8_t packet_bw = 0;
     uint16_t subband_mask = 0;
     bool is_partial_bw = false;
+    bool has_wmi_rxmeta = false;
     uint16_t amplitude_gain_ratio[5]{};
     std::string ap_mac;
     std::vector<CSIChain> chains;
 
-    // Macro-motion & Doppler Frequency Shift (DFS)
+    // Macro-motion & Doppler Frequency Shift (DFS · 42-tone Adaptive STFT)
     float motion_score = 0.0f;
     float doppler_score = 0.0f;
+    float doppler_energy_db = 0.0f;
     float doppler_hz = 0.0f;
     float doppler_velocity_mps = 0.0f;
+    float doppler_accel_mps2 = 0.0f;
+    float doppler_rms_db = 0.0f;
+    float doppler_quiet_floor_db = -31.0f;
+    bool doppler_ready = false;
     float motion_threshold_high = 0.0f;
     float motion_threshold_low = 0.0f;
     size_t motion_window_samples = 0;
@@ -40,22 +47,7 @@ struct CSIData {
     bool motion_ready = false;
     bool motion_calibrated = false;
     bool presence_detected = false;
-
-    // Breath (Micro-motion · FarSense) & Human vs Object Discrimination
-    float breath_bpm = 0.0f;
-    float breath_wave = 0.0f;
-    float breath_quality = 0.0f;
-    float breath_bnr = 0.0f;
-    float breath_mod_power = 0.0f;
-    float breath_phase_span = 0.0f;
-    float breath_asymmetry = 0.0f;
-    float breath_rrv = 0.0f;
-    float breath_regularity = 0.0f;
-    bool breath_valid = false;
-    bool is_human_presence = false;
-    bool is_sleeping = false;
-    std::string presence_status = "empty_room";
-    std::string sensing_regime = "calibrating"; // "calibrating", "micro_farsense", "macro_motion"
+    std::string presence_status = "empty_room"; // "calibrating", "empty_room", "human_moving"
 
     // Gesture / Macro Action Detection
     std::string macro_activity = "none"; // "none", "moving", "waving"
@@ -101,14 +93,55 @@ struct CSIData {
 
 std::string escapeJsonString(const std::string &input);
 
+class Sha256 {
+  public:
+    Sha256();
+    void update(const uint8_t *data, size_t len);
+    std::string finalHex();
+
+  private:
+    uint32_t state_[8]{};
+    uint64_t bitlen_ = 0;
+    uint8_t data_[64]{};
+    size_t datalen_ = 0;
+    void transform();
+};
+
 class CSIParser {
   public:
+    struct Policy {
+        std::string target_mac;
+        bool require_target_mac = false;
+        bool require_80mhz_3x212 = false;
+        bool require_complete_meta = false;
+        bool deduplicate_tsf = false;
+    };
+
+    struct Stats {
+        uint64_t frames_valid = 0;
+        uint64_t frames_filtered_mac = 0;
+        uint64_t frames_incomplete = 0;
+        uint64_t tsf_duplicates = 0;
+        uint64_t tsf_resets = 0;
+        uint64_t frame_sync_drops = 0;
+    };
+
+    void setPolicy(const Policy &policy);
+    Stats getStats() const { return stats_; }
     bool feed(const uint8_t *data, size_t size, std::vector<CSIData> &frames);
     void reset();
 
   private:
     std::vector<uint8_t> pending_;
     int8_t last_valid_rssi_db_ = 0;
+    Policy policy_{};
+    Stats stats_{};
+    bool has_last_tsf_ = false;
+    uint64_t last_raw_tsf_us_ = 0;
+    uint64_t last_monotonic_tsf_us_ = 0;
+    uint64_t tsf_offset_us_ = 0;
+    uint16_t last_phy_ppdu_id_ = 0;
+    std::string last_mac_;
     bool decodeRecord(const uint8_t *record, size_t size, CSIData &frame);
 };
 

@@ -1,5 +1,6 @@
 #include "web_server.hpp"
 
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
 #include <cstring>
@@ -136,6 +137,114 @@ std::string httpResponse(const std::string &status,
            "Connection: close\r\n\r\n" +
            body;
 }
+
+bool extractJsonString(const std::string &body, const std::string &key, std::string &out) {
+    const std::string needle = "\"" + key + "\"";
+    const size_t pos = body.find(needle);
+    if (pos == std::string::npos) return false;
+    const size_t colon = body.find(':', pos + needle.size());
+    if (colon == std::string::npos) return false;
+    const size_t q1 = body.find('\"', colon + 1);
+    if (q1 == std::string::npos) return false;
+    const size_t q2 = body.find('\"', q1 + 1);
+    if (q2 == std::string::npos) return false;
+    out = body.substr(q1 + 1, q2 - q1 - 1);
+    return true;
+}
+
+bool extractJsonBool(const std::string &body, const std::string &key, bool &out) {
+    const std::string needle = "\"" + key + "\"";
+    const size_t pos = body.find(needle);
+    if (pos == std::string::npos) return false;
+    const size_t colon = body.find(':', pos + needle.size());
+    if (colon == std::string::npos) return false;
+    const std::string sub = body.substr(colon + 1, 16);
+    if (sub.find("true") != std::string::npos) { out = true; return true; }
+    if (sub.find("false") != std::string::npos) { out = false; return true; }
+    return false;
+}
+
+bool extractJsonInt(const std::string &body, const std::string &key, int &out) {
+    const std::string needle = "\"" + key + "\"";
+    const size_t pos = body.find(needle);
+    if (pos == std::string::npos) return false;
+    const size_t colon = body.find(':', pos + needle.size());
+    if (colon == std::string::npos) return false;
+    try {
+        out = std::stoi(body.substr(colon + 1, 16));
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string getQueryParam(const std::string &raw_target, const std::string &key) {
+    const size_t qpos = raw_target.find('?');
+    if (qpos == std::string::npos) return "";
+    const std::string qs = raw_target.substr(qpos + 1);
+    const std::string needle = key + "=";
+    size_t pos = 0;
+    while (pos < qs.size()) {
+        if (qs.compare(pos, needle.size(), needle) == 0) {
+            const size_t vstart = pos + needle.size();
+            const size_t amp = qs.find('&', vstart);
+            return (amp == std::string::npos) ? qs.substr(vstart) : qs.substr(vstart, amp - vstart);
+        }
+        const size_t next = qs.find('&', pos);
+        if (next == std::string::npos) break;
+        pos = next + 1;
+    }
+    return "";
+}
+
+void appendCfrStatusJson(std::ostringstream &ss,
+                         const CFRCaptureStatus &status,
+                         const ProberStatus &pstat,
+                         const CSIParser::Stats &pstats,
+                         bool include_error) {
+    ss << "\"running\":" << (status.running ? "true" : "false")
+       << ",\"profile\":\"" << status.profile << "\""
+       << ",\"target_mac\":\"" << status.target_mac << "\""
+       << ",\"target_ip\":\"" << status.target_ip << "\""
+       << ",\"iface\":\"" << status.iface << "\""
+       << ",\"phy\":\"" << status.phy << "\""
+       << ",\"hw\":\"" << status.hw << "\""
+       << ",\"mac_dev\":\"" << status.mac_dev << "\""
+       << ",\"bandwidth\":" << status.bandwidth
+       << ",\"period\":" << status.period
+       << ",\"probe_interval_ms\":" << status.probe_interval_ms
+       << ",\"probe_protocol\":\"" << status.probe_protocol << "\""
+       << ",\"record_raw\":" << (status.record_raw ? "true" : "false")
+       << ",\"recording_active\":" << (status.recording_active ? "true" : "false")
+       << ",\"strict_80mhz\":" << (status.strict_80mhz ? "true" : "false")
+       << ",\"filter_mac\":" << (status.filter_mac ? "true" : "false")
+       << ",\"lease_sec\":" << status.lease_sec
+       << ",\"session_id\":\"" << status.session_id << "\""
+       << ",\"sha256\":\"" << status.sha256 << "\""
+       << ",\"raw_bytes\":" << status.raw_bytes
+       << ",\"latest_file\":\"" << status.latest_file << "\""
+       << ",\"latest_file_size\":" << status.latest_file_size
+       << ",\"stimulus_available\":" << (!status.stimulus_file.empty() ? "true" : "false")
+       << ",\"session_available\":" << (!status.session_file.empty() ? "true" : "false")
+       << ",\"pid\":" << status.pid
+       << ",\"uptime_sec\":" << status.uptime_sec;
+    if (include_error) {
+        ss << ",\"last_error\":\"" << escapeJsonString(status.last_error) << "\"";
+    }
+    ss << ",\"stimulus\":" << pstat.toStimulusJson()
+       << ",\"parser\":{\"frames_valid\":" << pstats.frames_valid
+       << ",\"frames_filtered_mac\":" << pstats.frames_filtered_mac
+       << ",\"frames_incomplete\":" << pstats.frames_incomplete
+       << ",\"tsf_duplicates\":" << pstats.tsf_duplicates
+       << ",\"tsf_resets\":" << pstats.tsf_resets
+       << ",\"frame_sync_drops\":" << pstats.frame_sync_drops << "}"
+       << ",\"available_bandwidths\":[";
+    for (size_t b = 0; b < status.available_bandwidths.size(); ++b) {
+        if (b > 0) ss << ",";
+        ss << status.available_bandwidths[b];
+    }
+    ss << "]";
+}
 } // namespace
 
 WebServer::WebServer(int web_port, int ingest_port, std::string web_root,
@@ -196,6 +305,14 @@ void WebServer::stop() {
             return;
     }
     data_changed_.notify_all();
+    {
+        std::lock_guard<std::mutex> rlock(raw_subs_mutex_);
+        for (auto &sub : raw_subscribers_) {
+            std::lock_guard<std::mutex> slock(sub->mutex);
+            sub->closed = true;
+            sub->cv.notify_all();
+        }
+    }
 
     const int web_socket = web_fd_.exchange(-1);
     if (web_socket >= 0) {
@@ -229,7 +346,6 @@ void WebServer::publish(const CSIData &frame) {
     std::lock_guard<std::mutex> lock(data_mutex_);
     latest_frame_ = frame;
     motion_detector_.update(latest_frame_);
-    breath_detector_.update(latest_frame_);
     wave_detector_.update(latest_frame_);
 
     // Cập nhật cấu hình băng thông từ chính metadata phần cứng của frame (0 syscall, 0 popen)
@@ -292,38 +408,23 @@ void WebServer::publish(const CSIData &frame) {
     // Đánh giá độ ổn định và chất lượng kết nối của client (kết hợp RSSI + CSI)
     link_stability_estimator_.process(latest_frame_);
 
-    // Quyết định hiện diện hợp nhất 3 trạng thái cốt lõi + chuyển nhánh Vi mô (FarSense) / Vĩ mô:
-    // 1. Tín hiệu bị xáo động (Chuyển động vĩ mô / bước đi / vẫy tay) -> nhánh Vĩ mô
+    // Quyết định trạng thái chuyển động & cử chỉ vĩ mô (Doppler 42 sóng + WaveDetector):
     const bool is_macro_moving =
         (latest_frame_.motion_calibrated && latest_frame_.presence_detected) ||
-        (latest_frame_.presence_status == "human_moving") ||
         latest_frame_.wave_detected;
-    // 2. Tín hiệu dịu -> nhánh Vi mô FarSense phân biệt Phòng trống vs Có người (ngồi im / thở nhẹ)
-    const bool is_micro_breathing = latest_frame_.is_human_presence;
 
-    latest_frame_.presence_detected = is_macro_moving || is_micro_breathing;
+    latest_frame_.presence_detected = is_macro_moving;
 
-    if (is_macro_moving) {
+    if (!latest_frame_.motion_calibrated && !latest_frame_.wave_detected) {
+        latest_frame_.presence_status = "calibrating";
+        latest_frame_.macro_activity = "none";
+    } else if (is_macro_moving) {
         latest_frame_.presence_status = "human_moving";
-        latest_frame_.sensing_regime = "macro_motion";
         latest_frame_.macro_activity =
             latest_frame_.wave_detected ? "waving" : "moving";
     } else {
-        latest_frame_.macro_activity =
-            latest_frame_.wave_detected ? "waving" : "none";
-        if (is_micro_breathing) {
-            latest_frame_.presence_status = "human_present";
-            latest_frame_.sensing_regime = "micro_farsense";
-        } else if (latest_frame_.presence_status == "calibrating" ||
-                   !latest_frame_.motion_calibrated) {
-            latest_frame_.presence_status = "calibrating";
-            latest_frame_.sensing_regime = "calibrating";
-        } else {
-            latest_frame_.presence_status = "empty_room";
-            if (latest_frame_.sensing_regime != "micro_farsense") {
-                latest_frame_.sensing_regime = "micro_farsense";
-            }
-        }
+        latest_frame_.presence_status = "empty_room";
+        latest_frame_.macro_activity = "none";
     }
 
     has_frame_ = true;
@@ -331,19 +432,50 @@ void WebServer::publish(const CSIData &frame) {
     data_changed_.notify_all();
 }
 
+void WebServer::publishRawBytes(const uint8_t *data, size_t size) {
+    if (!data || size == 0) return;
+    constexpr size_t kMaxSubscriberQueueBytes = 4 * 1024 * 1024;
+    std::lock_guard<std::mutex> rlock(raw_subs_mutex_);
+    for (auto &sub : raw_subscribers_) {
+        std::lock_guard<std::mutex> slock(sub->mutex);
+        if (sub->closed) continue;
+        if (sub->queue.size() + size > kMaxSubscriberQueueBytes) {
+            sub->closed = true;
+            sub->cv.notify_all();
+            continue;
+        }
+        sub->queue.insert(sub->queue.end(), data, data + size);
+        sub->cv.notify_one();
+    }
+}
+
+void WebServer::updateParserStats(const CSIParser::Stats &stats) {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    parser_stats_ = stats;
+}
+
+CSIParser::Stats WebServer::getParserStats() const {
+    std::lock_guard<std::mutex> lock(data_mutex_);
+    return parser_stats_;
+}
+
 void WebServer::resetMotionCalibration() {
     {
         std::lock_guard<std::mutex> lock(data_mutex_);
         motion_detector_.reset();
-        breath_detector_.reset();
         wave_detector_.reset();
         distance_estimator_.reset();
         link_stability_estimator_.reset();
         if (has_frame_) {
             latest_frame_.motion_score = 0.0f;
             latest_frame_.doppler_score = 0.0f;
+            latest_frame_.doppler_energy_db = 0.0f;
             latest_frame_.doppler_hz = 0.0f;
             latest_frame_.doppler_velocity_mps = 0.0f;
+            latest_frame_.doppler_accel_mps2 = 0.0f;
+            latest_frame_.doppler_rms_db = 0.0f;
+            latest_frame_.doppler_quiet_floor_db = -38.0f;
+            latest_frame_.doppler_ready = false;
             latest_frame_.motion_threshold_high = 0.0f;
             latest_frame_.motion_threshold_low = 0.0f;
             latest_frame_.motion_window_samples = 0;
@@ -352,17 +484,7 @@ void WebServer::resetMotionCalibration() {
             latest_frame_.motion_ready = false;
             latest_frame_.motion_calibrated = false;
             latest_frame_.presence_detected = false;
-            latest_frame_.breath_valid = false;
-            latest_frame_.breath_bpm = 0.0f;
-            latest_frame_.breath_wave = 0.0f;
-            latest_frame_.breath_quality = 0.0f;
-            latest_frame_.breath_bnr = 0.0f;
-            latest_frame_.breath_mod_power = 0.0f;
-            latest_frame_.is_human_presence = false;
-            latest_frame_.is_sleeping = false;
-            latest_frame_.breath_regularity = 0.0f;
             latest_frame_.presence_status = "calibrating";
-            latest_frame_.sensing_regime = "calibrating";
             latest_frame_.macro_activity = "none";
             ++sequence_;
         }
@@ -500,6 +622,7 @@ void WebServer::handleWebClient(int client_fd) {
     std::string method;
     std::string path;
     request_stream >> method >> path;
+    const std::string raw_target = path;
     const size_t query_position = path.find('?');
     if (query_position != std::string::npos)
         path.resize(query_position);
@@ -535,7 +658,7 @@ void WebServer::handleWebClient(int client_fd) {
         if (header_end != std::string::npos) {
             body = full_request.substr(header_end + 4);
         }
-        handleProberApi(client_fd, method, path, body);
+        handleProberApi(client_fd, method, raw_target, body);
         return;
     }
 
@@ -562,8 +685,39 @@ void WebServer::handleWebClient(int client_fd) {
         return;
     }
 
+    if (path == "/api/cfr/raw") {
+        if (method != "GET") {
+            sendAll(client_fd, httpResponse("405 Method Not Allowed",
+                                            "text/plain; charset=utf-8",
+                                            "Method not allowed"));
+            return;
+        }
+        handleCfrRawStream(client_fd, raw_target);
+        return;
+    }
+
+    if (path == "/api/cfr/stimulus") {
+        std::string body = "{\"enabled\":false,\"sent\":0,\"replies\":0,\"timeouts\":0,\"missed\":0}";
+        if (prober_) {
+            body = prober_->getStatus(false).toStimulusJson();
+        }
+        sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", body));
+        return;
+    }
+
+    if (path == "/api/cfr/lease") {
+        if (cfr_controller_) {
+            cfr_controller_->renewLease();
+        }
+        const bool is_running = cfr_controller_ && cfr_controller_->isRunning();
+        sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8",
+                                        std::string("{\"status\":\"ok\",\"running\":") +
+                                        (is_running ? "true}" : "false}")));
+        return;
+    }
+
     if (path.rfind("/api/cfr/download", 0) == 0) {
-        handleCfrDownload(client_fd);
+        handleCfrDownload(client_fd, raw_target);
         return;
     }
 
@@ -611,6 +765,17 @@ void WebServer::handleWebClient(int client_fd) {
         handleEventStream(client_fd);
         return;
     }
+    if (path == "/api/doppler") {
+        std::string body;
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            body = motion_detector_.getDopplerSnapshotJson();
+        }
+        sendAll(
+            client_fd,
+            httpResponse("200 OK", "application/json; charset=utf-8", body));
+        return;
+    }
     if (path == "/latest_csi.json") {
         std::string body;
         {
@@ -619,22 +784,14 @@ void WebServer::handleWebClient(int client_fd) {
                 has_frame_
                     ? latest_frame_.toJson()
                     : "{\"has_data\":false,\"subcarriers_count\":0,\"subband_mask\":0,\"is_partial_bw\":false,\"motion_"
-                      "score\":0,\"doppler_score\":0,\"doppler_hz\":0,\"doppler_velocity_mps\":0,"
+                      "score\":0,\"doppler_score\":0,\"doppler_energy_db\":0,\"doppler_hz\":0,\"doppler_velocity_mps\":0,\"doppler_accel_mps2\":0,\"doppler_rms_db\":0,\"doppler_quiet_floor_db\":-38,\"doppler_ready\":false,"
                       "\"motion_ready\":false,\"motion_window_samples\":0,"
                       "\"motion_calibrated\":false,\"motion_calibration_"
                       "frames\":0,"
                       "\"motion_calibration_stable\":false,"
                       "\"motion_threshold_high\":0,\"motion_threshold_low\":0,"
-                      "\"presence_detected\":false,\"breath_bpm\":0,\"breath_"
-                      "wave\":0,"
-                      "\"breath_quality\":0,\"breath_bnr\":0,\"breath_mod_power\":0,"
-                      "\"breath_phase_span\":0,\"breath_"
-                      "asymmetry\":0,"
-                      "\"breath_rrv\":0,\"breath_regularity\":0,\"breath_"
-                      "valid\":false,\"is_human_presence\":false,"
-                      "\"is_sleeping\":false,\"presence_status\":\"empty_"
-                      "room\",\"sensing_regime\":\"calibrating\",\"macro_"
-                      "activity\":\"none\",\"wave_detected\":false,\"wave_confidence\":0,"
+                      "\"presence_detected\":false,\"presence_status\":\"empty_room\","
+                      "\"macro_activity\":\"none\",\"wave_detected\":false,\"wave_confidence\":0,"
                       "\"wave_status\":\"idle\",\"wave_samples_in_window\":0,"
                       "\"wave_raw_prob\":0,\"wave_reason\":\"idle\",\"chains\":[]}";
         }
@@ -732,60 +889,28 @@ void WebServer::handleProberApi(int client_fd, const std::string &method,
         bool new_enabled = current.enabled;
         std::string new_target = current.target_ip;
         int new_interval = current.interval_ms;
+        std::string new_protocol = current.protocol;
 
-        // Trích xuất "enabled": true/false
-        size_t pos = body.find("\"enabled\"");
-        if (pos != std::string::npos) {
-            size_t colon = body.find(':', pos);
-            if (colon != std::string::npos) {
-                std::string sub = body.substr(colon + 1, 15);
-                if (sub.find("true") != std::string::npos)
-                    new_enabled = true;
-                else if (sub.find("false") != std::string::npos)
-                    new_enabled = false;
-            }
-        }
-
-        // Trích xuất "target_ip" hoặc "target_ips" (chỉ lấy 1 mục tiêu duy nhất)
-        pos = body.find("\"target_ip\"");
-        if (pos != std::string::npos) {
-            size_t first_q = body.find('\"', pos + 11);
-            if (first_q != std::string::npos) {
-                size_t second_q = body.find('\"', first_q + 1);
-                if (second_q != std::string::npos) {
-                    new_target = body.substr(first_q + 1, second_q - first_q - 1);
-                }
-            }
-        } else {
-            pos = body.find("\"target_ips\"");
+        extractJsonBool(body, "enabled", new_enabled);
+        if (!extractJsonString(body, "target_ip", new_target)) {
+            const size_t pos = body.find("\"target_ips\"");
             if (pos != std::string::npos) {
-                size_t start_arr = body.find('[', pos);
-                size_t first_q = (start_arr != std::string::npos) ? body.find('\"', start_arr) : std::string::npos;
+                const size_t start_arr = body.find('[', pos);
+                const size_t first_q = (start_arr != std::string::npos) ? body.find('\"', start_arr) : std::string::npos;
                 if (first_q != std::string::npos) {
-                    size_t second_q = body.find('\"', first_q + 1);
+                    const size_t second_q = body.find('\"', first_q + 1);
                     if (second_q != std::string::npos) {
                         new_target = body.substr(first_q + 1, second_q - first_q - 1);
                     }
                 }
             }
         }
+        extractJsonInt(body, "interval_ms", new_interval);
+        extractJsonString(body, "protocol", new_protocol);
 
-        // Trích xuất "interval_ms": 50
-        pos = body.find("\"interval_ms\"");
-        if (pos != std::string::npos) {
-            size_t colon = body.find(':', pos);
-            if (colon != std::string::npos) {
-                try {
-                    new_interval = std::stoi(body.substr(colon + 1));
-                } catch (...) {
-                }
-            }
-        }
-
-        prober_->setConfig(new_enabled, new_target, new_interval);
+        prober_->setConfig(new_enabled, new_target, new_interval, "", new_protocol);
     }
 
-    // Format ProberStatus thành JSON trả về
     bool force_scan = (path.find("scan=1") != std::string::npos ||
                        path.find("refresh=1") != std::string::npos);
     ProberStatus status = prober_->getStatus(force_scan);
@@ -793,6 +918,7 @@ void WebServer::handleProberApi(int client_fd, const std::string &method,
     json << "{\"status\":\"ok\""
          << ",\"enabled\":" << (status.enabled ? "true" : "false")
          << ",\"mode\":\"" << status.mode << "\""
+         << ",\"protocol\":\"" << status.protocol << "\""
          << ",\"target_ip\":\"" << status.target_ip << "\""
          << ",\"target_ips\":[";
     for (size_t i = 0; i < status.target_ips.size(); ++i) {
@@ -803,6 +929,11 @@ void WebServer::handleProberApi(int client_fd, const std::string &method,
     json << "]"
          << ",\"interval_ms\":" << status.interval_ms
          << ",\"packets_sent\":" << status.packets_sent
+         << ",\"replies\":" << status.replies
+         << ",\"timeouts\":" << status.timeouts
+         << ",\"missed\":" << status.missed
+         << ",\"actual_hz\":" << status.actual_hz
+         << ",\"avg_rtt_ms\":" << status.avg_rtt_ms
          << ",\"interface\":\"" << status.interface_name << "\""
          << ",\"cards\":[";
 
@@ -877,39 +1008,41 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         }
 
         if (action == "stop") {
+            const std::string stim_json = prober_ ? prober_->getStatus(false).toStimulusJson() : "";
+            const CSIParser::Stats pstats = getParserStats();
             cfr_controller_->stopCapture();
             if (prober_) {
                 prober_->setEnabled(false);
             }
+            cfr_controller_->finalizeSessionMetadata(stim_json, pstats);
             {
                 std::lock_guard<std::mutex> lock(data_mutex_);
                 has_frame_ = false;
                 motion_detector_.reset();
-                breath_detector_.reset();
+                wave_detector_.reset();
             }
-            sendAll(client_fd,
-                    httpResponse("200 OK", "application/json; charset=utf-8",
-                                 "{\"status\":\"ok\",\"running\":false}"));
+            CFRCaptureStatus st = cfr_controller_->getStatus();
+            ProberStatus pstat = prober_ ? prober_->getStatus(false) : ProberStatus{};
+            std::ostringstream ss;
+            ss << "{\"status\":\"ok\",";
+            appendCfrStatusJson(ss, st, pstat, pstats, false);
+            ss << "}";
+            sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", ss.str()));
             return;
         }
 
         if (action == "update_period") {
-            int new_period = 50;
-            size_t pos_p = body.find("\"period\"");
-            if (pos_p != std::string::npos) {
-                size_t col = body.find(':', pos_p);
-                if (col != std::string::npos) {
-                    try {
-                        new_period = std::stoi(body.substr(col + 1, 10));
-                    } catch (...) {}
-                }
-            }
-            if (new_period >= 10 && new_period <= 2000) {
+            int new_period = 10;
+            int new_probe_ms = -1;
+            extractJsonInt(body, "period", new_period);
+            extractJsonInt(body, "probe_interval_ms", new_probe_ms);
+            if (new_period >= 0 && new_period <= 2000) {
                 cfr_controller_->updatePeriod(new_period);
-                if (prober_) {
-                    CFRCaptureStatus cstat = cfr_controller_->getStatus();
-                    prober_->setConfig(true, cstat.target_ip, new_period, cstat.target_mac);
-                }
+            }
+            if (prober_ && (new_probe_ms >= 1 || new_period >= 10)) {
+                const int eff_probe = (new_probe_ms >= 1) ? new_probe_ms : new_period;
+                CFRCaptureStatus cstat = cfr_controller_->getStatus();
+                prober_->setConfig(true, cstat.target_ip, eff_probe, cstat.target_mac, cstat.probe_protocol);
             }
             sendAll(client_fd,
                     httpResponse("200 OK", "application/json; charset=utf-8",
@@ -922,91 +1055,42 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             std::lock_guard<std::mutex> lock(data_mutex_);
             has_frame_ = false;
             motion_detector_.reset();
-            breath_detector_.reset();
+            wave_detector_.reset();
+            parser_stats_ = CSIParser::Stats{};
         }
         std::string mac;
         std::string iface;
         std::string ip;
-        // Chu kỳ cố định 10ms (100 Hz) theo chuẩn Model V6 / M5R để đồng bộ toàn hệ thống
-        int period = 10;
-        int bandwidth = 0;
+        std::string profile = "demo";
+        extractJsonString(body, "mac", mac);
+        extractJsonString(body, "iface", iface);
+        extractJsonString(body, "ip", ip);
+        extractJsonString(body, "profile", profile);
+        const bool is_dataset = (profile == "dataset");
+
+        int period = is_dataset ? 0 : 10;
+        int bandwidth = is_dataset ? 2 : 0;
         int method_id = 0;
+        int probe_interval_ms = is_dataset ? 3 : 10;
+        std::string probe_protocol = is_dataset ? "icmp" : "mixed";
         bool auto_probe = true;
+        bool record_raw = is_dataset;
+        bool strict_80mhz = is_dataset;
+        bool filter_mac = is_dataset;
+        int lease_sec = 0;
 
-        // Trích xuất "mac"
-        pos = body.find("\"mac\"");
-        if (pos != std::string::npos) {
-            size_t q1 = body.find('\"', pos + 5);
-            if (q1 != std::string::npos) {
-                size_t q2 = body.find('\"', q1 + 1);
-                if (q2 != std::string::npos) {
-                    mac = body.substr(q1 + 1, q2 - q1 - 1);
-                }
-            }
+        bool has_bandwidth_param = extractJsonInt(body, "bandwidth", bandwidth);
+        extractJsonInt(body, "period", period);
+        extractJsonInt(body, "probe_interval_ms", probe_interval_ms);
+        extractJsonString(body, "probe_protocol", probe_protocol);
+        if (!extractJsonInt(body, "method", method_id)) {
+            extractJsonInt(body, "method_id", method_id);
         }
-        // Trích xuất "iface"
-        pos = body.find("\"iface\"");
-        if (pos != std::string::npos) {
-            size_t q1 = body.find('\"', pos + 7);
-            if (q1 != std::string::npos) {
-                size_t q2 = body.find('\"', q1 + 1);
-                if (q2 != std::string::npos) {
-                    iface = body.substr(q1 + 1, q2 - q1 - 1);
-                }
-            }
-        }
-        // Trích xuất "ip"
-        pos = body.find("\"ip\"");
-        if (pos != std::string::npos) {
-            size_t q1 = body.find('\"', pos + 4);
-            if (q1 != std::string::npos) {
-                size_t q2 = body.find('\"', q1 + 1);
-                if (q2 != std::string::npos) {
-                    ip = body.substr(q1 + 1, q2 - q1 - 1);
-                }
-            }
-        }
-        // Cố định chu kỳ 10ms (100 Hz) theo chuẩn Model V6 / M5R để đồng bộ toàn hệ thống
-        period = 10;
-        // Trích xuất "auto_probe": true/false
-        pos = body.find("\"auto_probe\"");
-        if (pos != std::string::npos) {
-            size_t col = body.find(':', pos);
-            if (col != std::string::npos) {
-                std::string sub = body.substr(col + 1, 15);
-                if (sub.find("false") != std::string::npos)
-                    auto_probe = false;
-                else if (sub.find("true") != std::string::npos)
-                    auto_probe = true;
-            }
-        }
-
-        // Trích xuất "bandwidth": 0, 1, 2, 3, 4
-        bool has_bandwidth_param = false;
-        pos = body.find("\"bandwidth\"");
-        if (pos != std::string::npos) {
-            size_t col = body.find(':', pos);
-            if (col != std::string::npos) {
-                try {
-                    bandwidth = std::stoi(body.substr(col + 1, 10));
-                    has_bandwidth_param = true;
-                } catch (...) {}
-            }
-        }
-
-        // Trích xuất "method" hoặc "method_id": 0, 1
-        pos = body.find("\"method\"");
-        if (pos == std::string::npos) {
-            pos = body.find("\"method_id\"");
-        }
-        if (pos != std::string::npos) {
-            size_t col = body.find(':', pos);
-            if (col != std::string::npos) {
-                try {
-                    method_id = std::stoi(body.substr(col + 1, 10));
-                } catch (...) {}
-            }
-        }
+        extractJsonBool(body, "auto_probe", auto_probe);
+        extractJsonBool(body, "record_raw", record_raw);
+        extractJsonBool(body, "strict_80mhz", strict_80mhz);
+        extractJsonBool(body, "filter_mac", filter_mac);
+        extractJsonInt(body, "lease_sec", lease_sec);
 
         // Nếu MAC trống hoặc "auto", tự động chọn thiết bị Wi-Fi tốt nhất
         // Ưu tiên:
@@ -1062,12 +1146,12 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             return;
         }
 
-        // Nếu capture ĐANG CHẠY cho đúng trạm này với cùng băng thông:
-        // Không kill tiến trình và không restart CFR, chỉ cần kích hoạt wake-up burst bổ sung!
         CFRCaptureStatus cur_cfr = cfr_controller_->getStatus();
         if (cur_cfr.running && equalsIgnoreCase(cur_cfr.target_mac, mac) &&
-            (bandwidth == 0 || bandwidth == cur_cfr.bandwidth)) {
-            if (period > 0 && period != cur_cfr.period) {
+            (bandwidth == 0 || bandwidth == cur_cfr.bandwidth) &&
+            profile == cur_cfr.profile &&
+            record_raw == cur_cfr.record_raw) {
+            if (period >= 0 && period != cur_cfr.period) {
                 cfr_controller_->updatePeriod(period);
                 cur_cfr.period = period;
             }
@@ -1075,39 +1159,22 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
                 std::string burst_ip = (!ip.empty() && ip != "N/A") ? ip : cur_cfr.target_ip;
                 if (burst_ip.empty()) burst_ip = prober_->findIpForMac(mac);
                 if (!burst_ip.empty()) {
-                    int p_interval = (period > 0) ? period : cur_cfr.period;
-                    prober_->setConfig(true, burst_ip, p_interval, mac);
+                    prober_->setConfig(true, burst_ip, probe_interval_ms, mac, probe_protocol);
                     prober_->triggerBurst(burst_ip, mac, 15);
                 }
             }
+            ProberStatus pstat = prober_ ? prober_->getStatus(false) : ProberStatus{};
+            CSIParser::Stats pstats = getParserStats();
             std::ostringstream ss;
-            ss << "{\"status\":\"ok\",\"running\":true"
-               << ",\"target_mac\":\"" << cur_cfr.target_mac << "\""
-               << ",\"target_ip\":\"" << cur_cfr.target_ip << "\""
-               << ",\"iface\":\"" << cur_cfr.iface << "\""
-               << ",\"phy\":\"" << cur_cfr.phy << "\""
-               << ",\"hw\":\"" << cur_cfr.hw << "\""
-               << ",\"mac_dev\":\"" << cur_cfr.mac_dev << "\""
-               << ",\"bandwidth\":" << cur_cfr.bandwidth
-               << ",\"period\":" << cur_cfr.period
-               << ",\"latest_file\":\"" << cur_cfr.latest_file << "\""
-               << ",\"latest_file_size\":" << cur_cfr.latest_file_size
-               << ",\"pid\":" << cur_cfr.pid
-               << ",\"uptime_sec\":" << cur_cfr.uptime_sec
-               << ",\"available_bandwidths\":[";
-            for (size_t b = 0; b < cur_cfr.available_bandwidths.size(); ++b) {
-                if (b > 0) ss << ",";
-                ss << cur_cfr.available_bandwidths[b];
-            }
-            ss << "]}";
+            ss << "{\"status\":\"ok\",";
+            appendCfrStatusJson(ss, cur_cfr, pstat, pstats, false);
+            ss << "}";
             sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", ss.str()));
             return;
         }
 
         // 1. Pre-warm: Đánh thức thiết bị trước bằng chuỗi gói thăm dò nếu auto_probe bật
         if (auto_probe && prober_) {
-            ProberStatus pstat = prober_->getStatus(false);
-            int probe_interval = (period > 0) ? period : pstat.interval_ms;
             std::string burst_ip = (!ip.empty() && ip != "N/A") ? ip : "";
             if (burst_ip.empty() && !mac.empty()) {
                 burst_ip = prober_->findIpForMac(mac);
@@ -1116,43 +1183,47 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
                 }
             }
             if (!burst_ip.empty()) {
-                prober_->setConfig(true, burst_ip, probe_interval, mac);
-                // Bắn 10 gói ARP + UDP có khoảng nghỉ 10ms giữa các gói để đánh thức trạm êm dịu mà không làm nghẽn hàng đợi
+                prober_->resetStats();
+                prober_->setConfig(true, burst_ip, probe_interval_ms, mac, probe_protocol);
                 prober_->triggerBurst(burst_ip, mac, 10);
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
             }
         }
 
-        // 2. Kích hoạt thu CFR khi trạm đã thức giấc
-        bool started = cfr_controller_->startCapture(mac, iface, ip, period, bandwidth, method_id);
+        // 2. Kích hoạt thu CFR trực tiếp từ cfr_capture0
+        CaptureConfig cap_cfg;
+        cap_cfg.mac = mac;
+        cap_cfg.iface = iface;
+        cap_cfg.ip = ip;
+        cap_cfg.period = period;
+        cap_cfg.bandwidth = bandwidth;
+        cap_cfg.method = method_id;
+        cap_cfg.profile = profile;
+        cap_cfg.probe_interval_ms = probe_interval_ms;
+        cap_cfg.probe_protocol = probe_protocol;
+        cap_cfg.record_raw = record_raw;
+        cap_cfg.strict_80mhz = strict_80mhz;
+        cap_cfg.filter_mac = filter_mac;
+        cap_cfg.lease_sec = lease_sec;
+
+        bool started = cfr_controller_->startCapture(cap_cfg);
         CFRCaptureStatus status = cfr_controller_->getStatus();
 
         if (started) {
+            ProberStatus pstat = prober_ ? prober_->getStatus(false) : ProberStatus{};
+            CSIParser::Stats pstats = getParserStats();
             std::ostringstream ss;
-            ss << "{\"status\":\"ok\",\"running\":true"
-               << ",\"target_mac\":\"" << status.target_mac << "\""
-               << ",\"target_ip\":\"" << status.target_ip << "\""
-               << ",\"iface\":\"" << status.iface << "\""
-               << ",\"phy\":\"" << status.phy << "\""
-               << ",\"hw\":\"" << status.hw << "\""
-               << ",\"mac_dev\":\"" << status.mac_dev << "\""
-               << ",\"bandwidth\":" << status.bandwidth
-               << ",\"period\":" << status.period
-               << ",\"latest_file\":\"" << status.latest_file << "\""
-               << ",\"latest_file_size\":" << status.latest_file_size
-               << ",\"pid\":" << status.pid
-               << ",\"uptime_sec\":" << status.uptime_sec
-               << ",\"available_bandwidths\":[";
-            for (size_t b = 0; b < status.available_bandwidths.size(); ++b) {
-                if (b > 0) ss << ",";
-                ss << status.available_bandwidths[b];
-            }
-            ss << "]}";
+            ss << "{\"status\":\"ok\",";
+            appendCfrStatusJson(ss, status, pstat, pstats, false);
+            ss << "}";
             sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", ss.str()));
         } else {
+            if (auto_probe && prober_) {
+                prober_->setEnabled(false);
+            }
             std::ostringstream ss;
             ss << "{\"status\":\"error\",\"running\":false"
-               << ",\"error\":\"" << status.last_error << "\""
+               << ",\"error\":\"" << escapeJsonString(status.last_error) << "\""
                << "}";
             sendAll(client_fd, httpResponse("500 Internal Server Error", "application/json; charset=utf-8", ss.str()));
         }
@@ -1166,35 +1237,19 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         if (has_frame_) {
             has_frame_ = false;
             motion_detector_.reset();
-            breath_detector_.reset();
             wave_detector_.reset();
         }
     }
+    ProberStatus pstat = prober_ ? prober_->getStatus(false) : ProberStatus{};
+    CSIParser::Stats pstats = getParserStats();
     std::ostringstream ss;
-    ss << "{\"running\":" << (status.running ? "true" : "false")
-       << ",\"target_mac\":\"" << status.target_mac << "\""
-       << ",\"target_ip\":\"" << status.target_ip << "\""
-       << ",\"iface\":\"" << status.iface << "\""
-       << ",\"phy\":\"" << status.phy << "\""
-       << ",\"hw\":\"" << status.hw << "\""
-       << ",\"mac_dev\":\"" << status.mac_dev << "\""
-       << ",\"bandwidth\":" << status.bandwidth
-       << ",\"period\":" << status.period
-       << ",\"latest_file\":\"" << status.latest_file << "\""
-       << ",\"latest_file_size\":" << status.latest_file_size
-       << ",\"pid\":" << status.pid
-       << ",\"uptime_sec\":" << status.uptime_sec
-       << ",\"last_error\":\"" << status.last_error << "\""
-       << ",\"available_bandwidths\":[";
-    for (size_t b = 0; b < status.available_bandwidths.size(); ++b) {
-        if (b > 0) ss << ",";
-        ss << status.available_bandwidths[b];
-    }
-    ss << "]}";
+    ss << "{";
+    appendCfrStatusJson(ss, status, pstat, pstats, true);
+    ss << "}";
     sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", ss.str()));
 }
 
-void WebServer::handleCfrDownload(int client_fd) {
+void WebServer::handleCfrDownload(int client_fd, const std::string &raw_target) {
     if (!cfr_controller_) {
         sendAll(client_fd,
                 httpResponse("503 Service Unavailable",
@@ -1203,8 +1258,12 @@ void WebServer::handleCfrDownload(int client_fd) {
         return;
     }
 
+    std::string kind = getQueryParam(raw_target, "file");
+    if (kind.empty()) kind = "raw";
+    if (kind != "raw" && kind != "stimulus" && kind != "session") kind = "raw";
+
     size_t file_size = 0;
-    std::string filepath = cfr_controller_->getLatestCaptureFilePath(&file_size);
+    std::string filepath = cfr_controller_->getLatestCaptureFilePath(&file_size, kind);
     if (filepath.empty()) {
         sendAll(client_fd,
                 httpResponse("404 Not Found", "application/json; charset=utf-8",
@@ -1223,10 +1282,13 @@ void WebServer::handleCfrDownload(int client_fd) {
 
     file_size = static_cast<size_t>(fs::file_size(filepath, ec));
     std::string filename = fs::path(filepath).filename().string();
+    const std::string ctype = (kind == "raw")
+        ? "application/octet-stream"
+        : "application/json; charset=utf-8";
 
     std::ostringstream header;
     header << "HTTP/1.1 200 OK\r\n"
-           << "Content-Type: application/octet-stream\r\n"
+           << "Content-Type: " << ctype << "\r\n"
            << "Content-Disposition: attachment; filename=\"" << filename << "\"\r\n"
            << "Content-Length: " << file_size << "\r\n"
            << "Access-Control-Allow-Origin: *\r\n"
@@ -1251,6 +1313,159 @@ void WebServer::handleCfrDownload(int client_fd) {
             break;
         }
         remaining -= static_cast<size_t>(bytes_read);
+    }
+}
+
+void WebServer::handleCfrRawStream(int client_fd, const std::string &raw_target) {
+    if (!cfr_controller_) {
+        sendAll(client_fd, httpResponse("503 Service Unavailable",
+                                        "application/json; charset=utf-8",
+                                        "{\"error\":\"CFR controller not initialized\"}"));
+        return;
+    }
+
+    const bool autostart = (getQueryParam(raw_target, "autostart") == "1");
+    bool started_by_me = false;
+    int lease_sec = 0;
+    const std::string lease_str = getQueryParam(raw_target, "lease");
+    if (!lease_str.empty()) {
+        try { lease_sec = std::max(0, std::stoi(lease_str)); } catch (...) {}
+    } else if (autostart) {
+        lease_sec = 12;
+    }
+
+    if (autostart && !cfr_controller_->isRunning()) {
+        std::string mac = getQueryParam(raw_target, "mac");
+        std::string ip = getQueryParam(raw_target, "ip");
+        std::string iface = getQueryParam(raw_target, "iface");
+        std::string profile = getQueryParam(raw_target, "profile");
+        if (profile.empty()) profile = "dataset";
+        int probe_ms = 3;
+        int period_ms = 0;
+        int bw = 2;
+        try {
+            std::string v = getQueryParam(raw_target, "probe_ms");
+            if (!v.empty()) probe_ms = std::stoi(v);
+            v = getQueryParam(raw_target, "period");
+            if (!v.empty()) period_ms = std::stoi(v);
+            v = getQueryParam(raw_target, "bw");
+            if (!v.empty()) bw = std::stoi(v);
+        } catch (...) {}
+
+        if (mac.empty() && prober_) {
+            ProberStatus pstat = prober_->getStatus(false);
+            if (!pstat.clients.empty()) {
+                for (const auto &c : pstat.clients) {
+                    if (c.band == "5GHz" || c.max_bandwidth >= 2) {
+                        mac = c.mac;
+                        ip = c.ip;
+                        iface = c.iface;
+                        break;
+                    }
+                }
+            }
+        }
+        if (mac.empty()) {
+            sendAll(client_fd, httpResponse("400 Bad Request",
+                                            "application/json; charset=utf-8",
+                                            "{\"error\":\"Missing mac parameter for /api/cfr/raw?autostart=1\"}"));
+            return;
+        }
+        if (ip.empty() && prober_) ip = prober_->findIpForMac(mac);
+
+        if (prober_ && !ip.empty()) {
+            prober_->resetStats();
+            prober_->setConfig(true, ip, probe_ms, mac, (profile == "dataset") ? "icmp" : "mixed");
+            prober_->triggerBurst(ip, mac, 10);
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        }
+        CaptureConfig cfg;
+        cfg.mac = mac;
+        cfg.ip = ip;
+        cfg.iface = iface;
+        cfg.bandwidth = bw;
+        cfg.period = period_ms;
+        cfg.profile = profile;
+        cfg.probe_interval_ms = probe_ms;
+        cfg.probe_protocol = (profile == "dataset") ? "icmp" : "mixed";
+        cfg.record_raw = (getQueryParam(raw_target, "record") == "1");
+        cfg.strict_80mhz = (profile == "dataset");
+        cfg.filter_mac = (profile == "dataset");
+        cfg.lease_sec = lease_sec;
+        if (!cfr_controller_->startCapture(cfg)) {
+            if (prober_) prober_->setEnabled(false);
+            CFRCaptureStatus err_st = cfr_controller_->getStatus();
+            sendAll(client_fd, httpResponse("500 Internal Server Error",
+                                            "application/json; charset=utf-8",
+                                            "{\"error\":\"" + escapeJsonString(err_st.last_error) + "\"}"));
+            return;
+        }
+        started_by_me = true;
+    }
+
+    auto sub = std::make_shared<RawSubscriber>();
+    {
+        std::lock_guard<std::mutex> rlock(raw_subs_mutex_);
+        raw_subscribers_.push_back(sub);
+    }
+
+    const std::string hdr =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/octet-stream\r\n"
+        "Access-Control-Allow-Origin: *\r\n"
+        "Cache-Control: no-store\r\n"
+        "X-Edge-CSI-Raw: v1\r\n"
+        "Connection: close\r\n\r\n";
+
+    std::vector<char> out_chunk;
+    out_chunk.reserve(32768);
+    if (sendAll(client_fd, hdr)) {
+        while (is_running_) {
+            if (isSocketClosed(client_fd)) break;
+            out_chunk.clear();
+            {
+                std::unique_lock<std::mutex> slock(sub->mutex);
+                sub->cv.wait_for(slock, std::chrono::milliseconds(250), [&] {
+                    return !is_running_ || sub->closed || !sub->queue.empty();
+                });
+                if (!is_running_ || sub->closed) break;
+                const size_t take = std::min<size_t>(sub->queue.size(), 32768);
+                if (take > 0) {
+                    out_chunk.assign(sub->queue.begin(),
+                                     sub->queue.begin() + static_cast<std::ptrdiff_t>(take));
+                    sub->queue.erase(sub->queue.begin(),
+                                     sub->queue.begin() + static_cast<std::ptrdiff_t>(take));
+                }
+            }
+            if (!out_chunk.empty()) {
+                if (!sendAllBytes(client_fd, out_chunk.data(), out_chunk.size())) {
+                    break;
+                }
+                cfr_controller_->renewLease();
+            } else if (lease_sec > 0 && cfr_controller_->isRunning()) {
+                // Socket still healthy & open while waiting for data
+                cfr_controller_->renewLease();
+            }
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> slock(sub->mutex);
+        sub->closed = true;
+    }
+    {
+        std::lock_guard<std::mutex> rlock(raw_subs_mutex_);
+        raw_subscribers_.erase(
+            std::remove(raw_subscribers_.begin(), raw_subscribers_.end(), sub),
+            raw_subscribers_.end());
+    }
+
+    if (started_by_me && cfr_controller_->isRunning()) {
+        const std::string stim_json = prober_ ? prober_->getStatus(false).toStimulusJson() : "";
+        const CSIParser::Stats pstats = getParserStats();
+        cfr_controller_->stopCapture("PC raw stream disconnected — auto-stopped cleanly");
+        if (prober_) prober_->setEnabled(false);
+        cfr_controller_->finalizeSessionMetadata(stim_json, pstats);
     }
 }
 

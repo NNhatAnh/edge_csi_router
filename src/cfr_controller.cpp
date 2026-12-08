@@ -4,21 +4,31 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
-#include <fstream>
+#include <cstdio>
+#include <ctime>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <thread>
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
+constexpr const char *kSpoolLockDir = "/tmp/cfr_spool.lock";
+constexpr const char *kSpoolLockPid = "/tmp/cfr_spool.lock/pid";
+constexpr const char *kSessionsRoot = "/tmp/cfr_sessions";
+constexpr uint64_t kMinFreeTmpBytes = 32ULL * 1024ULL * 1024ULL; // Giữ an toàn >= 32 MB RAM /tmp
+
 std::string toLower(std::string str) {
     for (char &c : str) {
         c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
@@ -33,34 +43,38 @@ std::string toUpper(std::string str) {
     return str;
 }
 
-bool findNewestDumpInDir(const std::string &dir, std::string &out_path,
-                         size_t &out_size) {
+std::string makeSessionId(const std::string &profile) {
+    std::time_t t = std::time(nullptr);
+    std::tm tm_now{};
+    localtime_r(&t, &tm_now);
+    char buf[40]{};
+    std::strftime(buf, sizeof(buf), "%Y%m%d_%H%M%S", &tm_now);
+    return std::string(buf) + "_" + (profile == "dataset" ? "defall" : "demo");
+}
+
+bool findNewestRawInDir(const std::string &root, std::string &out_path,
+                        size_t &out_size, const std::string &filename_match = "raw.bin") {
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (!fs::is_directory(dir, ec))
+    if (!fs::is_directory(root, ec))
         return false;
 
     fs::path newest_path;
     fs::file_time_type newest_time{};
     uintmax_t newest_size = 0;
 
-    for (const auto &entry : fs::directory_iterator(dir, ec)) {
-        if (!entry.is_regular_file(ec))
-            continue;
-        const std::string filename = entry.path().filename().string();
-        if (filename.find("cfr_dump_phy00_") == 0 &&
-            entry.path().extension() == ".bin") {
-            const auto mtime = entry.last_write_time(ec);
-            if (newest_path.empty() || mtime > newest_time) {
-                newest_path = entry.path();
-                newest_time = mtime;
-                newest_size = entry.file_size(ec);
-            }
+    for (const auto &entry : fs::directory_iterator(root, ec)) {
+        if (!entry.is_directory(ec)) continue;
+        fs::path candidate = entry.path() / filename_match;
+        if (!fs::is_regular_file(candidate, ec)) continue;
+        const auto mtime = fs::last_write_time(candidate, ec);
+        if (newest_path.empty() || mtime > newest_time) {
+            newest_path = candidate;
+            newest_time = mtime;
+            newest_size = fs::file_size(candidate, ec);
         }
     }
-
-    if (newest_path.empty())
-        return false;
+    if (newest_path.empty()) return false;
     out_path = newest_path.string();
     out_size = static_cast<size_t>(newest_size);
     return true;
@@ -69,13 +83,26 @@ bool findNewestDumpInDir(const std::string &dir, std::string &out_path,
 
 CFRController::CFRController() {
     pci_path_ = findAth12kPciPath();
-    DriverAuditLogger::instance().log("STARTUP", "CLEANUP_BEGIN", "all", "Resetting hardware registers and stale processes");
+    DriverAuditLogger::instance().log("STARTUP", "CLEANUP_BEGIN", "all",
+        "Checking /tmp/cfr_spool.lock before touching hardware registers");
 
-    // Dọn dẹp trạng thái mồ côi khi khởi động:
-    // TUÂN THỦ NGUYÊN TẮC: Driver First, Process Second
-    // 1. Đưa toàn bộ thanh ghi cfr_capture của các station đã kết nối về "0 0 0 0" TRƯỚC HẾT
     namespace fs = std::filesystem;
     std::error_code ec;
+    if (fs::exists(kSpoolLockDir, ec)) {
+        int owner_pid = -1;
+        std::ifstream pid_in(kSpoolLockPid);
+        if (pid_in >> owner_pid && owner_pid > 0 && owner_pid != static_cast<int>(getpid()) &&
+            kill(owner_pid, 0) == 0) {
+            DriverAuditLogger::instance().log("STARTUP", "LOCK_HELD_BY_OTHER", "all",
+                "Keeping live external CFR owner pid=" + std::to_string(owner_pid));
+            std::cerr << "[CFR] External CFR reader (PID " << owner_pid
+                      << ") holds /tmp/cfr_spool.lock — skipping hardware reset.\n";
+            return;
+        }
+        fs::remove_all(kSpoolLockDir, ec);
+    }
+
+    // Chỉ dọn thanh ghi mồ côi khi không có tiến trình thu nào đang giữ khóa hợp lệ (Driver First)
     const std::string ieee80211_dir = "/sys/kernel/debug/ieee80211";
     if (fs::is_directory(ieee80211_dir, ec)) {
         for (const auto &phy_entry : fs::directory_iterator(ieee80211_dir, ec)) {
@@ -95,7 +122,6 @@ CFRController::CFRController() {
         }
     }
 
-    // 2. Đưa toàn bộ thanh ghi enable_cfr của các mac device trên card ath12k về 0
     const std::string ath12k_dir = "/sys/kernel/debug/ath12k";
     if (fs::is_directory(ath12k_dir, ec)) {
         for (const auto &pci_entry : fs::directory_iterator(ath12k_dir, ec)) {
@@ -118,17 +144,9 @@ CFRController::CFRController() {
         }
     }
 
-    // Chờ 50ms để driver kernel ổn định
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    // 3. Dừng êm dịu tiến trình cfr_test_app cũ nếu còn sót lại từ phiên trước (SIGTERM -> SIGKILL)
-    int term_res = system("killall -SIGTERM cfr_test_app 2>/dev/null");
-    (void)term_res;
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    int kill_res = system("killall -SIGKILL cfr_test_app 2>/dev/null");
-    (void)kill_res;
-
-    DriverAuditLogger::instance().log("STARTUP", "CLEANUP_DONE", "all", "Hardware registers reset, stale processes cleaned");
+    DriverAuditLogger::instance().log("STARTUP", "CLEANUP_DONE", "all",
+        "Hardware registers reset cleanly without killing other tools");
 }
 
 CFRController::~CFRController() { stopCapture(); }
@@ -247,134 +265,150 @@ bool CFRController::writeSysfs(const std::string &path,
     return true;
 }
 
+bool CFRController::readSysfsFirstChar(const std::string &path, char &out_ch) {
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd < 0) return false;
+    char ch = '\0';
+    ssize_t n = read(fd, &ch, 1);
+    close(fd);
+    if (n <= 0) return false;
+    out_ch = ch;
+    return true;
+}
+
+void CFRController::drainRelayFd(int fd) {
+    if (fd < 0) return;
+    uint8_t sink[8192];
+    for (int iter = 0; iter < 512; ++iter) {
+        const ssize_t n = read(fd, sink, sizeof(sink));
+        if (n <= 0) break;
+    }
+}
+
+bool CFRController::acquireSpoolLockLocked(std::string &err) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (mkdir(kSpoolLockDir, 0755) != 0) {
+        if (errno == EEXIST) {
+            int owner_pid = -1;
+            std::ifstream pid_in(kSpoolLockPid);
+            if (pid_in >> owner_pid && owner_pid > 0 &&
+                owner_pid != static_cast<int>(getpid()) &&
+                kill(owner_pid, 0) == 0) {
+                err = "Nguồn CSI đang bị công cụ khác giữ (/tmp/cfr_spool.lock, PID " +
+                      std::to_string(owner_pid) + "). Hãy dừng tiến trình kia trước.";
+                return false;
+            }
+            // Stale lock -> dọn và chiếm lại an toàn
+            fs::remove_all(kSpoolLockDir, ec);
+            if (mkdir(kSpoolLockDir, 0755) != 0) {
+                err = "Không thể tạo khóa /tmp/cfr_spool.lock: " + std::string(std::strerror(errno));
+                return false;
+            }
+        } else {
+            err = "Không thể tạo khóa /tmp/cfr_spool.lock: " + std::string(std::strerror(errno));
+            return false;
+        }
+    }
+    lock_owned_ = true;
+    std::ofstream pid_out(kSpoolLockPid, std::ios::trunc);
+    if (pid_out) {
+        pid_out << getpid() << '\n';
+    }
+    return true;
+}
+
+void CFRController::releaseSpoolLockLocked() {
+    if (!lock_owned_) return;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::remove_all(kSpoolLockDir, ec);
+    lock_owned_ = false;
+}
+
+bool CFRController::isAnyExternalCfrActiveLocked(std::string &reason) const {
+    if (lock_owned_) return false;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (fs::exists(kSpoolLockDir, ec)) {
+        reason = "Phát hiện khóa /tmp/cfr_spool.lock đang hoạt động.";
+        return true;
+    }
+    std::string enable_cfr_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/enable_cfr";
+    if (!fs::exists(enable_cfr_path, ec) && !pci_path_.empty()) {
+        enable_cfr_path = pci_path_ + "/" + mac_dev_ + "/enable_cfr";
+    }
+    char ch = '0';
+    if (readSysfsFirstChar(enable_cfr_path, ch) && ch == '1') {
+        reason = "Thanh ghi enable_cfr trên " + phy_ + "/" + hw_ + " đang bật (=1) bởi công cụ khác.";
+        return true;
+    }
+    return false;
+}
+
 void CFRController::cleanupDumpFiles(size_t keep_latest) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    const std::string tmp_dir = "/tmp";
-    if (!fs::is_directory(tmp_dir, ec))
-        return;
 
-    struct DumpEntry {
-        fs::path path;
-        fs::file_time_type mtime;
-    };
-    std::vector<DumpEntry> dumps;
-
-    for (const auto &entry : fs::directory_iterator(tmp_dir, ec)) {
-        if (!entry.is_regular_file(ec))
-            continue;
-        const std::string filename = entry.path().filename().string();
-        if (filename.find("cfr_dump_phy00_") == 0 &&
-            entry.path().extension() == ".bin") {
-            dumps.push_back({entry.path(), entry.last_write_time(ec)});
+    // Dọn legacy cfr_dump_* cũ nếu còn sót
+    if (fs::is_directory("/tmp", ec)) {
+        for (const auto &entry : fs::directory_iterator("/tmp", ec)) {
+            if (!entry.is_regular_file(ec)) continue;
+            const std::string filename = entry.path().filename().string();
+            if (filename.find("cfr_dump_phy00_") == 0 && entry.path().extension() == ".bin") {
+                fs::remove(entry.path(), ec);
+            }
         }
     }
 
-    if (dumps.size() <= keep_latest)
+    if (!fs::is_directory(kSessionsRoot, ec))
         return;
 
-    std::sort(dumps.begin(), dumps.end(),
-              [](const DumpEntry &a, const DumpEntry &b) {
-                  return a.mtime > b.mtime;
-              });
+    struct DirEntry {
+        fs::path path;
+        fs::file_time_type mtime;
+    };
+    std::vector<DirEntry> dirs;
+    for (const auto &entry : fs::directory_iterator(kSessionsRoot, ec)) {
+        if (entry.is_directory(ec)) {
+            dirs.push_back({entry.path(), entry.last_write_time(ec)});
+        }
+    }
+    if (dirs.size() <= keep_latest)
+        return;
 
-    for (size_t i = keep_latest; i < dumps.size(); ++i) {
-        fs::remove(dumps[i].path, ec);
+    std::sort(dirs.begin(), dirs.end(),
+              [](const DirEntry &a, const DirEntry &b) { return a.mtime > b.mtime; });
+    for (size_t i = keep_latest; i < dirs.size(); ++i) {
+        fs::remove_all(dirs[i].path, ec);
     }
 }
 
 void CFRController::checkProcessAliveLocked() {
-    if (running_ && pid_ > 0) {
-        int status = 0;
-        pid_t res = waitpid(pid_, &status, WNOHANG);
-        if (res == pid_ || (kill(pid_, 0) != 0 && errno == ESRCH)) {
-            std::string mac = target_mac_;
-            stopCaptureLocked();
-            last_error_ = "Tiến trình cfr_test_app đã kết thúc. Đã dọn sạch thanh ghi CFR.";
-            std::cerr << "[CFR] Process died unexpectedly, cleaned up CFR registers for " << mac << "\n";
-        }
+    if (running_ && relay_fd_ < 0) {
+        std::string mac = target_mac_;
+        stopCaptureLocked();
+        last_error_ = "Kênh relay cfr_capture0 đã đóng. Đã dọn sạch thanh ghi CFR.";
+        std::cerr << "[CFR] Relay FD closed unexpectedly, cleaned up CFR registers for " << mac << "\n";
     }
 }
 
 void CFRController::checkSafetyGuardLocked() {
     if (!running_) return;
 
-    // Cập nhật dung lượng file dump mới nhất nếu có
-    std::string dump_path;
-    size_t dump_size = 0;
-    if (findNewestDumpInDir("/tmp", dump_path, dump_size)) {
-        last_captured_file_ = dump_path;
-        last_captured_size_ = dump_size;
-    }
-
-    // Cơ chế Xoay vòng file an toàn: Chỉ xoay khi dump đạt 60MB để đảm bảo phiên thu liên tục
-    // nhiều phút không bao giờ bị đứt đoạn hay reset đồ thị, đồng thời bảo vệ dung lượng /tmp
-    constexpr size_t kRotationDumpBytes = 60 * 1024 * 1024; // 60 MB (~3-4 phút capture liên tục không gián đoạn)
-    if (last_captured_size_ >= kRotationDumpBytes) {
-        std::cerr << "[CFR] File rotation triggered: dump reached "
-                  << (last_captured_size_ / (1024 * 1024)) << " MB, rotating smoothly...\n";
-        rotateCaptureLocked();
-    }
-}
-
-bool CFRController::rotateCaptureLocked() {
-    if (!running_ || pid_ <= 0) return false;
-
-    pid_t old_pid = pid_;
-    pid_t cpid = fork();
-    if (cpid < 0) {
-        std::cerr << "[CFR] Failed to fork new cfr_test_app for rotation: " << std::strerror(errno) << '\n';
-        return false;
-    }
-
-    if (cpid == 0) {
-        int dev_null = open("/dev/null", O_RDONLY);
-        if (dev_null >= 0) {
-            dup2(dev_null, STDIN_FILENO);
-            close(dev_null);
+    // Kiểm tra PC lease timeout (12s) nếu chế độ lease đang bật
+    if (lease_sec_ > 0) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::steady_clock::now() - last_lease_at_).count();
+        if (elapsed >= lease_sec_) {
+            std::string mac = target_mac_;
+            stopCaptureLocked();
+            last_error_ = "Hết hạn PC heartbeat lease (" + std::to_string(lease_sec_) +
+                          "s). Đã tự tắt cfr_capture & enable_cfr = 0.";
+            DriverAuditLogger::instance().log("CFR", "LEASE_TIMEOUT_AUTO_STOP", mac, last_error_);
+            std::cerr << "[CFR] " << last_error_ << '\n';
         }
-        int log_fd = open("/tmp/cfr_test_app.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (log_fd >= 0) {
-            dup2(log_fd, STDOUT_FILENO);
-            dup2(log_fd, STDERR_FILENO);
-            close(log_fd);
-        }
-        for (int fd = 3; fd < 256; ++fd) close(fd);
-        setsid();
-        execl("/usr/sbin/cfr_test_app", "cfr_test_app", "-i", phy_.c_str(),
-              "-c", hw_.c_str(), static_cast<char *>(nullptr));
-        execlp("cfr_test_app", "cfr_test_app", "-i", phy_.c_str(), "-c",
-               hw_.c_str(), static_cast<char *>(nullptr));
-        _exit(127);
     }
-
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    int status = 0;
-    if (waitpid(cpid, &status, WNOHANG) == cpid) {
-        std::cerr << "[CFR] Rotated cfr_test_app exited immediately\n";
-        return false;
-    }
-
-    pid_ = cpid;
-
-    // Dừng tiến trình cũ êm dịu và thu hồi triệt để tiến trình zombie
-    kill(old_pid, SIGTERM);
-    for (int w = 0; w < 30; ++w) {
-        int st = 0;
-        pid_t res = waitpid(old_pid, &st, WNOHANG);
-        if (res == old_pid || res < 0) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-
-    // Dọn dẹp file dump cũ để giải phóng dung lượng, giữ file mới nhất
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    cleanupDumpFiles(1);
-    last_captured_size_ = 0;
-
-    DriverAuditLogger::instance().log("CFR", "FILE_ROTATION", target_mac_,
-        "Rotated dump file at 6MB, new pid=" + std::to_string(pid_));
-    std::cout << "[CFR] File rotation complete: New cfr_test_app PID " << pid_ << ", old dump purged\n";
-    return true;
 }
 
 bool CFRController::isTargetStationConnectedLocked() const {
@@ -440,16 +474,12 @@ void CFRController::checkTargetConnectionLocked() {
             std::string mac = target_mac_;
             std::string ip = target_ip_;
             stopCaptureLocked();
-            // Xóa sạch toàn bộ dữ liệu tồn đọng trong /tmp khi thiết bị ngắt kết nối
-            cleanupDumpFiles(0);
-            last_captured_file_.clear();
-            last_captured_size_ = 0;
             last_error_ = "Thiết bị (" + mac + (ip.empty() ? "" : (" / " + ip)) +
-                          ") đã ngắt kết nối. Đã dừng thu và dọn sạch dữ liệu tồn đọng.";
+                          ") đã ngắt kết nối Wi-Fi. Đã dừng thu và đóng an toàn thanh ghi CFR.";
             DriverAuditLogger::instance().log("CFR", "TARGET_DISCONNECTED_AUTO_STOP", mac,
-                "Station disconnected. Stopped capture and purged all residual dump files.");
+                "Station disconnected. Stopped capture and closed cfr_capture0 safely.");
             std::cerr << "[CFR] Target station " << mac
-                      << " disconnected. Auto-stopped capture and cleaned up all residual data.\n";
+                      << " disconnected. Auto-stopped capture safely.\n";
             target_disconnect_count_ = 0;
         }
     } else {
@@ -461,19 +491,31 @@ bool CFRController::startCapture(const std::string &mac,
                                  const std::string &iface,
                                  const std::string &ip, int period,
                                  int bandwidth, int method) {
+    CaptureConfig cfg;
+    cfg.mac = mac;
+    cfg.iface = iface;
+    cfg.ip = ip;
+    cfg.period = period;
+    cfg.bandwidth = bandwidth;
+    cfg.method = method;
+    cfg.profile = "demo";
+    cfg.probe_interval_ms = (period >= 10) ? period : 10;
+    cfg.probe_protocol = "mixed";
+    return startCapture(cfg);
+}
+
+bool CFRController::startCapture(const CaptureConfig &cfg) {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // Dừng capture cũ nếu đang chạy
     if (running_) {
         stopCaptureLocked();
     }
 
-    std::string mac_raw = mac;
+    std::string mac_raw = cfg.mac;
     std::string mac_lower = toLower(mac_raw);
     std::string mac_upper = toUpper(mac_raw);
-    std::string chosen_iface = iface;
+    std::string chosen_iface = cfg.iface;
 
-    // Tự động tìm interface nếu không được chỉ định
     if (chosen_iface.empty()) {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -486,7 +528,7 @@ bool CFRController::startCapture(const std::string &mac,
                                             "/stations/" + mac_lower +
                                             "/link-0/cfr_capture";
                     if (fs::exists(test_path, ec)) {
-                        chosen_iface = dirname.substr(7); // Bỏ prefix "netdev:"
+                        chosen_iface = dirname.substr(7);
                         break;
                     }
                 }
@@ -494,11 +536,11 @@ bool CFRController::startCapture(const std::string &mac,
         }
         if (chosen_iface.empty()) {
             if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.2-0", ec)) {
-                chosen_iface = "phy00.2-0"; // Mặc định 5GHz trên Tri-Band
+                chosen_iface = "phy00.2-0";
             } else if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.0-0", ec)) {
-                chosen_iface = "phy00.0-0"; // Mặc định 5GHz trên Dual-Band
+                chosen_iface = "phy00.0-0";
             } else {
-                chosen_iface = "phy00.1-0"; // Fallback 2.4GHz
+                chosen_iface = "phy00.1-0";
             }
         }
     }
@@ -509,9 +551,8 @@ bool CFRController::startCapture(const std::string &mac,
     pci_path_ = findAth12kPciPath();
     iface_ = chosen_iface;
     target_mac_ = mac_upper;
-    target_ip_ = ip;
+    target_ip_ = cfg.ip;
 
-    // Phân giải chính xác pci_path_ và mac_dev_ từ symlink của Linux mac80211 nếu có
     namespace fs = std::filesystem;
     std::error_code ec;
     std::string hw_link = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_;
@@ -523,169 +564,193 @@ bool CFRController::startCapture(const std::string &mac,
         }
     }
 
-    // Tự động kiểm tra và điều chỉnh băng thông khả dụng để tránh lỗi -EINVAL của ath12k
-    std::vector<int> avail = getAvailableBandwidths(iface_, target_mac_);
-    if (!avail.empty()) {
-        if (std::find(avail.begin(), avail.end(), bandwidth) == avail.end()) {
-            int adjusted = avail.back();
-            std::cout << "[CFR] Requested BW code " << bandwidth << " not supported for "
-                      << target_mac_ << " on " << iface_
-                      << ". Auto-adjusting to max available: " << adjusted << '\n';
-            bandwidth = adjusted;
-        }
+    // Kiểm tra xem có tiến trình ngoài đang chiếm CFR hoặc enable_cfr != 0 không
+    std::string ext_reason;
+    if (isAnyExternalCfrActiveLocked(ext_reason)) {
+        last_error_ = ext_reason;
+        DriverAuditLogger::instance().log("CFR", "START_CONFLICT", target_mac_, ext_reason);
+        return false;
+    }
+    if (!acquireSpoolLockLocked(ext_reason)) {
+        last_error_ = ext_reason;
+        DriverAuditLogger::instance().log("CFR", "LOCK_CONFLICT", target_mac_, ext_reason);
+        return false;
     }
 
-    bandwidth_ = bandwidth;
-    period_ = period;
-    method_ = method;
+    int bandwidth = cfg.bandwidth;
+    std::vector<int> avail = getAvailableBandwidths(iface_, target_mac_);
+    if (cfg.strict_80mhz && std::find(avail.begin(), avail.end(), 2) == avail.end()) {
+        releaseSpoolLockLocked();
+        last_error_ = "Chế độ Dataset/DeFallNet yêu cầu trạm hoạt động ở 80 MHz (5 GHz).";
+        return false;
+    }
+    if (!avail.empty() && std::find(avail.begin(), avail.end(), bandwidth) == avail.end()) {
+        int adjusted = avail.back();
+        std::cout << "[CFR] Requested BW code " << bandwidth << " not supported for "
+                  << target_mac_ << " on " << iface_
+                  << ". Auto-adjusting to max available: " << adjusted << '\n';
+        bandwidth = adjusted;
+    }
 
-    std::cout << "[CFR] Preparing capture: Station=" << target_mac_
-              << " IFACE=" << iface_ << " PHY=" << phy_ << " HW=" << hw_
-              << " MAC_DEV=" << mac_dev_ << " BW=" << bandwidth_ << '\n';
+    profile_ = (cfg.profile == "dataset") ? "dataset" : "demo";
+    bandwidth_ = bandwidth;
+    period_ = std::max(0, std::min(cfg.period, 2000));
+    method_ = cfg.method;
+    probe_interval_ms_ = std::max(1, std::min(cfg.probe_interval_ms, 2000));
+    probe_protocol_ = (cfg.probe_protocol == "icmp") ? "icmp" : "mixed";
+    record_raw_ = cfg.record_raw;
+    strict_80mhz_ = cfg.strict_80mhz;
+    filter_mac_ = cfg.filter_mac;
+    lease_sec_ = std::max(0, cfg.lease_sec);
+
+    std::cout << "[CFR] Preparing direct cfr_capture0: profile=" << profile_
+              << " Station=" << target_mac_ << " IFACE=" << iface_
+              << " PHY=" << phy_ << " HW=" << hw_ << " BW=" << bandwidth_
+              << " cfr_period=" << period_ << " probe_ms=" << probe_interval_ms_
+              << " record_raw=" << (record_raw_ ? 1 : 0) << '\n';
 
     DriverAuditLogger::instance().log("CFR", "START_REQUEST", target_mac_,
-        "iface=" + iface_ + " phy=" + phy_ + " hw=" + hw_ + " bw=" + std::to_string(bandwidth_) +
-        " period=" + std::to_string(period_));
+        "profile=" + profile_ + " iface=" + iface_ + " bw=" + std::to_string(bandwidth_) +
+        " period=" + std::to_string(period_) + " probe_ms=" + std::to_string(probe_interval_ms_));
 
-    // Kích hoạt cơ chế tự phục hồi firmware của ath12k thay vì gọi BUG_ON() gây kernel panic
     if (!pci_path_.empty()) {
         writeSysfs(pci_path_ + "/set_fw_recovery", "1");
     }
     writeSysfs("/sys/kernel/debug/ath12k/pci-0000:01:00.0/set_fw_recovery", "1");
     refreshFrequencyCacheLocked(iface_);
 
-    // Dọn dẹp file dump cũ trong /tmp nhưng giữ lại 1 file gần nhất để tải về
+    // Giữ tối đa 1 session cũ trên /tmp để bảo vệ RAM
     cleanupDumpFiles(1);
 
-    // Xác định đường dẫn enable_cfr trên radio
     std::string enable_cfr_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/enable_cfr";
     if (!fs::exists(enable_cfr_path, ec)) {
         enable_cfr_path = pci_path_ + "/" + mac_dev_ + "/enable_cfr";
     }
-
-    // Đưa thanh ghi về 0 trước khi khởi chạy reader mới
     if (fs::exists(enable_cfr_path, ec)) {
         writeSysfs(enable_cfr_path, "0");
     }
 
-    // Cấu hình đường dẫn thu thập CFR cho station cụ thể trong debugfs
     std::string sta_cfr_path = "/sys/kernel/debug/ieee80211/" + phy_ +
                                "/netdev:" + iface_ + "/stations/" + mac_lower +
                                "/link-0/cfr_capture";
     if (!fs::exists(sta_cfr_path, ec)) {
-        // Dự phòng nếu không có thư mục link-0
         sta_cfr_path = "/sys/kernel/debug/ieee80211/" + phy_ +
                        "/netdev:" + iface_ + "/stations/" + mac_lower +
                        "/cfr_capture";
     }
-
-    // Luôn đưa cfr_capture của station này về 0 trước để xóa sạch struct peer trong driver ath12k,
-    // loại bỏ hoàn toàn cơ chế skip lệnh WMI của ath12k_dbg_sta_write_cfr_capture khi tham số trùng
     if (fs::exists(sta_cfr_path, ec)) {
         writeSysfs(sta_cfr_path, "0 0 0 0");
         std::this_thread::sleep_for(std::chrono::milliseconds(25));
     }
 
-    // 2. KHỞI CHẠY cfr_test_app TRƯỚC:
-    // Đảm bảo tiến trình reader đã mở relay /sys/.../cfr_capture0 và tạo file dump mới
-    // trước khi bật thanh ghi driver, triệt tiêu 100% tình trạng tràn 1MB+ metadata rác sinh non.
-    DriverAuditLogger::instance().logProcess("FORK_BEGIN", 0, "Forking cfr_test_app");
-    pid_t cpid = fork();
-    if (cpid < 0) {
-        int err = errno;
-        last_error_ = "fork() failed: " + std::string(std::strerror(err));
-        DriverAuditLogger::instance().logProcess("FORK_FAIL", -1, last_error_);
+    // Mở TRỰC TIẾP cfr_capture0 (O_RDONLY | O_NONBLOCK) & xả sạch byte tồn đọng trước khi bật enable_cfr
+    const std::string relay_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/cfr_capture0";
+    const int rfd = open(relay_path.c_str(), O_RDONLY | O_NONBLOCK);
+    if (rfd < 0) {
+        releaseSpoolLockLocked();
+        last_error_ = "Không mở được kênh relay trực tiếp " + relay_path + ": " + std::strerror(errno);
+        DriverAuditLogger::instance().log("CFR", "RELAY_OPEN_FAIL", target_mac_, last_error_);
         return false;
     }
+    drainRelayFd(rfd);
 
-    if (cpid == 0) {
-        // Trong tiến trình con
-        int dev_null = open("/dev/null", O_RDONLY);
-        if (dev_null >= 0) {
-            dup2(dev_null, STDIN_FILENO);
-            close(dev_null);
+    // Chuẩn bị phiên ghi raw.bin + SHA-256 nếu bật record_raw
+    session_id_ = makeSessionId(profile_);
+    session_dir_ = std::string(kSessionsRoot) + "/" + session_id_;
+    raw_file_path_ = session_dir_ + "/raw.bin";
+    stimulus_file_path_ = session_dir_ + "/stimulus.json";
+    session_file_path_ = session_dir_ + "/session.json";
+    raw_sha256_ = Sha256{};
+    final_sha256_.clear();
+    raw_bytes_ = 0;
+    bytes_since_space_check_ = 0;
+    recording_active_ = false;
+    if (raw_stream_.is_open()) raw_stream_.close();
+
+    if (record_raw_) {
+        struct statvfs vfs {};
+        if (statvfs("/tmp", &vfs) == 0) {
+            const uint64_t avail_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+            if (avail_bytes < kMinFreeTmpBytes) {
+                close(rfd);
+                releaseSpoolLockLocked();
+                last_error_ = "Dung lượng RAM trống /tmp dưới 32 MB, không đủ ghi raw.bin an toàn.";
+                return false;
+            }
         }
-
-        int log_fd =
-            open("/tmp/cfr_test_app.log", O_WRONLY | O_CREAT | O_TRUNC, 0644);
-        if (log_fd >= 0) {
-            dup2(log_fd, STDOUT_FILENO);
-            dup2(log_fd, STDERR_FILENO);
-            close(log_fd);
-        }
-
-        // Đóng toàn bộ file descriptors kế thừa từ tiến trình cha để không
-        // chiếm giữ socket Web
-        for (int fd = 3; fd < 256; ++fd) {
-            close(fd);
-        }
-
-        setsid();
-        execl("/usr/sbin/cfr_test_app", "cfr_test_app", "-i", phy_.c_str(),
-              "-c", hw_.c_str(), static_cast<char *>(nullptr));
-        execlp("cfr_test_app", "cfr_test_app", "-i", phy_.c_str(), "-c",
-               hw_.c_str(), static_cast<char *>(nullptr));
-        _exit(127);
-    }
-
-    DriverAuditLogger::instance().logProcess("FORK_SUCCESS", cpid, "Child spawned");
-
-    // 3. Trong tiến trình cha: đợi 150ms để cfr_test_app tạo file dump và chờ select()
-    std::this_thread::sleep_for(std::chrono::milliseconds(150));
-    int status = 0;
-    pid_t res = waitpid(cpid, &status, WNOHANG);
-    if (res == cpid) {
-        last_error_ = "cfr_test_app exited immediately (code " +
-                      std::to_string(WEXITSTATUS(status)) + ")";
-        DriverAuditLogger::instance().logProcess("IMMEDIATE_EXIT", cpid, last_error_);
-        return false;
-    }
-
-    // 4. BÂY GIỜ TIẾN HÀNH KÍCH HOẠT THANH GHI DRIVER ATH12K
-    if (!writeSysfs(enable_cfr_path, "1")) {
-        last_error_ = "Failed to write 1 to " + enable_cfr_path;
-        kill(cpid, SIGTERM);
-        return false;
-    }
-    // Chờ 50ms để lệnh WMI set param của ath12k hoàn tất và cập nhật cờ thanh ghi nội bộ
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-
-    const std::string cfr_val = "1 " + std::to_string(bandwidth) + " " +
-                                std::to_string(period) + " " +
-                                std::to_string(method);
-    if (!writeSysfs(sta_cfr_path, cfr_val)) {
-        // Tự động thử lại với băng thông 20MHz (BW code 0) nếu card mạng hoặc trạm từ chối BW hiện tại
-        std::cerr << "[CFR] Warning: write " << cfr_val << " to " << sta_cfr_path
-                  << " failed, retrying with BW 0...\n";
-        const std::string fallback_cfr_val = "1 0 " + std::to_string(period) + " " +
-                                             std::to_string(method);
-        if (!writeSysfs(sta_cfr_path, fallback_cfr_val)) {
-            last_error_ = "Failed to configure cfr_capture at " + sta_cfr_path;
-            writeSysfs(enable_cfr_path, "0");
-            kill(cpid, SIGTERM);
+        fs::create_directories(session_dir_, ec);
+        raw_stream_.open(raw_file_path_, std::ios::binary | std::ios::trunc);
+        if (!raw_stream_.is_open()) {
+            close(rfd);
+            releaseSpoolLockLocked();
+            last_error_ = "Không thể tạo file ghi thô " + raw_file_path_;
             return false;
         }
-        bandwidth_ = 0;
+        recording_active_ = true;
+        last_captured_file_ = raw_file_path_;
+        last_captured_size_ = 0;
     }
 
-    pid_ = cpid;
+    if (!writeSysfs(enable_cfr_path, "1")) {
+        last_error_ = "Failed to write 1 to " + enable_cfr_path;
+        if (raw_stream_.is_open()) raw_stream_.close();
+        recording_active_ = false;
+        close(rfd);
+        releaseSpoolLockLocked();
+        return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const std::string cfr_val = "1 " + std::to_string(bandwidth_) + " " +
+                                std::to_string(period_) + " " +
+                                std::to_string(method_);
+    if (!writeSysfs(sta_cfr_path, cfr_val)) {
+        if (!cfg.strict_80mhz) {
+            const std::string fallback_cfr_val = "1 0 " + std::to_string(period_) + " " +
+                                                 std::to_string(method_);
+            if (writeSysfs(sta_cfr_path, fallback_cfr_val)) {
+                bandwidth_ = 0;
+            } else {
+                writeSysfs(enable_cfr_path, "0");
+                if (raw_stream_.is_open()) raw_stream_.close();
+                recording_active_ = false;
+                close(rfd);
+                releaseSpoolLockLocked();
+                last_error_ = "Failed to configure cfr_capture at " + sta_cfr_path;
+                return false;
+            }
+        } else {
+            writeSysfs(enable_cfr_path, "0");
+            if (raw_stream_.is_open()) raw_stream_.close();
+            recording_active_ = false;
+            close(rfd);
+            releaseSpoolLockLocked();
+            last_error_ = "Station rejected strict 80 MHz cfr_capture at " + sta_cfr_path;
+            return false;
+        }
+    }
+
+    relay_fd_ = rfd;
+    pid_ = static_cast<int>(getpid());
     running_ = true;
     start_time_ = std::chrono::steady_clock::now();
+    last_lease_at_ = start_time_;
     last_error_.clear();
     target_disconnect_count_ = 0;
 
     DriverAuditLogger::instance().log("CFR", "START_COMPLETE", target_mac_,
-        "pid=" + std::to_string(pid_) + " bw=" + std::to_string(bandwidth_));
+        "direct_fd=" + std::to_string(relay_fd_) + " bw=" + std::to_string(bandwidth_) +
+        " profile=" + profile_);
 
-    std::cout << "[CFR] Capture daemon started successfully (PID: " << pid_
-              << " for " << target_mac_ << " on " << iface_ << ")\n";
+    std::cout << "[CFR] Direct cfr_capture0 started (FD=" << relay_fd_
+              << ", profile=" << profile_ << ", MAC=" << target_mac_ << ")\n";
     return true;
 }
 
 bool CFRController::updatePeriod(int period) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!running_) return false;
-    if (period < 10 || period > 2000) return false;
+    if (period < 0 || period > 2000) return false;
     period_ = period;
 
     std::string mac_lower = toLower(target_mac_);
@@ -710,6 +775,113 @@ bool CFRController::updatePeriod(int period) {
     return false;
 }
 
+int CFRController::getRelayFd() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return relay_fd_;
+}
+
+ssize_t CFRController::readRelay(uint8_t *buf, size_t max_bytes, int timeout_ms) {
+    int fd = -1;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (!running_ || relay_fd_ < 0) return 0;
+        fd = relay_fd_;
+    }
+
+    struct pollfd pfd {};
+    pfd.fd = fd;
+    pfd.events = POLLIN;
+    const int pret = poll(&pfd, 1, timeout_ms);
+    if (pret <= 0) return 0;
+    if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+    if (!(pfd.revents & POLLIN)) return 0;
+
+    const ssize_t n = read(fd, buf, max_bytes);
+    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+        return 0;
+    }
+    if (n > 0) {
+        onRawBytesRead(buf, static_cast<size_t>(n));
+    }
+    return n;
+}
+
+void CFRController::onRawBytesRead(const uint8_t *buf, size_t len) {
+    if (!buf || len == 0) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!running_) return;
+    raw_sha256_.update(buf, len);
+    raw_bytes_ += len;
+
+    if (recording_active_ && raw_stream_.is_open()) {
+        bytes_since_space_check_ += len;
+        if (bytes_since_space_check_ >= 2ULL * 1024ULL * 1024ULL) {
+            bytes_since_space_check_ = 0;
+            struct statvfs vfs {};
+            if (statvfs("/tmp", &vfs) == 0) {
+                const uint64_t avail_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
+                if (avail_bytes < kMinFreeTmpBytes) {
+                    raw_stream_.close();
+                    recording_active_ = false;
+                    last_error_ = "Cảnh báo: /tmp dưới 32 MB trống — đã ngừng ghi đĩa raw.bin (live stream vẫn chạy).";
+                    return;
+                }
+            }
+        }
+        raw_stream_.write(reinterpret_cast<const char *>(buf), static_cast<std::streamsize>(len));
+        last_captured_size_ = static_cast<size_t>(raw_bytes_);
+    }
+}
+
+void CFRController::renewLease() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (running_) {
+        last_lease_at_ = std::chrono::steady_clock::now();
+    }
+}
+
+void CFRController::finalizeSessionMetadata(const std::string &stimulus_json,
+                                            const CSIParser::Stats &parser_stats) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (session_dir_.empty()) return;
+
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::is_directory(session_dir_, ec)) return;
+
+    if (!stimulus_json.empty()) {
+        std::ofstream stim_out(stimulus_file_path_, std::ios::trunc);
+        if (stim_out) {
+            stim_out << stimulus_json << '\n';
+        }
+    }
+
+    const std::string sha = final_sha256_.empty() ? raw_sha256_.finalHex() : final_sha256_;
+    final_sha256_ = sha;
+
+    std::ofstream sess_out(session_file_path_, std::ios::trunc);
+    if (sess_out) {
+        sess_out << "{\"session_id\":\"" << session_id_ << "\""
+                 << ",\"profile\":\"" << profile_ << "\""
+                 << ",\"target_mac\":\"" << target_mac_ << "\""
+                 << ",\"target_ip\":\"" << target_ip_ << "\""
+                 << ",\"iface\":\"" << iface_ << "\""
+                 << ",\"bandwidth\":" << bandwidth_
+                 << ",\"period_ms\":" << period_
+                 << ",\"probe_interval_ms\":" << probe_interval_ms_
+                 << ",\"probe_protocol\":\"" << probe_protocol_ << "\""
+                 << ",\"raw_bytes\":" << raw_bytes_
+                 << ",\"sha256\":\"" << sha << "\""
+                 << ",\"frames_valid\":" << parser_stats.frames_valid
+                 << ",\"frames_filtered_mac\":" << parser_stats.frames_filtered_mac
+                 << ",\"frames_incomplete\":" << parser_stats.frames_incomplete
+                 << ",\"tsf_duplicates\":" << parser_stats.tsf_duplicates
+                 << ",\"tsf_resets\":" << parser_stats.tsf_resets
+                 << ",\"frame_sync_drops\":" << parser_stats.frame_sync_drops
+                 << "}\n";
+    }
+}
+
 bool CFRController::stopCapture(const std::string &reason) {
     std::lock_guard<std::mutex> lock(mutex_);
     bool ret = stopCaptureLocked();
@@ -728,7 +900,8 @@ bool CFRController::isRunning() {
 }
 
 bool CFRController::isCapturingLive() const {
-    return running_ && pid_ > 0 && !target_mac_.empty();
+    std::lock_guard<std::mutex> lock(mutex_);
+    return running_ && relay_fd_ >= 0 && !target_mac_.empty();
 }
 
 std::string CFRController::getCaptureIface() const {
@@ -868,44 +1041,47 @@ bool CFRController::stopCaptureLocked() {
     // 4. Chờ 50ms để relayfs channel xả hết buffer còn đọng và unmap an toàn
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    // 5. BÂY GIỜ MỚI DỪNG TIẾN TRÌNH cfr_test_app BẰNG SIGTERM ÊM DỊU:
-    // Tuyệt đối không dùng killall -9 đột ngột vì sẽ làm đứt kết nối relayfs
-    // khi driver còn đang ghi, gây crash HLOS Panic.
-    if (pid_ > 0) {
-        DriverAuditLogger::instance().logProcess("SIGTERM", pid_, "Graceful termination requested");
-        kill(pid_, SIGTERM);
-        bool terminated = false;
-        for (int i = 0; i < 5; ++i) {
-            int p_status = 0;
-            pid_t res = waitpid(pid_, &p_status, WNOHANG);
-            if (res == pid_ || (kill(pid_, 0) != 0 && errno == ESRCH)) {
-                terminated = true;
-                DriverAuditLogger::instance().logProcess("EXITED", pid_,
-                    "Process terminated gracefully with status " + std::to_string(p_status));
-                break;
+    // 5. Xả nốt byte cuối trên relay_fd_ rồi đóng FD trực tiếp, đóng raw.bin & nhả /tmp/cfr_spool.lock
+    if (relay_fd_ >= 0) {
+        uint8_t tail_buf[8192];
+        for (int iter = 0; iter < 64; ++iter) {
+            const ssize_t n = read(relay_fd_, tail_buf, sizeof(tail_buf));
+            if (n <= 0) break;
+            raw_sha256_.update(tail_buf, static_cast<size_t>(n));
+            raw_bytes_ += static_cast<uint64_t>(n);
+            if (recording_active_ && raw_stream_.is_open()) {
+                raw_stream_.write(reinterpret_cast<const char *>(tail_buf), n);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
-        if (!terminated && kill(pid_, 0) == 0) {
-            DriverAuditLogger::instance().logProcess("SIGKILL", pid_, "Process timeout 500ms, sending SIGKILL");
-            kill(pid_, SIGKILL);
-            waitpid(pid_, nullptr, WNOHANG);
-        }
-        pid_ = -1;
+        close(relay_fd_);
+        relay_fd_ = -1;
     }
 
-    // Ghi nhận file vừa thu thập
-    std::string dump_path;
-    size_t dump_size = 0;
-    if (findNewestDumpInDir("/tmp", dump_path, dump_size)) {
-        last_captured_file_ = dump_path;
-        last_captured_size_ = dump_size;
+    if (raw_stream_.is_open()) {
+        raw_stream_.flush();
+        raw_stream_.close();
+    }
+    recording_active_ = false;
+    if (raw_bytes_ > 0 && final_sha256_.empty()) {
+        final_sha256_ = raw_sha256_.finalHex();
+    }
+    if (record_raw_ && !raw_file_path_.empty()) {
+        namespace fs = std::filesystem;
+        std::error_code f_ec;
+        if (fs::exists(raw_file_path_, f_ec)) {
+            last_captured_file_ = raw_file_path_;
+            last_captured_size_ = static_cast<size_t>(fs::file_size(raw_file_path_, f_ec));
+        }
     }
 
+    pid_ = -1;
     running_ = false;
+    releaseSpoolLockLocked();
     DriverAuditLogger::instance().log("CFR", "STOP_COMPLETE", target_mac_,
-        "last_file=" + last_captured_file_ + " size=" + std::to_string(last_captured_size_));
-    std::cout << "[CFR] Capture stopped\n";
+        "last_file=" + last_captured_file_ + " size=" + std::to_string(last_captured_size_) +
+        " sha256=" + final_sha256_);
+    std::cout << "[CFR] Capture stopped (raw_bytes=" << raw_bytes_
+              << ", sha256=" << (final_sha256_.empty() ? "N/A" : final_sha256_) << ")\n";
     return true;
 }
 
@@ -924,9 +1100,20 @@ CFRCaptureStatus CFRController::getStatus() {
     status.hw = hw_;
     status.mac_dev = mac_dev_;
     status.pci_path = pci_path_;
+    status.profile = profile_;
     status.pid = pid_;
     status.bandwidth = bandwidth_;
     status.period = period_;
+    status.probe_interval_ms = probe_interval_ms_;
+    status.probe_protocol = probe_protocol_;
+    status.record_raw = record_raw_;
+    status.recording_active = recording_active_;
+    status.strict_80mhz = strict_80mhz_;
+    status.filter_mac = filter_mac_;
+    status.lease_sec = lease_sec_;
+    status.session_id = session_id_;
+    status.sha256 = final_sha256_;
+    status.raw_bytes = raw_bytes_;
     if (running_) {
         const auto now = std::chrono::steady_clock::now();
         status.uptime_sec = static_cast<uint64_t>(
@@ -937,13 +1124,10 @@ CFRCaptureStatus CFRController::getStatus() {
     }
     status.last_error = last_error_;
 
-    static auto last_dump_check = std::chrono::steady_clock::time_point{};
-    const auto now_check = std::chrono::steady_clock::now();
-    if (!running_ || (now_check - last_dump_check > std::chrono::seconds(3))) {
-        last_dump_check = now_check;
+    if (last_captured_file_.empty()) {
         std::string dump_path;
         size_t dump_size = 0;
-        if (findNewestDumpInDir("/tmp", dump_path, dump_size)) {
+        if (findNewestRawInDir(kSessionsRoot, dump_path, dump_size, "raw.bin")) {
             last_captured_file_ = dump_path;
             last_captured_size_ = dump_size;
         }
@@ -951,9 +1135,12 @@ CFRCaptureStatus CFRController::getStatus() {
 
     if (!last_captured_file_.empty()) {
         namespace fs = std::filesystem;
-        status.latest_file = fs::path(last_captured_file_).filename().string();
+        status.latest_file = fs::path(last_captured_file_).parent_path().filename().string() +
+                             "/" + fs::path(last_captured_file_).filename().string();
         status.latest_file_size = last_captured_size_;
     }
+    status.stimulus_file = stimulus_file_path_;
+    status.session_file = session_file_path_;
 
     status.available_bandwidths = getAvailableBandwidths(iface_, target_mac_);
     status.center_freq_mhz = getCenterFreqMHz();
@@ -1063,28 +1250,35 @@ std::vector<int> CFRController::getAvailableBandwidths(const std::string &iface,
     return final_res;
 }
 
-std::string CFRController::getLatestCaptureFilePath(size_t *file_size) {
+std::string CFRController::getLatestCaptureFilePath(size_t *file_size,
+                                                    const std::string &kind) {
     std::lock_guard<std::mutex> lock(mutex_);
-    static auto last_dump_check = std::chrono::steady_clock::time_point{};
-    const auto now_check = std::chrono::steady_clock::now();
-    if (!running_ || (now_check - last_dump_check > std::chrono::seconds(3))) {
-        last_dump_check = now_check;
-        std::string dump_path;
-        size_t dump_size = 0;
-        if (findNewestDumpInDir("/tmp", dump_path, dump_size)) {
-            last_captured_file_ = dump_path;
-            last_captured_size_ = dump_size;
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    std::string target_path;
+    if (kind == "stimulus") {
+        target_path = stimulus_file_path_;
+    } else if (kind == "session") {
+        target_path = session_file_path_;
+    } else {
+        target_path = last_captured_file_;
+        if (target_path.empty()) {
+            std::string dump_path;
+            size_t dump_size = 0;
+            if (findNewestRawInDir(kSessionsRoot, dump_path, dump_size, "raw.bin")) {
+                last_captured_file_ = dump_path;
+                last_captured_size_ = dump_size;
+                target_path = dump_path;
+            }
         }
     }
 
-    if (!last_captured_file_.empty()) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        if (fs::exists(last_captured_file_, ec)) {
-            if (file_size)
-                *file_size = last_captured_size_;
-            return last_captured_file_;
-        }
+    if (!target_path.empty() && fs::exists(target_path, ec) &&
+        fs::is_regular_file(target_path, ec)) {
+        const size_t sz = static_cast<size_t>(fs::file_size(target_path, ec));
+        if (file_size) *file_size = sz;
+        return target_path;
     }
     return "";
 }

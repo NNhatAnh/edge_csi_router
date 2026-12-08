@@ -1,9 +1,12 @@
 #include "csi_parser.hpp"
 
 #include <algorithm>
+#include <array>
+#include <cctype>
 #include <cmath>
 #include <cstddef>
 #include <cstdio>
+#include <cstring>
 #include <iomanip>
 #include <sstream>
 
@@ -120,12 +123,18 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
          << ",\"packet_bw_code\":" << static_cast<unsigned int>(packet_bw)
          << ",\"subband_mask\":" << static_cast<unsigned int>(subband_mask)
          << ",\"is_partial_bw\":" << (is_partial_bw ? "true" : "false")
+         << ",\"has_wmi_rxmeta\":" << (has_wmi_rxmeta ? "true" : "false")
          << ",\"tones_per_chain\":" << tonesPerChain()
          << ",\"subcarriers_count\":" << tonesPerChain() * chains.size()
          << ",\"motion_score\":" << safeFloat(motion_score)
          << ",\"doppler_score\":" << safeFloat(doppler_score)
+         << ",\"doppler_energy_db\":" << safeFloat(doppler_energy_db)
          << ",\"doppler_hz\":" << safeFloat(doppler_hz)
          << ",\"doppler_velocity_mps\":" << safeFloat(doppler_velocity_mps)
+         << ",\"doppler_accel_mps2\":" << safeFloat(doppler_accel_mps2)
+         << ",\"doppler_rms_db\":" << safeFloat(doppler_rms_db)
+         << ",\"doppler_quiet_floor_db\":" << safeFloat(doppler_quiet_floor_db)
+         << ",\"doppler_ready\":" << (doppler_ready ? "true" : "false")
          << ",\"motion_ready\":" << (motion_ready ? "true" : "false")
          << ",\"motion_window_samples\":" << motion_window_samples
          << ",\"motion_calibrated\":" << (motion_calibrated ? "true" : "false")
@@ -135,20 +144,7 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
          << ",\"motion_threshold_high\":" << safeFloat(motion_threshold_high)
          << ",\"motion_threshold_low\":" << safeFloat(motion_threshold_low)
          << ",\"presence_detected\":" << (presence_detected ? "true" : "false")
-         << ",\"breath_bpm\":" << safeFloat(breath_bpm)
-         << ",\"breath_wave\":" << safeFloat(breath_wave)
-         << ",\"breath_quality\":" << safeFloat(breath_quality)
-         << ",\"breath_bnr\":" << safeFloat(breath_bnr)
-         << ",\"breath_mod_power\":" << safeFloat(breath_mod_power)
-         << ",\"breath_phase_span\":" << safeFloat(breath_phase_span)
-         << ",\"breath_asymmetry\":" << safeFloat(breath_asymmetry)
-         << ",\"breath_rrv\":" << safeFloat(breath_rrv)
-         << ",\"breath_regularity\":" << safeFloat(breath_regularity)
-         << ",\"breath_valid\":" << (breath_valid ? "true" : "false")
-         << ",\"is_human_presence\":" << (is_human_presence ? "true" : "false")
-         << ",\"is_sleeping\":" << (is_sleeping ? "true" : "false")
          << ",\"presence_status\":\"" << escapeJsonString(presence_status) << "\""
-         << ",\"sensing_regime\":\"" << escapeJsonString(sensing_regime) << "\""
          << ",\"macro_activity\":\"" << escapeJsonString(macro_activity) << "\""
          << ",\"wave_detected\":" << (wave_detected ? "true" : "false")
          << ",\"wave_confidence\":" << safeFloat(wave_confidence)
@@ -220,6 +216,113 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
     return json.str();
 }
 
+namespace {
+constexpr std::array<uint32_t, 64> kSha256K = {
+    0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+    0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+    0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+    0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+    0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+    0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+    0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+    0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u
+};
+
+inline uint32_t rotr32(uint32_t v, unsigned n) {
+    return (v >> n) | (v << (32 - n));
+}
+
+bool macEqualsIgnoreCase(const std::string &a, const std::string &b) {
+    if (a.size() != b.size()) return false;
+    for (size_t i = 0; i < a.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(a[i])) !=
+            std::tolower(static_cast<unsigned char>(b[i])))
+            return false;
+    }
+    return true;
+}
+} // namespace
+
+Sha256::Sha256() {
+    state_[0] = 0x6a09e667u;
+    state_[1] = 0xbb67ae85u;
+    state_[2] = 0x3c6ef372u;
+    state_[3] = 0xa54ff53au;
+    state_[4] = 0x510e527fu;
+    state_[5] = 0x9b05688cu;
+    state_[6] = 0x1f83d9abu;
+    state_[7] = 0x5be0cd19u;
+}
+
+void Sha256::transform() {
+    uint32_t m[64]{};
+    for (size_t i = 0, j = 0; i < 16; ++i, j += 4) {
+        m[i] = (static_cast<uint32_t>(data_[j]) << 24) |
+               (static_cast<uint32_t>(data_[j + 1]) << 16) |
+               (static_cast<uint32_t>(data_[j + 2]) << 8) |
+               static_cast<uint32_t>(data_[j + 3]);
+    }
+    for (size_t i = 16; i < 64; ++i) {
+        const uint32_t s0 = rotr32(m[i - 15], 7) ^ rotr32(m[i - 15], 18) ^ (m[i - 15] >> 3);
+        const uint32_t s1 = rotr32(m[i - 2], 17) ^ rotr32(m[i - 2], 19) ^ (m[i - 2] >> 10);
+        m[i] = m[i - 16] + s0 + m[i - 7] + s1;
+    }
+    uint32_t a = state_[0], b = state_[1], c = state_[2], d = state_[3];
+    uint32_t e = state_[4], f = state_[5], g = state_[6], h = state_[7];
+    for (size_t i = 0; i < 64; ++i) {
+        const uint32_t S1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t t1 = h + S1 + ch + kSha256K[i] + m[i];
+        const uint32_t S0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t t2 = S0 + maj;
+        h = g; g = f; f = e; e = d + t1;
+        d = c; c = b; b = a; a = t1 + t2;
+    }
+    state_[0] += a; state_[1] += b; state_[2] += c; state_[3] += d;
+    state_[4] += e; state_[5] += f; state_[6] += g; state_[7] += h;
+}
+
+void Sha256::update(const uint8_t *data, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        data_[datalen_++] = data[i];
+        if (datalen_ == 64) {
+            transform();
+            bitlen_ += 512;
+            datalen_ = 0;
+        }
+    }
+}
+
+std::string Sha256::finalHex() {
+    size_t i = datalen_;
+    if (datalen_ < 56) {
+        data_[i++] = 0x80;
+        while (i < 56) data_[i++] = 0x00;
+    } else {
+        data_[i++] = 0x80;
+        while (i < 64) data_[i++] = 0x00;
+        transform();
+        std::memset(data_, 0, 56);
+    }
+    bitlen_ += static_cast<uint64_t>(datalen_) * 8ULL;
+    for (int k = 0; k < 8; ++k) {
+        data_[63 - k] = static_cast<uint8_t>((bitlen_ >> (k * 8)) & 0xFFu);
+    }
+    transform();
+
+    std::ostringstream oss;
+    oss << std::hex << std::setfill('0');
+    for (int k = 0; k < 8; ++k) {
+        oss << std::setw(8) << state_[k];
+    }
+    return oss.str();
+}
+
+void CSIParser::setPolicy(const Policy &policy) {
+    policy_ = policy;
+}
+
 bool CSIParser::feed(const uint8_t *data, size_t size,
                      std::vector<CSIData> &frames) {
     frames.clear();
@@ -227,6 +330,7 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
         return false;
     if (size > kMaximumPendingSize ||
         pending_.size() > kMaximumPendingSize - size) {
+        ++stats_.frame_sync_drops;
         reset();
         return false;
     }
@@ -240,12 +344,25 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
             read_offset = (pending_.size() > 3) ? (pending_.size() - 3) : 0;
             break;
         }
+        if (relay_start > read_offset) {
+            bool has_nonzero_gap = false;
+            for (size_t z = read_offset; z < relay_start; ++z) {
+                if (pending_[z] != 0) {
+                    has_nonzero_gap = true;
+                    break;
+                }
+            }
+            if (has_nonzero_gap) {
+                ++stats_.frame_sync_drops;
+            }
+        }
         read_offset = relay_start;
         if (pending_.size() - read_offset < kRelayHeaderSize)
             break;
 
         const uint32_t metadata_size = readU32(pending_.data() + read_offset + 10);
         if (metadata_size > kMaximumMetadataSize) {
+            ++stats_.frame_sync_drops;
             read_offset += 1;
             continue;
         }
@@ -254,6 +371,7 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
             break;
         if (!std::equal(kCfrMagic, kCfrMagic + 4,
                         pending_.data() + read_offset + cfr_offset)) {
+            ++stats_.frame_sync_drops;
             read_offset += 1;
             continue;
         }
@@ -264,6 +382,7 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
         if (cfr_header_size < kMinimumCfrHeaderSize ||
             cfr_header_size > kMaximumCfrHeaderSize || payload_size == 0 ||
             payload_size > kMaximumPayloadSize) {
+            ++stats_.frame_sync_drops;
             read_offset += 1;
             continue;
         }
@@ -271,6 +390,7 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
         const size_t record_size =
             cfr_offset + cfr_header_size + payload_size + 4;
         if (record_size > kMaximumPendingSize) {
+            ++stats_.frame_sync_drops;
             read_offset += 1;
             continue;
         }
@@ -278,13 +398,61 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
             break;
         if (!std::equal(kRelayEndMagic, kRelayEndMagic + 4,
                         pending_.data() + read_offset + record_size - 4)) {
+            ++stats_.frame_sync_drops;
             read_offset += 1;
             continue;
         }
 
         CSIData frame;
-        if (decodeRecord(pending_.data() + read_offset, record_size, frame))
-            frames.push_back(std::move(frame));
+        if (decodeRecord(pending_.data() + read_offset, record_size, frame)) {
+            bool accept = true;
+            if (policy_.require_target_mac && !policy_.target_mac.empty() &&
+                !macEqualsIgnoreCase(frame.ap_mac, policy_.target_mac)) {
+                ++stats_.frames_filtered_mac;
+                accept = false;
+            }
+            if (accept && policy_.require_complete_meta && !frame.has_wmi_rxmeta) {
+                ++stats_.frames_incomplete;
+                accept = false;
+            }
+            if (accept && policy_.require_80mhz_3x212) {
+                if (frame.channel_bw != 2 || frame.num_chains != 3 ||
+                    frame.tonesPerChain() != 212 || frame.is_partial_bw) {
+                    ++stats_.frames_incomplete;
+                    accept = false;
+                }
+            }
+            if (accept) {
+                const uint64_t raw_tsf = frame.raw_chip_tsf_us;
+                if (has_last_tsf_) {
+                    if (raw_tsf == last_raw_tsf_us_ &&
+                        frame.phy_ppdu_id == last_phy_ppdu_id_ &&
+                        frame.ap_mac == last_mac_) {
+                        ++stats_.tsf_duplicates;
+                        if (policy_.deduplicate_tsf) {
+                            accept = false;
+                        }
+                    } else if (raw_tsf + 1000000ULL < last_raw_tsf_us_) {
+                        // Hardware TSF reset/rollover -> preserve strictly monotonic progression
+                        tsf_offset_us_ = last_monotonic_tsf_us_ + 1000ULL - raw_tsf;
+                        ++stats_.tsf_resets;
+                    }
+                }
+                if (accept) {
+                    const uint64_t corrected_tsf = raw_tsf + tsf_offset_us_;
+                    frame.chip_tsf_us = corrected_tsf;
+                    has_last_tsf_ = true;
+                    last_raw_tsf_us_ = raw_tsf;
+                    last_monotonic_tsf_us_ = corrected_tsf;
+                    last_phy_ppdu_id_ = frame.phy_ppdu_id;
+                    last_mac_ = frame.ap_mac;
+                    ++stats_.frames_valid;
+                    frames.push_back(std::move(frame));
+                }
+            }
+        } else {
+            ++stats_.frames_incomplete;
+        }
 
         read_offset += record_size;
     }
@@ -304,6 +472,13 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
 void CSIParser::reset() {
     pending_.clear();
     last_valid_rssi_db_ = 0;
+    stats_ = Stats{};
+    has_last_tsf_ = false;
+    last_raw_tsf_us_ = 0;
+    last_monotonic_tsf_us_ = 0;
+    tsf_offset_us_ = 0;
+    last_phy_ppdu_id_ = 0;
+    last_mac_.clear();
 }
 
 bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
@@ -329,7 +504,8 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
         return false;
 
     frame.timestamp_ns = readU64(record + 14);
-    frame.chip_tsf_us = readU64(cfr_header + 82);
+    frame.raw_chip_tsf_us = readU64(cfr_header + 82);
+    frame.chip_tsf_us = frame.raw_chip_tsf_us;
     frame.phy_ppdu_id = readU16(cfr_header + 16);
     frame.num_chains = chain_count;
     frame.nss = cfr_header[19];
@@ -337,6 +513,7 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
     frame.packet_bw = cfr_header[21];
     frame.subband_mask = readU16(cfr_header + 54);
     frame.is_partial_bw = false;
+    frame.has_wmi_rxmeta = false;
 
     bool has_low_subband_snr = false;
     if (metadata_size >= 70) {
@@ -351,6 +528,7 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
         }
         const uint32_t cr7 = readU32(meta + 42);
         if ((cr7 >> 24) == 0xC0) {
+            frame.has_wmi_rxmeta = true;
             const uint8_t raw_rssi = cr7 & 0xFF;
             if (raw_rssi > 0) {
                 // Qualcomm ath12k: raw_rssi là SNR (dB so với sàn nhiễu noise floor -95 dBm)

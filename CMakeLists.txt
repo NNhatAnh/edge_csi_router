@@ -19,7 +19,6 @@ add_executable(edge_csi_daemon
   src/main.cpp
   src/csi_parser.cpp
   src/motion.cpp
-  src/breath.cpp
   src/prober.cpp
   src/cfr_controller.cpp
   src/driver_audit_logger.cpp
@@ -30,7 +29,7 @@ add_executable(edge_csi_daemon
 )
 
 target_include_directories(edge_csi_daemon PRIVATE src)
-target_compile_options(edge_csi_daemon PRIVATE -Wall -Wextra -Wpedantic)
+target_compile_options(edge_csi_daemon PRIVATE -O2 -Wall -Wextra -Wpedantic)
 target_link_libraries(edge_csi_daemon PRIVATE pthread m)
 target_link_options(edge_csi_daemon PRIVATE -static)
 
