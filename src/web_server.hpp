@@ -1,7 +1,6 @@
 #ifndef WEB_SERVER_HPP
 #define WEB_SERVER_HPP
 
-#include "breath.hpp"
 #include "cfr_controller.hpp"
 #include "csi_parser.hpp"
 #include "distance_estimator.hpp"
@@ -12,11 +11,13 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <deque>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <vector>
 
 class WebServer {
   public:
@@ -27,9 +28,19 @@ class WebServer {
     bool start();
     void stop();
     void publish(const CSIData &frame);
+    void publishRawBytes(const uint8_t *data, size_t size);
+    void updateParserStats(const CSIParser::Stats &stats);
+    CSIParser::Stats getParserStats() const;
     void resetMotionCalibration();
 
   private:
+    struct RawSubscriber {
+        std::mutex mutex;
+        std::condition_variable cv;
+        std::deque<uint8_t> queue;
+        bool closed = false;
+    };
+
     int web_port_;
     int ingest_port_;
     std::string web_root_;
@@ -46,14 +57,17 @@ class WebServer {
     size_t active_workers_ = 0;
     std::unordered_set<int> clients_;
 
-    std::mutex data_mutex_;
+    std::mutex raw_subs_mutex_;
+    std::vector<std::shared_ptr<RawSubscriber>> raw_subscribers_;
+
+    mutable std::mutex data_mutex_;
     std::condition_variable data_changed_;
     MotionDetector motion_detector_;
-    BreathDetector breath_detector_;
     WaveDetector wave_detector_;
     DistanceEstimator distance_estimator_;
     LinkStabilityEstimator link_stability_estimator_;
     CSIData latest_frame_;
+    CSIParser::Stats parser_stats_{};
     uint64_t sequence_ = 0;
     bool has_frame_ = false;
 
@@ -73,7 +87,8 @@ class WebServer {
                          const std::string &path, const std::string &body);
     void handleCfrApi(int client_fd, const std::string &method,
                       const std::string &body);
-    void handleCfrDownload(int client_fd);
+    void handleCfrDownload(int client_fd, const std::string &raw_target);
+    void handleCfrRawStream(int client_fd, const std::string &raw_target);
     void handleDistanceApi(int client_fd, const std::string &method,
                            const std::string &path, const std::string &body);
     void handleV6Api(int client_fd, const std::string &method,

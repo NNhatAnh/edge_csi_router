@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#000000">
     <title>VNPT | AI Gateway - Edge CSI</title>
-    <link rel="stylesheet" href="/style.css?v=2.4.0">
+    <link rel="stylesheet" href="/style.css?v=2.4.1">
 </head>
 
 <body>
@@ -137,6 +137,34 @@
                     </div>
                 </div>
 
+                <div class="cfr-unified-bar" id="cfr-unified-bar">
+                    <div class="cfr-unified-group">
+                        <span class="cfr-bw-title">Chế độ thu:</span>
+                        <div class="cfr-bw-chips" id="cfr-profile-chips" role="radiogroup" aria-label="Chế độ thu">
+                            <button type="button" class="cfr-bw-chip active" data-profile="demo" title="Chạy độc lập trên Router: Doppler Heatmap (10-50ms, đa băng thông)">Demo Router</button>
+                            <button type="button" class="cfr-bw-chip" data-profile="dataset" title="Chuẩn DeFallNet: 1-10ms TIMER_ABSTIME, khóa MAC & 80MHz 3x212, 0 byte lệch khung">Dataset / DeFallNet</button>
+                        </div>
+                    </div>
+                    <div class="cfr-unified-group">
+                        <span class="cfr-bw-title">Chu kỳ kích gói:</span>
+                        <div class="cfr-bw-chips" id="cfr-rate-chips" role="radiogroup" aria-label="Chu kỳ kích gói">
+                            <button type="button" class="cfr-bw-chip" data-ms="1">1 ms</button>
+                            <button type="button" class="cfr-bw-chip" data-ms="2">2 ms</button>
+                            <button type="button" class="cfr-bw-chip" data-ms="3">3 ms</button>
+                            <button type="button" class="cfr-bw-chip" data-ms="5">5 ms</button>
+                            <button type="button" class="cfr-bw-chip active" data-ms="10">10 ms</button>
+                            <button type="button" class="cfr-bw-chip" data-ms="50">50 ms</button>
+                        </div>
+                    </div>
+                    <label class="cfr-record-toggle" title="Ghi 100% byte thô nguyên bản (raw.bin) + SHA-256 + stimulus.json">
+                        <input type="checkbox" id="cfr-record-raw-chk">
+                        <span>Ghi raw.bin + SHA-256</span>
+                    </label>
+                    <button type="button" class="cfr-btn cfr-stimulus-btn" id="cfr-stimulus-btn" disabled title="Tải file stimulus.json của phiên thu gần nhất">
+                        <span>Tải stimulus.json</span>
+                    </button>
+                </div>
+
                 <div class="cfr-telemetry-grid">
                     <div class="cfr-telemetry-item">
                         <span class="cfr-telemetry-label" data-i18n="cfr_target_device">Thiết bị mục tiêu</span>
@@ -161,6 +189,14 @@
                     <div class="cfr-telemetry-item">
                         <span class="cfr-telemetry-label" data-i18n="cfr_uptime">Thời gian thu</span>
                         <div class="cfr-telemetry-value mono" id="cfr-uptime-display">00:00</div>
+                    </div>
+                    <div class="cfr-telemetry-item">
+                        <span class="cfr-telemetry-label">Kích gói (Sent / Reply / Miss)</span>
+                        <div class="cfr-telemetry-value mono" id="cfr-stimulus-display">0 / 0 / 0 · 0 Hz</div>
+                    </div>
+                    <div class="cfr-telemetry-item">
+                        <span class="cfr-telemetry-label">Raw Stream &amp; SHA-256</span>
+                        <div class="cfr-telemetry-value mono" id="cfr-raw-sha-display" title="Endpoint stream cho DeFallNet: /api/cfr/raw">0 B · /api/cfr/raw</div>
                     </div>
                     <div class="cfr-telemetry-item cfr-telemetry-item-wide">
                         <span class="cfr-telemetry-label" data-i18n="cfr_file">Tệp tin vừa thu</span>
@@ -279,21 +315,21 @@
                     </div>
                     <!-- 3 thẻ thông tin thân thiện cho người dùng thông thường -->
                     <div class="stability-friendly-pills" id="stability-friendly-pills">
-                        <div class="friendly-pill" id="pill-signal" title="Cường độ công suất thu">
-                            <span class="pill-label" data-i18n="lbl_signal">Sóng:</span>
+                        <div class="friendly-pill" id="pill-signal" title="Cường độ công suất thu (dBm)">
+                            <span class="pill-label" data-i18n="lbl_signal">Sóng</span>
                             <span class="pill-val" id="pill-signal-val">—</span>
                         </div>
                         <div class="friendly-pill" id="pill-jitter" title="Mức độ ổn định đường truyền">
-                            <span class="pill-label" data-i18n="lbl_smoothness">Độ mượt:</span>
+                            <span class="pill-label" data-i18n="lbl_smoothness">Độ mượt</span>
                             <span class="pill-val" id="pill-jitter-val">—</span>
                         </div>
                         <div class="friendly-pill" id="pill-env" title="Môi trường kết nối thực tế">
-                            <span class="pill-label" data-i18n="lbl_space">Không gian:</span>
+                            <span class="pill-label" data-i18n="lbl_space">Không gian</span>
                             <span class="pill-val" id="pill-env-val">—</span>
                         </div>
                     </div>
                     <!-- Dòng diễn giải ứng dụng thực tế -->
-                    <div class="metric-caption" id="stability-caption">Đang phân tích chất lượng kết nối</div>
+                    <div class="metric-caption" id="stability-caption">Đang phân tích kết nối</div>
                     <!-- Nút mở rộng xem chi tiết thông số kỹ thuật -->
                     <div class="stability-tech-toggle-row">
                         <button type="button" class="stability-tech-toggle-btn" id="stability-tech-toggle-btn">
@@ -359,37 +395,34 @@
                     <div class="metric-caption" id="distance-caption">Chờ tín hiệu RSSI + CSI</div>
                 </article>
 
-                <!-- Card 3: Motion Score -->
+                <!-- Card 3: Năng lượng Doppler / Motion Score -->
                 <article class="metric-card metric-card-motion">
                     <div class="metric-heading">
-                        <span data-i18n="metric_motion">MOTION SCORE</span>
+                        <span data-i18n="metric_motion">NĂNG LƯỢNG DOPPLER</span>
                     </div>
                     <div class="metric-value-row">
-                        <div class="metric-value" id="motion-value">—</div>
+                        <div class="metric-value"><span id="motion-value">—</span><small id="motion-unit">dB</small></div>
                         <span class="motion-chip" id="motion-chip">—</span>
                     </div>
-                    <div class="metric-caption" id="motion-caption">Chờ đủ frame để tính tương quan</div>
+                    <div class="metric-caption" id="motion-caption">Chờ cửa sổ Doppler 1,6 s</div>
                 </article>
 
-                <!-- Card 4: Hiện Diện & Chế Độ Thuật Toán (3 Option: Phòng trống / Có người / Có di chuyển) -->
+                <!-- Card 4: Chuyển Động & Cử Chỉ Vĩ Mô (2 Option: Tĩnh lặng / Có di chuyển) -->
                 <article class="metric-card metric-card-presence" id="metric-card-presence">
                     <div class="metric-heading">
                         <div class="dist-heading-left">
-                            <span data-i18n="metric_presence">HIỆN DIỆN &amp; HOẠT ĐỘNG</span>
+                            <span data-i18n="metric_presence">CHUYỂN ĐỘNG &amp; CỬ CHỈ</span>
                         </div>
                         <div class="dist-heading-right">
                             <span class="motion-chip" id="presence-regime-chip" data-i18n="presence_calibrating">ĐANG HIỆU CHUẨN</span>
                         </div>
                     </div>
-                    <!-- 3 Option Trạng Thái Tách Nhánh (Tín hiệu dịu -> FarSense Vi mô | Xáo động -> Vĩ mô) -->
+                    <!-- 2 Option Trạng Thái Vĩ Mô (Doppler 42 sóng & WaveDetector) -->
                     <div class="presence-state-tabs" id="presence-state-tabs" role="status" aria-live="polite">
-                        <div class="presence-opt-pill" id="opt-presence-empty" data-state="empty_room" title="Tín hiệu dịu · FarSense không thấy nhịp thở">
-                            <span data-i18n="opt_empty_room">Phòng trống</span>
+                        <div class="presence-opt-pill" id="opt-presence-empty" data-state="empty_room" title="Tín hiệu ổn định · Không phát hiện chuyển động vĩ mô">
+                            <span data-i18n="opt_empty_room">Tĩnh lặng</span>
                         </div>
-                        <div class="presence-opt-pill" id="opt-presence-human" data-state="human_present" title="Tín hiệu dịu · FarSense phát hiện nhịp thở người ngồi/nằm">
-                            <span data-i18n="opt_human_present">Có người</span>
-                        </div>
-                        <div class="presence-opt-pill" id="opt-presence-moving" data-state="human_moving" title="Tín hiệu xáo động · Kích hoạt thuật toán hành động vĩ mô">
+                        <div class="presence-opt-pill" id="opt-presence-moving" data-state="human_moving" title="Phát hiện chuyển động / cử chỉ qua Doppler 42 sóng">
                             <span data-i18n="opt_human_moving">Có di chuyển</span>
                         </div>
                     </div>
@@ -397,7 +430,7 @@
                         <div class="metric-value presence-main-value" id="presence-value">—</div>
                         <span class="motion-chip" id="presence-detail-chip">—</span>
                     </div>
-                    <div class="metric-caption" id="presence-caption">Đang tích lũy tín hiệu vi mô &amp; vĩ mô</div>
+                    <div class="metric-caption" id="presence-caption">Đang tích lũy tín hiệu Doppler</div>
                 </article>
             </section>
 
@@ -405,18 +438,46 @@
             <section class="panel chart-panel" id="chart-panel">
                 <div class="panel-heading">
                     <div>
-                        <div class="eyebrow" id="chart-kicker">LIVE SIGNAL</div>
-                        <h2 id="chart-title">Hoạt động chuyển động</h2>
+                        <div class="eyebrow" id="chart-kicker">DOPPLER STFT HEATMAP</div>
+                        <h2 id="chart-title">Phổ Doppler thời gian thực (STFT · 2,5 – 45 Hz) &amp; đường f₉₀</h2>
                     </div>
                     <div class="chart-heading-actions">
                         <div class="chart-mode-tabs" id="chart-mode-tabs" role="tablist" aria-label="Chế độ biểu đồ">
-                            <button type="button" class="chart-mode-btn active" id="chart-mode-motion" data-mode="motion" data-i18n="chart_tab_motion">Motion Score</button>
-                            <button type="button" class="chart-mode-btn" id="chart-mode-breath" data-mode="breath" data-i18n="chart_tab_breath">Sóng FarSense</button>
+                            <button type="button" class="chart-mode-btn active" id="chart-mode-heatmap" data-mode="heatmap" data-i18n="chart_tab_heatmap">Heatmap Doppler</button>
+                            <button type="button" class="chart-mode-btn" id="chart-mode-motion" data-mode="motion" data-i18n="chart_tab_motion">Đường Doppler (dB)</button>
                         </div>
                         <label class="chain-control" id="chain-control" hidden>
                             <span data-i18n="label_chain">CHAIN</span>
                             <select id="chain-select" aria-label="Chọn antenna chain"></select>
                         </label>
+                    </div>
+                </div>
+                <!-- 5 thẻ KPI Doppler tức thời + Đỉnh 10s (hiện ở chế độ Heatmap) -->
+                <div class="doppler-kpi-bar" id="doppler-kpi-bar">
+                    <div class="doppler-kpi-card">
+                        <span class="doppler-kpi-lbl">DOPPLER f₉₀</span>
+                        <strong class="doppler-kpi-val" id="dkpi-f90">0.0 Hz</strong>
+                        <small class="doppler-kpi-peak" id="dkpi-f90-pk">Đỉnh 10s: 0.0 Hz</small>
+                    </div>
+                    <div class="doppler-kpi-card">
+                        <span class="doppler-kpi-lbl" data-i18n="dkpi_energy">NĂNG LƯỢNG</span>
+                        <strong class="doppler-kpi-val" id="dkpi-energy">0.0 dB</strong>
+                        <small class="doppler-kpi-peak" id="dkpi-energy-pk">Đỉnh 10s: 0.0 dB</small>
+                    </div>
+                    <div class="doppler-kpi-card">
+                        <span class="doppler-kpi-lbl" data-i18n="dkpi_vel">VẬN TỐC v(t)</span>
+                        <strong class="doppler-kpi-val" id="dkpi-vel">0.00 m/s</strong>
+                        <small class="doppler-kpi-peak" id="dkpi-vel-pk">Đỉnh 10s: 0.00 m/s</small>
+                    </div>
+                    <div class="doppler-kpi-card">
+                        <span class="doppler-kpi-lbl" data-i18n="dkpi_acc">GIA TỐC a(t)</span>
+                        <strong class="doppler-kpi-val" id="dkpi-acc">0.0 m/s²</strong>
+                        <small class="doppler-kpi-peak" id="dkpi-acc-pk">Đỉnh |a| 10s: 0.0 m/s²</small>
+                    </div>
+                    <div class="doppler-kpi-card">
+                        <span class="doppler-kpi-lbl" data-i18n="dkpi_rms">RMS 42 SÓNG</span>
+                        <strong class="doppler-kpi-val" id="dkpi-rms">0.00 dB</strong>
+                        <small class="doppler-kpi-peak" id="dkpi-rms-pk">Đỉnh 10s: 0.00 dB</small>
                     </div>
                 </div>
                 <div class="chart-wrap">
@@ -434,7 +495,7 @@
         </main>
     </div>
     <script src="/qrcode.min.js"></script>
-    <script src="/script.js?v=2.5.0"></script>
+    <script src="/script.js?v=2.8.1"></script>
 </body>
 
 </html>

@@ -15,6 +15,7 @@
 #include <unordered_set>
 
 #include <arpa/inet.h>
+#include <ctime>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/ioctl.h>
@@ -106,14 +107,37 @@ bool isValidIpv4(const std::string &ip) {
     return dots == 3 && ip != "0.0.0.0";
 }
 
-[[maybe_unused]] std::string trim(std::string s) {
-    while (!s.empty() && (s.front() == ' ' || s.front() == '\t' || s.front() == '\r' || s.front() == '\n'))
-        s.erase(s.begin());
-    while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
-        s.pop_back();
-    return s;
+uint64_t monotonicNs() {
+#ifdef __linux__
+    struct timespec ts {};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL +
+           static_cast<uint64_t>(ts.tv_nsec);
+#else
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+#endif
 }
 } // namespace
+
+std::string ProberStatus::toStimulusJson() const {
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(2)
+        << "{\"enabled\":" << (enabled ? "true" : "false")
+        << ",\"active\":" << (active ? "true" : "false")
+        << ",\"protocol\":\"" << protocol << "\""
+        << ",\"target_ip\":\"" << target_ip << "\""
+        << ",\"interval_ms\":" << interval_ms
+        << ",\"sent\":" << packets_sent
+        << ",\"replies\":" << replies
+        << ",\"timeouts\":" << timeouts
+        << ",\"missed\":" << missed
+        << ",\"actual_hz\":" << actual_hz
+        << ",\"avg_rtt_ms\":" << avg_rtt_ms << "}";
+    return oss.str();
+}
 
 ActiveProber::ActiveProber(std::string interface_name)
     : interface_name_(std::move(interface_name)) {}
@@ -141,16 +165,31 @@ void ActiveProber::stop() {
 void ActiveProber::setEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = enabled;
+    ++config_generation_;
     if (!enabled_) {
         warmup_counter_ = 0;
+        actual_hz_ = 0.0;
     }
     std::cout << "[Prober] State updated: " << (enabled_ ? "ENABLED" : "DISABLED (stopped completely)") << '\n';
     cv_.notify_all();
 }
 
+void ActiveProber::resetStats() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    packets_sent_ = 0;
+    replies_ = 0;
+    timeouts_ = 0;
+    missed_ = 0;
+    actual_hz_ = 0.0;
+    avg_rtt_ms_ = 0.0;
+    pending_pings_.clear();
+    ++config_generation_;
+}
+
 void ActiveProber::setConfig(bool enabled, const std::string &target_ip,
                              int interval_ms,
-                             const std::string &target_mac_hint) {
+                             const std::string &target_mac_hint,
+                             const std::string &protocol) {
     std::lock_guard<std::mutex> lock(mutex_);
     bool was_enabled = enabled_;
     bool target_changed = (target_ip_ != target_ip);
@@ -159,31 +198,43 @@ void ActiveProber::setConfig(bool enabled, const std::string &target_ip,
     if (!target_mac_hint.empty()) {
         target_mac_hint_ = target_mac_hint;
     }
-    interval_ms_ = std::max(10, std::min(interval_ms, 2000));
+    if (!protocol.empty()) {
+        protocol_ = (protocol == "icmp") ? "icmp" : "mixed";
+    }
+    interval_ms_ = std::max(1, std::min(interval_ms, 2000));
+    ++config_generation_;
 
     // Kích hoạt chu kỳ nạp nhanh (Fast Warmup Burst) khi bật thu hoặc đổi mục tiêu
     if (enabled_ && (!was_enabled || target_changed)) {
-        warmup_counter_ = 10; // 10 gói đầu gửi siêu tốc 15ms để nạp nhanh cửa sổ 40 gói
+        warmup_counter_ = 12;
+        packets_sent_ = 0;
+        replies_ = 0;
+        timeouts_ = 0;
+        missed_ = 0;
+        avg_rtt_ms_ = 0.0;
+        pending_pings_.clear();
     }
 
     DriverAuditLogger::instance().log("PROBER", enabled_ ? "ENABLE" : "DISABLE", target_ip_,
-        "interval_ms=" + std::to_string(interval_ms_) + " hint_mac=" + target_mac_hint_);
+        "interval_ms=" + std::to_string(interval_ms_) + " protocol=" + protocol_ + " hint_mac=" + target_mac_hint_);
 
     std::cout << "[Prober] Updated: " << (enabled_ ? "ENABLED" : "DISABLED")
               << " | Target: " << (target_ip_.empty() ? "auto" : target_ip_)
+              << " | Protocol: " << protocol_
               << " | Hint MAC: " << (target_mac_hint_.empty() ? "N/A" : target_mac_hint_)
               << " | Fast Warmup: " << warmup_counter_.load()
               << " | Interval: " << interval_ms_ << " ms ("
-              << (1000 / interval_ms_) << " Hz)\n";
+              << (1000.0 / interval_ms_) << " Hz)\n";
     cv_.notify_all();
 }
 
 void ActiveProber::setConfig(bool enabled, const std::string &/*mode*/,
                              const std::vector<std::string> &target_ips,
                              int interval_ms,
-                             const std::string &target_mac_hint) {
+                             const std::string &target_mac_hint,
+                             const std::string &protocol) {
     std::string ip = target_ips.empty() ? "" : target_ips.front();
-    setConfig(enabled, ip, interval_ms, target_mac_hint);
+    setConfig(enabled, ip, interval_ms, target_mac_hint, protocol);
 }
 
 void ActiveProber::triggerBurst(const std::string &ip, const std::string &target_mac_hint, int count) {
@@ -232,6 +283,7 @@ ProberStatus ActiveProber::getStatus(bool scan_network) {
         std::lock_guard<std::mutex> lock(mutex_);
         status.enabled = enabled_;
         status.mode = "single";
+        status.protocol = protocol_;
         status.target_ip = target_ip_;
         if (!target_ip_.empty()) {
             status.target_ips = {target_ip_};
@@ -239,6 +291,11 @@ ProberStatus ActiveProber::getStatus(bool scan_network) {
         status.interval_ms = interval_ms_;
         status.interface_name = interface_name_;
         status.packets_sent = packets_sent_;
+        status.replies = replies_;
+        status.timeouts = timeouts_;
+        status.missed = missed_;
+        status.actual_hz = actual_hz_;
+        status.avg_rtt_ms = avg_rtt_ms_;
         status.active = enabled_ && is_running_;
     }
 
@@ -631,12 +688,18 @@ bool ActiveProber::initSockets() {
 
 #ifdef __linux__
     // 1. Khởi tạo ICMP Raw Socket (IPPROTO_ICMP) để gửi ICMP Echo Request (Ping chuẩn)
+    icmp_is_dgram_ = false;
     icmp_fd_ = socket(AF_INET, SOCK_RAW | SOCK_NONBLOCK, IPPROTO_ICMP);
     if (icmp_fd_ < 0) {
         // Fallback thử SOCK_DGRAM IPPROTO_ICMP
         icmp_fd_ = socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, IPPROTO_ICMP);
+        if (icmp_fd_ >= 0) {
+            icmp_is_dgram_ = true;
+        }
     }
     if (icmp_fd_ >= 0) {
+        int rcv_buf = 262144;
+        setsockopt(icmp_fd_, SOL_SOCKET, SO_RCVBUF, &rcv_buf, sizeof(rcv_buf));
         struct timeval snd_tv{};
         snd_tv.tv_sec = 0;
         snd_tv.tv_usec = 20000; // 20ms timeout
@@ -691,7 +754,7 @@ void ActiveProber::closeSockets() {
     }
 }
 
-bool ActiveProber::sendIcmpProbe(const std::string &ip) {
+bool ActiveProber::sendIcmpProbe(const std::string &ip, uint16_t *out_seq) {
     if (icmp_fd_ < 0 || ip.empty())
         return false;
 
@@ -700,18 +763,88 @@ bool ActiveProber::sendIcmpProbe(const std::string &ip) {
     if (inet_pton(AF_INET, ip.c_str(), &target.sin_addr) <= 0)
         return false;
 
+    const uint16_t seq = ++icmp_seq_;
     IcmpEchoPacket packet{};
     packet.type = 8; // ICMP_ECHO
     packet.code = 0;
     packet.id = htons(static_cast<uint16_t>(getpid() & 0xFFFF));
-    packet.sequence = htons(++icmp_seq_);
+    packet.sequence = htons(seq);
     std::memcpy(packet.payload, "EDGECSI_M5R_WAKE", 16);
     packet.checksum = 0;
     packet.checksum = calculateIcmpChecksum(&packet, sizeof(packet));
 
     ssize_t sent = sendto(icmp_fd_, &packet, sizeof(packet), 0,
                           reinterpret_cast<sockaddr *>(&target), sizeof(target));
-    return (sent > 0);
+    if (sent > 0) {
+        if (out_seq) *out_seq = seq;
+        return true;
+    }
+    return false;
+}
+
+void ActiveProber::drainIcmpReplies(uint64_t now_ns) {
+    if (icmp_fd_ < 0) return;
+    uint8_t buf[512];
+    const uint16_t my_id = static_cast<uint16_t>(getpid() & 0xFFFF);
+
+    while (true) {
+        sockaddr_in src{};
+        socklen_t slen = sizeof(src);
+        const ssize_t n = recvfrom(icmp_fd_, buf, sizeof(buf), MSG_DONTWAIT,
+                                   reinterpret_cast<sockaddr *>(&src), &slen);
+        if (n <= 0) break;
+
+        size_t offset = 0;
+        if (!icmp_is_dgram_) {
+            if (n < 28) continue;
+            const size_t ihl = static_cast<size_t>(buf[0] & 0x0Fu) * 4u;
+            if (ihl < 20 || static_cast<size_t>(n) < ihl + 8) continue;
+            offset = ihl;
+        } else if (n < 8) {
+            continue;
+        }
+
+        const uint8_t *icmp = buf + offset;
+        if (icmp[0] != 0) continue; // 0 = ICMP_ECHOREPLY
+
+        const uint16_t id = (static_cast<uint16_t>(icmp[4]) << 8) | static_cast<uint16_t>(icmp[5]);
+        if (!icmp_is_dgram_ && id != my_id) continue;
+
+        const uint16_t seq = (static_cast<uint16_t>(icmp[6]) << 8) | static_cast<uint16_t>(icmp[7]);
+        if (static_cast<size_t>(n) >= offset + 24 &&
+            std::memcmp(icmp + 8, "EDGECSI_M5R_WAKE", 16) != 0) {
+            continue;
+        }
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (size_t i = 0; i < pending_pings_.size(); ++i) {
+            if (pending_pings_[i].seq == seq) {
+                const double rtt_ms =
+                    static_cast<double>(now_ns - pending_pings_[i].sent_ns) * 1.0e-6;
+                ++replies_;
+                avg_rtt_ms_ = (avg_rtt_ms_ <= 0.0)
+                    ? rtt_ms
+                    : (0.85 * avg_rtt_ms_ + 0.15 * rtt_ms);
+                pending_pings_.erase(pending_pings_.begin() + static_cast<std::ptrdiff_t>(i));
+                break;
+            }
+        }
+    }
+}
+
+void ActiveProber::expireTimeouts(uint64_t now_ns) {
+    constexpr uint64_t kTimeoutNs = 500000000ULL; // 500 ms
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t keep = 0;
+    for (size_t i = 0; i < pending_pings_.size(); ++i) {
+        if (now_ns > pending_pings_[i].sent_ns &&
+            (now_ns - pending_pings_[i].sent_ns) > kTimeoutNs) {
+            ++timeouts_;
+        } else {
+            pending_pings_[keep++] = pending_pings_[i];
+        }
+    }
+    pending_pings_.resize(keep);
 }
 
 bool ActiveProber::sendUdpProbe(const std::string &ip) {
@@ -896,15 +1029,25 @@ bool ActiveProber::sendArpProbe(const std::string &ip, const std::string &hint_m
 void ActiveProber::run() {
     initSockets();
 
+    uint64_t last_gen = 0;
+    bool have_schedule = false;
+    uint64_t next_tick_ns = 0;
+    uint64_t rate_window_start_ns = monotonicNs();
+    uint64_t rate_window_sent = 0;
+    uint32_t probe_cycle = 0;
+
     while (is_running_) {
         std::vector<std::string> targets;
         int interval = 50;
         bool should_probe = false;
         std::string target_mac_hint;
+        std::string protocol = "mixed";
+        uint64_t cur_gen = 0;
 
         {
             std::unique_lock<std::mutex> lock(mutex_);
             if (!enabled_ || interval_ms_ <= 0) {
+                have_schedule = false;
                 cv_.wait(lock, [this] {
                     return !is_running_ || (enabled_ && interval_ms_ > 0);
                 });
@@ -914,57 +1057,115 @@ void ActiveProber::run() {
 
             targets = getActiveTargets();
             target_mac_hint = target_mac_hint_;
-            interval = std::max(10, std::min(interval_ms_, 2000));
+            protocol = protocol_;
+            cur_gen = config_generation_;
+            interval = std::max(1, std::min(interval_ms_, 2000));
             should_probe = enabled_ && !targets.empty();
         }
 
-        int sleep_ms = interval;
+        const uint64_t now_ns = monotonicNs();
+        drainIcmpReplies(now_ns);
+        expireTimeouts(now_ns);
+
+        int step_ms = interval;
         int cur_warmup = warmup_counter_.load();
         if (cur_warmup > 0) {
-            // Tăng tốc độ khởi động để nạp đầy 40 gói trong < 0.4s (10ms/gói)
-            sleep_ms = std::min(sleep_ms, 10);
+            // Fast pre-warm đánh thức nhanh điện thoại PSM trước khi vào nhịp chuẩn
+            step_ms = std::min(step_ms, 5);
             warmup_counter_.fetch_sub(1);
         }
+        const uint64_t step_ns = static_cast<uint64_t>(step_ms) * 1000000ULL;
 
-        static uint32_t probe_cycle = 0;
+        if (!have_schedule || cur_gen != last_gen) {
+            last_gen = cur_gen;
+            next_tick_ns = now_ns + step_ns;
+            rate_window_start_ns = now_ns;
+            rate_window_sent = 0;
+            have_schedule = true;
+        }
+
         if (should_probe) {
             ++probe_cycle;
             uint64_t sent_count = 0;
             for (const auto &target : targets) {
                 bool sent = false;
-                // 1. Ưu tiên cao nhất: Gửi gói ICMP Echo Request (Ping chuẩn)
-                // Buộc kernel điện thoại (Android/iOS) phải lập tức trả lời bằng gói tin ICMP Echo Reply (802.11 Data frame) ở tần số 100 Hz
+                uint16_t icmp_seq = 0;
                 if (icmp_fd_ >= 0) {
-                    sent = sendIcmpProbe(target);
-                }
-
-                // 2. Gửi ARP định kỳ (~1 giây / lần) hoặc khi ICMP ping thất bại để duy trì bảng ARP L2
-                if (!sent || probe_cycle % 50 == 0) {
-                    if (sendArpProbe(target, (targets.size() == 1 ? target_mac_hint : ""))) {
-                        sent = true;
+                    sent = sendIcmpProbe(target, &icmp_seq);
+                    if (sent) {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        pending_pings_.push_back({icmp_seq, now_ns});
+                        if (pending_pings_.size() > 512) {
+                            pending_pings_.erase(pending_pings_.begin());
+                            ++timeouts_;
+                        }
                     }
                 }
 
-                // 3. Dự phòng UDP 512 bytes nếu cần kích thích hàng đợi QoS
-                if (udp_fd_ >= 0 && (!sent || probe_cycle % 100 == 0)) {
-                    if (sendUdpProbe(target)) {
-                        sent = true;
+                // Chế độ mixed (Demo) hoặc pha Pre-warm: kết hợp ARP + UDP để đánh thức sâu
+                if (protocol == "mixed" || cur_warmup > 0) {
+                    const uint32_t arp_mod = std::max<uint32_t>(1U, static_cast<uint32_t>(500 / std::max(1, step_ms)));
+                    if (!sent || (probe_cycle % arp_mod == 0)) {
+                        if (sendArpProbe(target, (targets.size() == 1 ? target_mac_hint : ""))) {
+                            sent = true;
+                        }
+                    }
+                    if (udp_fd_ >= 0 && (!sent || (probe_cycle % (arp_mod * 2) == 0))) {
+                        if (sendUdpProbe(target)) {
+                            sent = true;
+                        }
                     }
                 }
-                if (sent)
+                if (sent) {
                     ++sent_count;
+                }
             }
+
             if (sent_count > 0) {
+                rate_window_sent += sent_count;
                 std::lock_guard<std::mutex> lock(mutex_);
                 packets_sent_ += sent_count;
+                const uint64_t elapsed_ns = (now_ns > rate_window_start_ns) ? (now_ns - rate_window_start_ns) : 0;
+                if (elapsed_ns >= 1000000000ULL) {
+                    actual_hz_ = static_cast<double>(rate_window_sent) * 1.0e9 / static_cast<double>(elapsed_ns);
+                    rate_window_start_ns = now_ns;
+                    rate_window_sent = 0;
+                }
             }
         }
 
-        {
-            std::unique_lock<std::mutex> lock(mutex_);
-            cv_.wait_for(lock, std::chrono::milliseconds(sleep_ms),
-                         [this] { return !is_running_; });
+        drainIcmpReplies(monotonicNs());
+
+        // Lập lịch mốc tuyệt đối TIMER_ABSTIME chống trôi nhịp
+        next_tick_ns += step_ns;
+        const uint64_t after_work_ns = monotonicNs();
+        if (after_work_ns > next_tick_ns + step_ns) {
+            const uint64_t late_ticks = (after_work_ns - next_tick_ns) / step_ns;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                missed_ += late_ticks;
+            }
+            next_tick_ns = after_work_ns + step_ns;
         }
+
+#ifdef __linux__
+        while (is_running_) {
+            const uint64_t cur_ns = monotonicNs();
+            if (cur_ns >= next_tick_ns) break;
+            if (!enabled_ || config_generation_ != cur_gen) break;
+            const uint64_t target_ns = std::min<uint64_t>(next_tick_ns, cur_ns + 20000000ULL);
+            struct timespec req {};
+            req.tv_sec = static_cast<time_t>(target_ns / 1000000000ULL);
+            req.tv_nsec = static_cast<long>(target_ns % 1000000000ULL);
+            clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &req, nullptr);
+        }
+#else
+        std::unique_lock<std::mutex> lock(mutex_);
+        cv_.wait_until(
+            lock,
+            std::chrono::steady_clock::time_point(std::chrono::nanoseconds(next_tick_ns)),
+            [this, cur_gen] { return !is_running_ || !enabled_ || config_generation_ != cur_gen; });
+#endif
     }
 
     closeSockets();

@@ -40,14 +40,22 @@ struct ClientInfo {
 struct ProberStatus {
     bool enabled = false;
     std::string mode = "single"; // Cố định single mode (đơn mục tiêu)
+    std::string protocol = "mixed"; // "mixed" (ICMP+ARP+UDP) | "icmp"
     std::string target_ip;
     std::vector<std::string> target_ips; // Tương thích ngược JSON
     int interval_ms = 50;
     std::string interface_name;
     uint64_t packets_sent = 0;
+    uint64_t replies = 0;
+    uint64_t timeouts = 0;
+    uint64_t missed = 0;
+    double actual_hz = 0.0;
+    double avg_rtt_ms = 0.0;
     bool active = false;
     std::vector<WifiCardInfo> cards;
     std::vector<ClientInfo> clients;
+
+    std::string toStimulusJson() const;
 };
 
 class ActiveProber {
@@ -61,10 +69,13 @@ class ActiveProber {
     bool isEnabled() const { return enabled_; }
 
     void setConfig(bool enabled, const std::string &target_ip, int interval_ms,
-                   const std::string &target_mac_hint = "");
+                   const std::string &target_mac_hint = "",
+                   const std::string &protocol = "");
     void setConfig(bool enabled, const std::string &mode,
                    const std::vector<std::string> &target_ips, int interval_ms,
-                   const std::string &target_mac_hint = "");
+                   const std::string &target_mac_hint = "",
+                   const std::string &protocol = "");
+    void resetStats();
     void triggerBurst(const std::string &ip, const std::string &target_mac_hint = "", int count = 5);
     ProberStatus getStatus(bool scan_network = false);
     void scanNetwork(std::vector<WifiCardInfo> &cards, std::vector<ClientInfo> &clients);
@@ -88,21 +99,37 @@ class ActiveProber {
     std::string target_mac_hint_;
     std::atomic<int> warmup_counter_{0};
     int interval_ms_ = 50;
+    std::string protocol_ = "mixed"; // "mixed" | "icmp"
+    uint64_t config_generation_ = 0;
     uint64_t packets_sent_ = 0;
+    uint64_t replies_ = 0;
+    uint64_t timeouts_ = 0;
+    uint64_t missed_ = 0;
+    double actual_hz_ = 0.0;
+    double avg_rtt_ms_ = 0.0;
 
     int udp_fd_ = -1;
     int raw_arp_fd_ = -1;
     int icmp_fd_ = -1;
+    bool icmp_is_dgram_ = false;
     uint16_t icmp_seq_ = 0;
     int ifindex_ = 0;
     uint8_t src_mac_[6]{};
     uint32_t src_ip_ = 0;
 
+    struct PendingPing {
+        uint16_t seq = 0;
+        uint64_t sent_ns = 0;
+    };
+    std::vector<PendingPing> pending_pings_;
+
     void run();
     bool initSockets();
     void closeSockets();
+    void drainIcmpReplies(uint64_t now_ns);
+    void expireTimeouts(uint64_t now_ns);
     std::string findMacForIp(const std::string &ip);
-    bool sendIcmpProbe(const std::string &ip);
+    bool sendIcmpProbe(const std::string &ip, uint16_t *out_seq = nullptr);
     bool sendUdpProbe(const std::string &ip);
     bool sendArpProbe(const std::string &ip, const std::string &hint_mac = "");
     std::vector<std::string> getActiveTargets();

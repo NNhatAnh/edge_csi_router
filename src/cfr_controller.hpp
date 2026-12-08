@@ -1,11 +1,30 @@
 #ifndef CFR_CONTROLLER_HPP
 #define CFR_CONTROLLER_HPP
 
+#include "csi_parser.hpp"
+
 #include <chrono>
 #include <cstdint>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <vector>
+
+struct CaptureConfig {
+    std::string mac;
+    std::string iface;
+    std::string ip;
+    int period = 10;              // cfr_capture period ms (0 = mọi PPDU khớp)
+    int bandwidth = 0;            // 0: 20, 1: 40, 2: 80, 3: 160, 4: 320
+    int method = 0;
+    std::string profile = "demo"; // "demo" | "dataset"
+    int probe_interval_ms = 10;   // 1..2000 ms
+    std::string probe_protocol = "mixed"; // "mixed" | "icmp"
+    bool record_raw = false;
+    bool strict_80mhz = false;
+    bool filter_mac = false;
+    int lease_sec = 0;            // 0 = vô hiệu, >0 (vd 12s) = PC heartbeat lease
+};
 
 struct CFRCaptureStatus {
     bool running = false;
@@ -16,13 +35,26 @@ struct CFRCaptureStatus {
     std::string hw = "ath12k_hw2";
     std::string mac_dev = "mac0";
     std::string pci_path;
+    std::string profile = "demo";
     int pid = -1;
     uint64_t uptime_sec = 0;
     std::string last_error;
     int bandwidth = 0;
-    int period = 50;
+    int period = 10;
+    int probe_interval_ms = 10;
+    std::string probe_protocol = "mixed";
+    bool record_raw = false;
+    bool recording_active = false;
+    bool strict_80mhz = false;
+    bool filter_mac = false;
+    int lease_sec = 0;
+    std::string session_id;
+    std::string sha256;
+    uint64_t raw_bytes = 0;
     std::string latest_file;
     size_t latest_file_size = 0;
+    std::string stimulus_file;
+    std::string session_file;
     std::vector<int> available_bandwidths;
     float center_freq_mhz = 5210.0f;
     std::string band_name = "5.2 GHz";
@@ -33,20 +65,29 @@ class CFRController {
     CFRController();
     ~CFRController();
 
+    bool startCapture(const CaptureConfig &cfg);
     bool startCapture(const std::string &mac, const std::string &iface,
                       const std::string &ip = "", int period = 50,
                       int bandwidth = 0, int method = 0);
     bool updatePeriod(int period);
     bool stopCapture(const std::string &reason = "");
+    void finalizeSessionMetadata(const std::string &stimulus_json,
+                                 const CSIParser::Stats &parser_stats);
     bool isRunning();
     bool isCapturingLive() const;
+    int getRelayFd() const;
+    ssize_t readRelay(uint8_t *buf, size_t max_bytes, int timeout_ms);
+    void onRawBytesRead(const uint8_t *buf, size_t len);
+    void renewLease();
+
     std::string getCaptureIface() const;
     std::string getTargetMac() const;
     float getCenterFreqMHz() const;
     std::string getBandName() const;
     bool isTargetConnected();
     CFRCaptureStatus getStatus();
-    std::string getLatestCaptureFilePath(size_t *file_size = nullptr);
+    std::string getLatestCaptureFilePath(size_t *file_size = nullptr,
+                                         const std::string &kind = "raw");
     std::vector<int> getAvailableBandwidths(const std::string &iface,
                                            const std::string &mac = "") const;
 
@@ -57,7 +98,7 @@ class CFRController {
     static float getFrequencyFromIface(const std::string &iface);
 
   private:
-    std::mutex mutex_;
+    mutable std::mutex mutex_;
     bool running_ = false;
     std::string target_mac_;
     std::string target_ip_;
@@ -67,11 +108,35 @@ class CFRController {
     std::string mac_dev_ = "mac0";
     std::string pci_path_;
     int pid_ = -1;
+    int relay_fd_ = -1;
+    bool lock_owned_ = false;
     std::chrono::steady_clock::time_point start_time_;
+    std::chrono::steady_clock::time_point last_lease_at_;
     std::string last_error_;
+
+    std::string profile_ = "demo";
     int bandwidth_ = 0;
-    int period_ = 50;
+    int period_ = 10;
     int method_ = 0;
+    int probe_interval_ms_ = 10;
+    std::string probe_protocol_ = "mixed";
+    bool record_raw_ = false;
+    bool recording_active_ = false;
+    bool strict_80mhz_ = false;
+    bool filter_mac_ = false;
+    int lease_sec_ = 0;
+
+    std::string session_id_;
+    std::string session_dir_;
+    std::string raw_file_path_;
+    std::string stimulus_file_path_;
+    std::string session_file_path_;
+    std::ofstream raw_stream_;
+    Sha256 raw_sha256_{};
+    std::string final_sha256_;
+    uint64_t raw_bytes_ = 0;
+    uint64_t bytes_since_space_check_ = 0;
+
     std::string last_captured_file_;
     size_t last_captured_size_ = 0;
     int target_disconnect_count_ = 0;
@@ -89,11 +154,15 @@ class CFRController {
     void checkProcessAliveLocked();
     void checkTargetConnectionLocked();
     void checkSafetyGuardLocked();
-    bool rotateCaptureLocked();
     bool isTargetStationConnectedLocked() const;
     bool stopCaptureLocked();
+    bool acquireSpoolLockLocked(std::string &err);
+    void releaseSpoolLockLocked();
+    bool isAnyExternalCfrActiveLocked(std::string &reason) const;
+    static void drainRelayFd(int fd);
     static bool writeSysfs(const std::string &path, const std::string &value);
-    static void cleanupDumpFiles(size_t keep_latest = 1);
+    static bool readSysfsFirstChar(const std::string &path, char &out_ch);
+    static void cleanupDumpFiles(size_t keep_latest = 2);
 };
 
 #endif

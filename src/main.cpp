@@ -132,121 +132,15 @@ bool parseOptions(int argc, char **argv, Options &options) {
 
 void publishBytes(CSIParser &parser, WebServer &server, const uint8_t *bytes,
                   size_t size) {
+    server.publishRawBytes(bytes, size);
     std::vector<CSIData> frames;
     if (!parser.feed(bytes, size, frames)) {
         std::cerr << "[Relay] Invalid or oversized relay stream\n";
         return;
     }
+    server.updateParserStats(parser.getStats());
     for (const CSIData &frame : frames)
         server.publish(frame);
-}
-
-bool readWriterPosition(const std::filesystem::path &fdinfo_path,
-                        uintmax_t &position) {
-    std::ifstream fdinfo(fdinfo_path);
-    std::string line;
-    while (std::getline(fdinfo, line)) {
-        if (line.compare(0, 4, "pos:") != 0)
-            continue;
-        try {
-            position = static_cast<uintmax_t>(std::stoull(line.substr(4)));
-            return true;
-        } catch (const std::exception &) {
-            return false;
-        }
-    }
-    return false;
-}
-
-std::filesystem::path findRelayWriter(const std::filesystem::path &relay_file) {
-    namespace fs = std::filesystem;
-    std::error_code error;
-    const fs::path target = fs::absolute(relay_file, error).lexically_normal();
-    if (error)
-        return {};
-
-    fs::directory_iterator processes(
-        "/proc", fs::directory_options::skip_permission_denied, error);
-    if (error)
-        return {};
-
-    for (const fs::directory_entry &process : processes) {
-        const std::string pid = process.path().filename().string();
-        if (pid.empty() ||
-            !std::all_of(pid.begin(), pid.end(),
-                         [](unsigned char c) { return std::isdigit(c) != 0; }))
-            continue;
-
-        std::ifstream command_line(process.path() / "cmdline",
-                                   std::ios::binary);
-        if (!command_line)
-            continue;
-        const std::string command(
-            (std::istreambuf_iterator<char>(command_line)),
-            std::istreambuf_iterator<char>());
-        if (command.find("cfr_test_app") == std::string::npos)
-            continue;
-
-        fs::directory_iterator descriptors(
-            process.path() / "fd",
-            fs::directory_options::skip_permission_denied, error);
-        if (error) {
-            error.clear();
-            continue;
-        }
-        for (const fs::directory_entry &descriptor : descriptors) {
-            const fs::path link = fs::read_symlink(descriptor.path(), error);
-            if (error) {
-                error.clear();
-                continue;
-            }
-            if (link.lexically_normal() != target)
-                continue;
-
-            const fs::path fdinfo =
-                process.path() / "fdinfo" / descriptor.path().filename();
-            uintmax_t position = 0;
-            if (readWriterPosition(fdinfo, position))
-                return fdinfo;
-        }
-    }
-    return {};
-}
-
-bool findWriterFromPid(int pid, std::filesystem::path &out_file,
-                       std::filesystem::path &out_fdinfo) {
-    if (pid <= 0)
-        return false;
-    namespace fs = std::filesystem;
-    std::error_code error;
-    const fs::path fd_dir = "/proc/" + std::to_string(pid) + "/fd";
-    if (!fs::is_directory(fd_dir, error))
-        return false;
-
-    fs::directory_iterator descriptors(
-        fd_dir, fs::directory_options::skip_permission_denied, error);
-    if (error)
-        return false;
-
-    for (const fs::directory_entry &descriptor : descriptors) {
-        const fs::path link = fs::read_symlink(descriptor.path(), error);
-        if (error) {
-            error.clear();
-            continue;
-        }
-        const std::string fname = link.filename().string();
-        if (fname.find("cfr_dump_phy00_") == 0 && link.extension() == ".bin") {
-            const fs::path fdinfo =
-                "/proc/" + std::to_string(pid) + "/fdinfo/" + descriptor.path().filename().string();
-            uintmax_t position = 0;
-            if (readWriterPosition(fdinfo, position)) {
-                out_file = link;
-                out_fdinfo = fdinfo;
-                return true;
-            }
-        }
-    }
-    return false;
 }
 
 bool replayFile(const std::string &path, WebServer &server) {
@@ -270,6 +164,7 @@ bool replayFile(const std::string &path, WebServer &server) {
                       << path << '\n';
             return false;
         }
+        server.updateParserStats(parser.getStats());
         for (size_t i = 0; i < frames.size(); ++i) {
             if (previous_timestamp != 0) {
                 const uint64_t current = frames[i].timestamp_ns;
@@ -287,260 +182,60 @@ bool replayFile(const std::string &path, WebServer &server) {
     return true;
 }
 
-void followRelayDirectory(const Options &options, WebServer &server, CFRController &cfr_controller) {
-    namespace fs = std::filesystem;
-    fs::path active_file;
-    fs::path opened_file;
-    std::ifstream relay_stream;
-    fs::path writer_fdinfo;
-    uintmax_t offset = 0;
-    pid_t attached_pid = -1;
+void followDirectRelay(const Options &options, WebServer &server, CFRController &cfr_controller) {
+    (void)options;
     CSIParser parser;
-    std::vector<uint8_t> buffer(16384);
-    auto last_writer_search = std::chrono::steady_clock::now();
-    auto last_dir_scan = std::chrono::steady_clock::time_point{};
-    int fdinfo_fail_count = 0;
-    std::cout << "[Relay] Watching " << options.watch_directory
-              << " for files beginning with " << options.filename_prefix
-              << '\n';
+    std::vector<uint8_t> buffer(32768);
+    bool was_running = false;
+    std::string active_session_id;
+    auto last_status_check = std::chrono::steady_clock::time_point{};
+
+    std::cout << "[Relay] Direct kernel cfr_capture0 reader ready (0-byte frame gap)\n";
 
     while (!stop_requested) {
-        // Giảm tải truy vấn trạng thái xuống tối đa 2 lần/giây để không chiếm dụng CPU
-        static auto last_status_query = std::chrono::steady_clock::time_point{};
-        static CFRCaptureStatus cstat;
-        const auto now_loop = std::chrono::steady_clock::now();
-        if (writer_fdinfo.empty() || now_loop - last_status_query > std::chrono::milliseconds(500)) {
-            last_status_query = now_loop;
-            cstat = cfr_controller.getStatus();
-        }
-        if (!cstat.running && options.replay_file.empty()) {
-            if (!active_file.empty() || attached_pid > 0) {
-                active_file.clear();
-                opened_file.clear();
-                relay_stream.close();
-                writer_fdinfo.clear();
-                offset = 0;
-                attached_pid = -1;
-                parser.reset();
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        if (!options.replay_file.empty()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
             continue;
         }
 
-        // Ưu tiên 1: Gắn trực tiếp vào file dump của tiến trình cfr_test_app đang chạy qua PID
-        // Chuyển giao tức thì khi PID thay đổi (File Rotation) mà không cần chờ timeout fdinfo
-        if (cstat.running && cstat.pid > 0 && (writer_fdinfo.empty() || cstat.pid != attached_pid)) {
-            fs::path live_file;
-            fs::path live_fdinfo;
-            for (int retry = 0; retry < 20 && !stop_requested; ++retry) {
-                if (findWriterFromPid(cstat.pid, live_file, live_fdinfo)) {
-                    active_file = live_file;
-                    writer_fdinfo = live_fdinfo;
-                    attached_pid = cstat.pid;
-                    fdinfo_fail_count = 0;
-                    uintmax_t wpos = 0;
-                    readWriterPosition(writer_fdinfo, wpos);
-                    // Bắt nhịp ngay tại đỉnh file của writer (tối đa 4KB lùi lại để đón trọn frame hiện tại, độ trễ < 20ms)
-                    offset = (wpos > 4096) ? (wpos - 4096) : 0;
-                    parser.reset();
-                    std::cerr << "[Relay] Attached directly to live cfr_test_app (PID " << cstat.pid
-                              << ") on " << active_file.string() << " from offset " << offset
-                              << " (writer pos " << wpos << ")\n";
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(25));
-            }
-        }
-
-        // Ưu tiên 2: Fallback quét thư mục nếu đang phát lại file (replay) hoặc daemon chạy thụ động (không quản lý capture trực tiếp)
         const auto now = std::chrono::steady_clock::now();
-        if (active_file.empty() && (!options.replay_file.empty() || (!cstat.running && now - last_dir_scan > std::chrono::seconds(2)))) {
-            last_dir_scan = now;
-            fs::path newest_file;
-            fs::file_time_type newest_time{};
-            std::error_code error;
-            fs::directory_iterator iterator(
-                options.watch_directory,
-                fs::directory_options::skip_permission_denied, error);
-            if (error) {
-                std::cerr << "[Relay] Cannot read directory "
-                          << options.watch_directory << ": " << error.message()
-                          << '\n';
-                std::this_thread::sleep_for(std::chrono::seconds(1));
-                continue;
-            }
-            for (const fs::directory_entry &entry : iterator) {
-                if (!entry.is_regular_file(error) || error) {
-                    error.clear();
-                    continue;
-                }
-                const std::string filename = entry.path().filename().string();
-                if (filename.compare(0, options.filename_prefix.size(),
-                                     options.filename_prefix) != 0 ||
-                    entry.path().extension() != ".bin")
-                    continue;
-                const fs::file_time_type modified = entry.last_write_time(error);
-                if (error) {
-                    error.clear();
-                    continue;
-                }
-                if (newest_file.empty() || modified > newest_time) {
-                    newest_file = entry.path();
-                    newest_time = modified;
-                }
-            }
-
-            if (!newest_file.empty() && newest_file != active_file) {
-                active_file = newest_file;
-                offset = 0;
-                writer_fdinfo = findRelayWriter(active_file);
+        bool running = cfr_controller.isCapturingLive();
+        if (!running) {
+            if (was_running) {
+                was_running = false;
+                active_session_id.clear();
                 parser.reset();
-                uintmax_t writer_position = 0;
-                if (!writer_fdinfo.empty() &&
-                    readWriterPosition(writer_fdinfo, writer_position)) {
-                    // Khởi đầu stream trực tiếp bám sát vị trí hiện tại của writer (< 20ms lag)
-                    offset = (writer_position > 4096) ? (writer_position - 4096) : 0;
-                    std::cerr << "[Relay] Following live cfr_test_app ring "
-                              << active_file.string()
-                              << " from offset " << offset
-                              << " through writer pos " << writer_position << '\n';
-                } else {
-                    writer_fdinfo.clear();
-                    // Nếu là file cũ tồn đọng khi daemon khởi động và chưa có writer nào ghi:
-                    // Đặt offset bằng kích thước file để KHÔNG tự động replay dữ liệu cũ vào luồng live!
-                    std::error_code sz_err;
-                    offset = fs::file_size(active_file, sz_err);
-                    std::cerr << "[Relay] Waiting for live cfr_test_app writer on "
-                              << active_file.string() << '\n';
-                }
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+
+        if (!was_running || (now - last_status_check > std::chrono::milliseconds(500))) {
+            last_status_check = now;
+            const CFRCaptureStatus cstat = cfr_controller.getStatus();
+            if (!cstat.running) continue;
+            if (!was_running || cstat.session_id != active_session_id) {
+                was_running = true;
+                active_session_id = cstat.session_id;
+                parser.reset();
+                CSIParser::Policy pol;
+                pol.target_mac = cstat.target_mac;
+                pol.require_target_mac = cstat.filter_mac;
+                pol.require_80mhz_3x212 = cstat.strict_80mhz;
+                pol.require_complete_meta = (cstat.profile == "dataset");
+                pol.deduplicate_tsf = (cstat.profile == "dataset");
+                parser.setPolicy(pol);
             }
         }
 
-        if (!active_file.empty()) {
-            const auto now = std::chrono::steady_clock::now();
-            if (writer_fdinfo.empty() && (now - last_writer_search > std::chrono::seconds(1))) {
-                last_writer_search = now;
-                if (cstat.running && cstat.pid > 0) {
-                    fs::path live_file;
-                    fs::path live_fdinfo;
-                    if (findWriterFromPid(cstat.pid, live_file, live_fdinfo)) {
-                        writer_fdinfo = live_fdinfo;
-                    }
-                }
-                if (writer_fdinfo.empty() && options.replay_file.empty()) {
-                    writer_fdinfo = findRelayWriter(active_file);
-                }
-                if (!writer_fdinfo.empty()) {
-                    uintmax_t pos = 0;
-                    if (readWriterPosition(writer_fdinfo, pos)) {
-                        offset = (pos > 4096) ? (pos - 4096) : 0;
-                        parser.reset();
-                    }
-                    std::cerr << "[Relay] Re-attached to live cfr_test_app writer\n";
-                }
-            }
-
-            std::error_code error;
-            const uintmax_t file_size = fs::file_size(active_file, error);
-            if (!error) {
-                uintmax_t available_size = file_size;
-                static auto last_fdinfo_read = std::chrono::steady_clock::time_point{};
-                static uintmax_t cached_writer_pos = 0;
-                const auto now_pos = std::chrono::steady_clock::now();
-                if (!writer_fdinfo.empty()) {
-                    // Thăm dò vị trí ghi liên tục mỗi 10ms để đọc ngay khi kernel vừa ghi ra đĩa (Zero-Lag < 10ms)
-                    if (now_pos - last_fdinfo_read >= std::chrono::milliseconds(10) || cached_writer_pos < offset) {
-                        last_fdinfo_read = now_pos;
-                        uintmax_t current_pos = 0;
-                        if (!readWriterPosition(writer_fdinfo, current_pos)) {
-                            if (++fdinfo_fail_count >= 10) {
-                                std::cerr << "[Relay] Live writer closed; waiting for "
-                                             "file appends\n";
-                                writer_fdinfo.clear();
-                                offset = file_size;
-                                parser.reset();
-                                fdinfo_fail_count = 0;
-                            }
-                        } else {
-                            fdinfo_fail_count = 0;
-                            cached_writer_pos = current_pos;
-                        }
-                    }
-                    available_size = std::min(cached_writer_pos, file_size);
-                }
-
-                auto readRange = [&](uintmax_t begin, uintmax_t end) {
-                    if (end <= begin)
-                        return;
-                    if (active_file != opened_file || !relay_stream.is_open()) {
-                        relay_stream.close();
-                        relay_stream.clear();
-                        relay_stream.open(active_file, std::ios::binary);
-                        opened_file = active_file;
-                    }
-                    if (!relay_stream) {
-                        std::cerr << "[Relay] Cannot read "
-                                  << active_file.string() << '\n';
-                        return;
-                    }
-                    relay_stream.clear();
-                    relay_stream.seekg(static_cast<std::streamoff>(begin));
-                    uintmax_t remaining = end - begin;
-                    while (remaining > 0 && !stop_requested) {
-                        const size_t requested = static_cast<size_t>(
-                            std::min<uintmax_t>(buffer.size(), remaining));
-                        relay_stream.read(reinterpret_cast<char *>(buffer.data()),
-                                          static_cast<std::streamsize>(requested));
-                        const std::streamsize count = relay_stream.gcount();
-                        if (count <= 0)
-                            break;
-                        publishBytes(parser, server, buffer.data(),
-                                     static_cast<size_t>(count));
-                        remaining -= static_cast<uintmax_t>(count);
-                    }
-                };
-
-                if (writer_fdinfo.empty()) {
-                    offset = file_size;
-                    parser.reset();
-                } else {
-                    constexpr uintmax_t kMaxBacklog = 16384; // 16 KB (~10 frames = 100ms tối đa) - nghiêm cấm tụt hậu quá 100ms
-                    uintmax_t backlog = 0;
-                    if (available_size >= offset) {
-                        backlog = available_size - offset;
-                    } else {
-                        backlog = (file_size > offset ? file_size - offset : 0) + available_size;
-                    }
-
-                    if (backlog > kMaxBacklog) {
-                        // Tồn đọng quá 16KB: lập tức cắt bỏ frame cũ, nhảy thẳng đến vị trí đỉnh để đảm bảo độ trễ real-time < 15ms
-                        parser.reset();
-                        offset = (available_size > 4096) ? (available_size - 4096) : 0;
-                    }
-
-                    if (available_size < offset) {
-                        // Trình ghi đã wrap-around vòng tròn hoặc file bị thu nhỏ:
-                        // Reset parser để tránh ghép dính frame dở dang ở ranh giới vòng lặp
-                        parser.reset();
-                        offset = (available_size > 4096) ? (available_size - 4096) : 0;
-                        readRange(offset, available_size);
-                        offset = available_size;
-                    } else if (available_size > offset) {
-                        readRange(offset, available_size);
-                        offset = available_size;
-                    }
-                }
-            } else {
-                error.clear();
-                active_file.clear();
-                opened_file.clear();
-                relay_stream.close();
-                offset = 0;
-                parser.reset();
-            }
+        const ssize_t n = cfr_controller.readRelay(buffer.data(), buffer.size(), 50);
+        if (n > 0) {
+            publishBytes(parser, server, buffer.data(), static_cast<size_t>(n));
+        } else if (n < 0) {
+            std::cerr << "[Relay] cfr_capture0 read error — stopping capture safely\n";
+            cfr_controller.stopCapture("Lỗi đọc trực tiếp cfr_capture0");
+            was_running = false;
         }
-        // Nhịp thăm dò chuẩn 10ms (100 Hz) đồng bộ với tốc độ khung tin phần cứng ath12k
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
 }
 } // namespace
@@ -588,8 +283,8 @@ int main(int argc, char **argv) {
         return 1;
 
     std::thread watcher;
-    if (!options.watch_directory.empty()) {
-        watcher = std::thread(followRelayDirectory, std::cref(options),
+    if (options.replay_file.empty()) {
+        watcher = std::thread(followDirectRelay, std::cref(options),
                               std::ref(server), std::ref(cfr_controller));
     }
 
@@ -599,13 +294,16 @@ int main(int argc, char **argv) {
     while (!stop_requested) {
         std::this_thread::sleep_for(std::chrono::milliseconds(200));
 
-        // Kiểm tra định kỳ kết nối thiết bị mục tiêu nếu đang thu CFR
+        // Kiểm tra định kỳ kết nối thiết bị mục tiêu / PC lease nếu đang thu CFR
         const auto now = std::chrono::steady_clock::now();
         if (now - last_target_check >= std::chrono::milliseconds(1000)) {
             last_target_check = now;
             bool is_capturing = cfr_controller.isRunning();
             if (was_capturing_active && !is_capturing) {
-                // Chuyển từ RUNNING sang STOPPED: Đồng bộ dừng prober và reset hiệu chuẩn
+                // Chuyển từ RUNNING sang STOPPED: Lưu nốt metadata phiên, dừng prober & reset hiệu chuẩn
+                cfr_controller.finalizeSessionMetadata(
+                    prober.getStatus(false).toStimulusJson(),
+                    server.getParserStats());
                 server.resetMotionCalibration();
                 prober.setEnabled(false);
                 CFRCaptureStatus cstat = cfr_controller.getStatus();
