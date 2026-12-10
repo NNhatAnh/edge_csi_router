@@ -18,7 +18,9 @@ class MotionDetector {
     MotionDetector();
     void update(CSIData &frame);
     void reset();
-    std::string getDopplerSnapshotJson() const;
+    void setSharedOrigin(uint64_t tsf_origin_us, uint64_t host_origin_ns);
+    std::string getDopplerSnapshotJson(bool compact = false) const;
+    uint64_t getDopplerVersion() const { return doppler_version_; }
 
   private:
     struct Packet42 {
@@ -51,6 +53,9 @@ class MotionDetector {
     double spec_scale_sq_ = 1.0;
 
     // Timestamp unwrapping
+    bool has_shared_origin_ = false;
+    uint64_t shared_tsf_origin_us_ = 0;
+    uint64_t shared_host_origin_ns_ = 0;
     bool has_time_origin_ = false;
     uint64_t tsf_origin_us_ = 0;
     uint64_t last_tsf_us_ = 0;
@@ -72,6 +77,7 @@ class MotionDetector {
 
     // Rolling 17.6s trace buffer (for 10s heatmap + line plot + 10s peak KPIs)
     std::deque<DopplerCol> trace_cols_;
+    uint64_t doppler_version_ = 0;
     size_t macro_enter_cols_ = 0;
     size_t macro_quiet_cols_ = 0;
 

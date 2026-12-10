@@ -174,6 +174,7 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
          << ",\"temporal_csi_variance\":" << safeFloat(temporal_csi_variance)
          << ",\"is_agc_event\":" << (is_agc_event ? "true" : "false")
          << ",\"deep_fade_warning\":" << (deep_fade_warning ? "true" : "false")
+         << ",\"peer_mac\":\"" << escapeJsonString(peer_mac) << "\""
          << ",\"ap_mac\":\"" << escapeJsonString(ap_mac) << "\",\"amplitude_gain_ratio\":[";
 
     for (size_t i = 0; i < 5; ++i) {
@@ -339,18 +340,57 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
 
     size_t read_offset = 0;
     while (true) {
+        while (read_offset < pending_.size() && pending_[read_offset] == 0) {
+            ++read_offset;
+        }
+        bool partial_aux_tlv = false;
+        while (read_offset + 4 <= pending_.size() &&
+               (pending_[read_offset] == 0x01 || pending_[read_offset] == 0x02) &&
+               pending_[read_offset + 1] == 0x7a &&
+               pending_[read_offset + 2] == 0x4e &&
+               pending_[read_offset + 3] == 0xcf) {
+            const size_t tail_pos = findMagic(pending_, kRelayEndMagic, read_offset + 4);
+            if (tail_pos == std::string::npos) {
+                partial_aux_tlv = true;
+                break;
+            }
+            read_offset = tail_pos + 4;
+            while (read_offset < pending_.size() && pending_[read_offset] == 0) {
+                ++read_offset;
+            }
+        }
+        if (partial_aux_tlv) {
+            break;
+        }
         const size_t relay_start = findMagic(pending_, kRelayMagic, read_offset);
         if (relay_start == std::string::npos) {
-            read_offset = (pending_.size() > 3) ? (pending_.size() - 3) : 0;
+            // Giữ lại tối đa 3 byte cuối phòng magic bị cắt đôi giữa 2 lần feed()
+            const size_t safe_keep = (pending_.size() > 3) ? (pending_.size() - 3) : 0;
+            if (safe_keep > read_offset) {
+                read_offset = safe_keep;
+            }
             break;
         }
         if (relay_start > read_offset) {
             bool has_nonzero_gap = false;
-            for (size_t z = read_offset; z < relay_start; ++z) {
-                if (pending_[z] != 0) {
-                    has_nonzero_gap = true;
-                    break;
+            size_t g = read_offset;
+            while (g < relay_start) {
+                if (pending_[g] == 0) {
+                    ++g;
+                    continue;
                 }
+                // ath12k cfr_capture0 còn xen các bản ghi meta phụ (01 7a 4e cf / 02 7a 4e cf ... ad de af be)
+                if (g + 4 <= relay_start &&
+                    (pending_[g] == 0x01 || pending_[g] == 0x02) &&
+                    pending_[g + 1] == 0x7a && pending_[g + 2] == 0x4e && pending_[g + 3] == 0xcf) {
+                    const size_t tail_pos = findMagic(pending_, kRelayEndMagic, g + 4);
+                    if (tail_pos != std::string::npos && tail_pos + 4 <= relay_start) {
+                        g = tail_pos + 4;
+                        continue;
+                    }
+                }
+                has_nonzero_gap = true;
+                break;
             }
             if (has_nonzero_gap) {
                 ++stats_.frame_sync_drops;
@@ -406,10 +446,25 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
         CSIData frame;
         if (decodeRecord(pending_.data() + read_offset, record_size, frame)) {
             bool accept = true;
-            if (policy_.require_target_mac && !policy_.target_mac.empty() &&
-                !macEqualsIgnoreCase(frame.ap_mac, policy_.target_mac)) {
-                ++stats_.frames_filtered_mac;
-                accept = false;
+            if (policy_.require_target_mac) {
+                bool mac_match = false;
+                bool has_filter = false;
+                if (!policy_.target_macs.empty()) {
+                    has_filter = true;
+                    for (const auto &tm : policy_.target_macs) {
+                        if (!tm.empty() && macEqualsIgnoreCase(frame.peer_mac, tm)) {
+                            mac_match = true;
+                            break;
+                        }
+                    }
+                } else if (!policy_.target_mac.empty()) {
+                    has_filter = true;
+                    mac_match = macEqualsIgnoreCase(frame.peer_mac, policy_.target_mac);
+                }
+                if (has_filter && !mac_match) {
+                    ++stats_.frames_filtered_mac;
+                    accept = false;
+                }
             }
             if (accept && policy_.require_complete_meta && !frame.has_wmi_rxmeta) {
                 ++stats_.frames_incomplete;
@@ -423,29 +478,29 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
                 }
             }
             if (accept) {
+                const std::string &peer_key = !frame.peer_mac.empty() ? frame.peer_mac : frame.ap_mac;
+                PeerParserState &pstate = peer_states_[peer_key];
                 const uint64_t raw_tsf = frame.raw_chip_tsf_us;
-                if (has_last_tsf_) {
-                    if (raw_tsf == last_raw_tsf_us_ &&
-                        frame.phy_ppdu_id == last_phy_ppdu_id_ &&
-                        frame.ap_mac == last_mac_) {
+                if (pstate.has_last_tsf) {
+                    if (raw_tsf == pstate.last_raw_tsf_us &&
+                        frame.phy_ppdu_id == pstate.last_phy_ppdu_id) {
                         ++stats_.tsf_duplicates;
                         if (policy_.deduplicate_tsf) {
                             accept = false;
                         }
-                    } else if (raw_tsf + 1000000ULL < last_raw_tsf_us_) {
+                    } else if (raw_tsf + 1000000ULL < pstate.last_raw_tsf_us) {
                         // Hardware TSF reset/rollover -> preserve strictly monotonic progression
-                        tsf_offset_us_ = last_monotonic_tsf_us_ + 1000ULL - raw_tsf;
+                        pstate.tsf_offset_us = pstate.last_monotonic_tsf_us + 1000ULL - raw_tsf;
                         ++stats_.tsf_resets;
                     }
                 }
                 if (accept) {
-                    const uint64_t corrected_tsf = raw_tsf + tsf_offset_us_;
+                    const uint64_t corrected_tsf = raw_tsf + pstate.tsf_offset_us;
                     frame.chip_tsf_us = corrected_tsf;
-                    has_last_tsf_ = true;
-                    last_raw_tsf_us_ = raw_tsf;
-                    last_monotonic_tsf_us_ = corrected_tsf;
-                    last_phy_ppdu_id_ = frame.phy_ppdu_id;
-                    last_mac_ = frame.ap_mac;
+                    pstate.has_last_tsf = true;
+                    pstate.last_raw_tsf_us = raw_tsf;
+                    pstate.last_monotonic_tsf_us = corrected_tsf;
+                    pstate.last_phy_ppdu_id = frame.phy_ppdu_id;
                     ++stats_.frames_valid;
                     frames.push_back(std::move(frame));
                 }
@@ -471,14 +526,8 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
 
 void CSIParser::reset() {
     pending_.clear();
-    last_valid_rssi_db_ = 0;
+    peer_states_.clear();
     stats_ = Stats{};
-    has_last_tsf_ = false;
-    last_raw_tsf_us_ = 0;
-    last_monotonic_tsf_us_ = 0;
-    tsf_offset_us_ = 0;
-    last_phy_ppdu_id_ = 0;
-    last_mac_.clear();
 }
 
 bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
@@ -515,6 +564,25 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
     frame.is_partial_bw = false;
     frame.has_wmi_rxmeta = false;
 
+    char ap_mac_buf[18]{};
+    std::snprintf(ap_mac_buf, sizeof(ap_mac_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                  cfr_header[76], cfr_header[77], cfr_header[78],
+                  cfr_header[79], cfr_header[80], cfr_header[81]);
+    frame.ap_mac = ap_mac_buf;
+
+    // Peer (TX client) MAC trong ath12k cfr_capture0 nằm tại meta[8..13] (byte 30..35 kể từ đầu relay record),
+    // còn cfr_header[76..81] là BSSID của Router AP. Fallback về ap_mac nếu record thiếu metadata.
+    if (metadata_size >= 14) {
+        const uint8_t *meta = record + kRelayHeaderSize;
+        char peer_mac_buf[18]{};
+        std::snprintf(peer_mac_buf, sizeof(peer_mac_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
+                      meta[8], meta[9], meta[10], meta[11], meta[12], meta[13]);
+        frame.peer_mac = peer_mac_buf;
+    } else {
+        frame.peer_mac = frame.ap_mac;
+    }
+    PeerParserState &pstate = peer_states_[frame.peer_mac];
+
     bool has_low_subband_snr = false;
     if (metadata_size >= 70) {
         const uint8_t *meta = record + kRelayHeaderSize;
@@ -535,29 +603,23 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
                 // Càng gần router thì tín hiệu càng mạnh (raw_rssi càng cao: ví dụ 65 ở 0.3m, 51 ở 1.5m, 38 ở 3m)
                 // RSSI thực tế (dBm) = raw_rssi - 95 dBm
                 frame.rssi_comb_db = static_cast<int8_t>(static_cast<int>(raw_rssi) - 95);
-                last_valid_rssi_db_ = frame.rssi_comb_db;
-            } else if (last_valid_rssi_db_ < 0) {
-                frame.rssi_comb_db = last_valid_rssi_db_;
+                pstate.last_valid_rssi_db = frame.rssi_comb_db;
+            } else if (pstate.last_valid_rssi_db < 0) {
+                frame.rssi_comb_db = pstate.last_valid_rssi_db;
             }
-        } else if (last_valid_rssi_db_ < 0) {
-            // Giữ mức RSSI hợp lệ gần nhất khi driver chưa kịp ghép WMI RxStatus (tránh rơi về 0)
-            frame.rssi_comb_db = last_valid_rssi_db_;
+        } else if (pstate.last_valid_rssi_db < 0) {
+            // Giữ mức RSSI hợp lệ gần nhất theo từng peer khi driver chưa kịp ghép WMI RxStatus
+            frame.rssi_comb_db = pstate.last_valid_rssi_db;
         }
         frame.agc_indices[0] = meta[66];
         frame.agc_indices[1] = meta[67];
         frame.agc_indices[2] = meta[68];
-    } else if (last_valid_rssi_db_ < 0) {
-        frame.rssi_comb_db = last_valid_rssi_db_;
+    } else if (pstate.last_valid_rssi_db < 0) {
+        frame.rssi_comb_db = pstate.last_valid_rssi_db;
     }
 
     for (size_t i = 0; i < 5; ++i)
         frame.amplitude_gain_ratio[i] = cfr_header[44 + i];
-
-    char mac_buf[18]{};
-    std::snprintf(mac_buf, sizeof(mac_buf), "%02x:%02x:%02x:%02x:%02x:%02x",
-                  cfr_header[76], cfr_header[77], cfr_header[78],
-                  cfr_header[79], cfr_header[80], cfr_header[81]);
-    frame.ap_mac = mac_buf;
 
     const size_t raw_tones = payload_size / (frame.num_chains * 4);
     const uint8_t *payload = cfr_header + cfr_header_size;

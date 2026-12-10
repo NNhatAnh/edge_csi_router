@@ -139,10 +139,17 @@
 
                 <div class="cfr-unified-bar" id="cfr-unified-bar">
                     <div class="cfr-unified-group">
+                        <span class="cfr-bw-title">Số luồng TX:</span>
+                        <div class="cfr-bw-chips" id="cfr-capture-mode-chips" role="radiogroup" aria-label="Chế độ số lượng thiết bị">
+                            <button type="button" class="cfr-bw-chip active" data-capture-mode="single" title="Thu &amp; xử lý 1 thiết bị (hỗ trợ 5 GHz &amp; 2.4 GHz)">Thu 1 thiết bị</button>
+                            <button type="button" class="cfr-bw-chip" data-capture-mode="multi" title="Thu &amp; XLTH đồng thời nhiều thiết bị trên 5 GHz (hiện hỗ trợ tối đa 2 TX)">Đa thiết bị (5 GHz · max 2)</button>
+                        </div>
+                    </div>
+                    <div class="cfr-unified-group">
                         <span class="cfr-bw-title">Chế độ thu:</span>
                         <div class="cfr-bw-chips" id="cfr-profile-chips" role="radiogroup" aria-label="Chế độ thu">
                             <button type="button" class="cfr-bw-chip active" data-profile="demo" title="Chạy độc lập trên Router: Doppler Heatmap (10-50ms, đa băng thông)">Demo Router</button>
-                            <button type="button" class="cfr-bw-chip" data-profile="dataset" title="Chuẩn DeFallNet: 1-10ms TIMER_ABSTIME, khóa MAC & 80MHz 3x212, 0 byte lệch khung">Dataset / DeFallNet</button>
+                            <button type="button" class="cfr-bw-chip" data-profile="dataset" title="Chuẩn DeFallNet: 1-10ms TIMER_ABSTIME, khóa MAC &amp; 80MHz 3x212, 0 byte lệch khung">Dataset / DeFallNet</button>
                         </div>
                     </div>
                     <div class="cfr-unified-group">
@@ -153,6 +160,7 @@
                             <button type="button" class="cfr-bw-chip" data-ms="3">3 ms</button>
                             <button type="button" class="cfr-bw-chip" data-ms="5">5 ms</button>
                             <button type="button" class="cfr-bw-chip active" data-ms="10">10 ms</button>
+                            <button type="button" class="cfr-bw-chip" data-ms="20" title="50 Hz/máy · Khuyến nghị cho thu đồng thời 2 thiết bị">20 ms</button>
                             <button type="button" class="cfr-bw-chip" data-ms="50">50 ms</button>
                         </div>
                     </div>
@@ -434,7 +442,60 @@
                 </article>
             </section>
 
-            <!-- Biểu Đồ Tín Hiệu Trực Tiếp (Live Chart) -->
+            <!-- Không gian Giám sát Đa Thiết bị (thay thế vị trí Biểu đồ Phổ Doppler khi ở chế độ Đa thiết bị) -->
+            <section class="multi-tx-workspace" id="multi-tx-workspace" hidden>
+                <!-- 1. Màn hình Tổng hợp Toàn phòng (Room Fusion) -->
+                <article class="panel multi-fusion-panel" id="multi-fusion-panel">
+                    <div class="multi-fusion-header">
+                        <div>
+                            <div class="eyebrow">ROOM FUSION · TỔNG HỢP ĐA LUỒNG</div>
+                            <h2>Tín hiệu Tổng hợp Toàn phòng (<span id="fusion-live-count">0/0 TX Live</span>)</h2>
+                        </div>
+                        <div class="multi-fusion-actions">
+                            <span class="motion-chip" id="fusion-presence-chip">CHỜ DỮ LIỆU</span>
+                            <div class="chart-mode-tabs" role="tablist" aria-label="Kiểu biểu đồ đa thiết bị">
+                                <button type="button" class="chart-mode-btn multi-chart-mode-btn active" data-mode="heatmap">Heatmap Doppler</button>
+                                <button type="button" class="chart-mode-btn multi-chart-mode-btn" data-mode="motion">Đường Doppler (dB)</button>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="fusion-kpi-strip">
+                        <div class="fusion-kpi-item">
+                            <span class="fusion-kpi-lbl">DOPPLER TỔNG HỢP (MAX)</span>
+                            <strong class="fusion-kpi-val" id="fusion-energy-val">0.0 dB</strong>
+                        </div>
+                        <div class="fusion-kpi-item">
+                            <span class="fusion-kpi-lbl">MOTION SCORE (MAX)</span>
+                            <strong class="fusion-kpi-val" id="fusion-motion-val">0.000</strong>
+                        </div>
+                        <div class="fusion-kpi-item">
+                            <span class="fusion-kpi-lbl">LUỒNG NỔI TRỘI NHẤT</span>
+                            <strong class="fusion-kpi-val" id="fusion-dominant-val">—</strong>
+                        </div>
+                        <div class="fusion-kpi-item fusion-kpi-wide">
+                            <span class="fusion-kpi-lbl">PHÂN BỐ NĂNG LƯỢNG TX₁ ↔ TXₙ</span>
+                            <div class="fusion-dom-bar" id="fusion-dom-bar"></div>
+                            <div class="fusion-dom-labels" id="fusion-dom-labels">—</div>
+                        </div>
+                    </div>
+
+                    <div class="multi-chart-wrap multi-chart-wrap-fusion">
+                        <canvas id="fusion-signal-chart" aria-label="Biểu đồ tổng hợp đa TX"></canvas>
+                        <div class="chart-empty" id="fusion-chart-empty">
+                            <span class="empty-pulse"></span>
+                            <strong>Đang chờ tín hiệu từ các TX</strong>
+                            <small>Chọn tối đa 2 thiết bị trên card 5 GHz rồi nhấn Bắt đầu thu CSI</small>
+                        </div>
+                    </div>
+                    <div class="chart-legend" id="fusion-chart-legend"></div>
+                </article>
+
+                <!-- 2. Lưới động n Màn hình Tín hiệu Riêng cho Tx1, Tx2, ..., Txn -->
+                <div class="multi-tx-grid" id="multi-tx-grid"></div>
+            </section>
+
+            <!-- Biểu Đồ Tín Hiệu Trực Tiếp (Live Chart - chế độ Thu 1 thiết bị) -->
             <section class="panel chart-panel" id="chart-panel">
                 <div class="panel-heading">
                     <div>
@@ -495,7 +556,7 @@
         </main>
     </div>
     <script src="/qrcode.min.js"></script>
-    <script src="/script.js?v=2.8.1"></script>
+    <script src="/script.js?v=2.8.2"></script>
 </body>
 
 </html>

@@ -9,6 +9,7 @@
 #include "prober.hpp"
 #include "wave_detector.hpp"
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <deque>
@@ -16,6 +17,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -32,6 +34,8 @@ class WebServer {
     void updateParserStats(const CSIParser::Stats &stats);
     CSIParser::Stats getParserStats() const;
     void resetMotionCalibration();
+    void stopAndResetDeviceContexts();
+    void configureReplayDevices(const std::vector<std::string> &macs);
 
   private:
     struct RawSubscriber {
@@ -39,6 +43,55 @@ class WebServer {
         std::condition_variable cv;
         std::deque<uint8_t> queue;
         bool closed = false;
+    };
+
+    struct DeviceContext {
+        std::string mac_key;
+        std::string mac_upper;
+        std::string ip;
+        std::string iface = "phy00.0-0";
+        std::string hostname;
+
+        std::mutex inbox_mutex;
+        std::condition_variable inbox_cv;
+        std::deque<CSIData> inbox;
+        std::thread worker;
+        bool worker_running = false;
+        bool stop_worker = false;
+
+        MotionDetector motion_detector;
+        WaveDetector wave_detector;
+        DistanceEstimator distance_estimator;
+        LinkStabilityEstimator link_stability_estimator;
+
+        mutable std::mutex state_mutex;
+        CSIData latest_frame;
+        uint64_t sequence = 0;
+        bool has_frame = false;
+        int cached_fallback_rssi = 0;
+        std::chrono::steady_clock::time_point last_rssi_check_time{};
+        double fps_ema = 0.0;
+        uint64_t last_frame_mono_ns = 0;
+        uint64_t valid_frames = 0;
+        uint64_t reassigned_in_frames = 0;
+        std::string last_capture_iface;
+        bool target_profile_synced = false;
+
+        bool has_shared_origin = false;
+        uint64_t shared_tsf_origin_us = 0;
+        uint64_t shared_host_origin_ns = 0;
+        bool has_last_raw_tsf = false;
+        uint64_t last_raw_tsf_us = 0;
+        uint64_t last_mono_tsf_us = 0;
+        uint64_t tsf_offset_us = 0;
+
+        static constexpr size_t kShapeDim = 208;
+        static constexpr size_t kRawShapeHistLen = 36;
+        std::deque<std::array<float, kShapeDim>> raw_shape_hist;
+        uint64_t last_raw_frame_ns = 0;
+        std::array<float, kShapeDim> last_kept_shape{};
+        bool has_last_kept_shape = false;
+        uint64_t last_kept_ns = 0;
     };
 
     int web_port_;
@@ -60,29 +113,37 @@ class WebServer {
     std::mutex raw_subs_mutex_;
     std::vector<std::shared_ptr<RawSubscriber>> raw_subscribers_;
 
-    mutable std::mutex data_mutex_;
-    std::condition_variable data_changed_;
-    MotionDetector motion_detector_;
-    WaveDetector wave_detector_;
-    DistanceEstimator distance_estimator_;
-    LinkStabilityEstimator link_stability_estimator_;
-    CSIData latest_frame_;
+    mutable std::mutex devices_mutex_;
+    std::unordered_map<std::string, std::shared_ptr<DeviceContext>> devices_;
+    std::vector<std::string> device_order_;
+    std::string capture_mode_ = "single";
+    std::string primary_mac_key_;
     CSIParser::Stats parser_stats_{};
-    uint64_t sequence_ = 0;
-    bool has_frame_ = false;
+    bool session_origin_ready_ = false;
+    uint64_t session_tsf_origin_us_ = 0;
+    uint64_t session_host_origin_ns_ = 0;
+    uint64_t reassigned_frames_total_ = 0;
+    DistanceEstimator fallback_distance_estimator_;
 
-    std::string last_target_mac_;
-    std::string last_capture_iface_;
-    std::string cached_target_hostname_;
-    uint32_t profile_lookup_counter_ = 0;
-    int cached_fallback_rssi_ = 0;
-    std::chrono::steady_clock::time_point last_rssi_check_time_{};
+    mutable std::mutex sse_mutex_;
+    std::condition_variable sse_cv_;
+    uint64_t global_sequence_ = 0;
+
+    std::shared_ptr<DeviceContext> getOrCreateDeviceContext(const std::string &mac_raw,
+                                                            const std::string &ip = "",
+                                                            const std::string &iface = "",
+                                                            const std::string &hostname = "");
+    std::shared_ptr<DeviceContext> findDeviceContext(const std::string &mac_raw) const;
+    void startDeviceWorker(const std::shared_ptr<DeviceContext> &ctx);
+    void processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CSIData frame);
+    std::string buildMultiSummaryJson() const;
+    std::string buildAllDopplerJson(bool compact = false, const std::string &client_sig = "") const;
 
     void runWebServer();
     void runIngestServer();
     void handleWebClient(int client_fd);
     void handleIngestClient(int client_fd);
-    void handleEventStream(int client_fd);
+    void handleEventStream(int client_fd, const std::string &raw_target);
     void handleProberApi(int client_fd, const std::string &method,
                          const std::string &path, const std::string &body);
     void handleCfrApi(int client_fd, const std::string &method,
@@ -90,6 +151,7 @@ class WebServer {
     void handleCfrDownload(int client_fd, const std::string &raw_target);
     void handleCfrRawStream(int client_fd, const std::string &raw_target);
     void handleDistanceApi(int client_fd, const std::string &method,
+                           const std::string &raw_target,
                            const std::string &path, const std::string &body);
     void handleV6Api(int client_fd, const std::string &method,
                      const std::string &path, const std::string &body);

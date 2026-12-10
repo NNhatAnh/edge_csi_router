@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 struct CSIChain {
@@ -26,6 +27,7 @@ struct CSIData {
     bool is_partial_bw = false;
     bool has_wmi_rxmeta = false;
     uint16_t amplitude_gain_ratio[5]{};
+    std::string peer_mac;
     std::string ap_mac;
     std::vector<CSIChain> chains;
 
@@ -111,6 +113,7 @@ class CSIParser {
   public:
     struct Policy {
         std::string target_mac;
+        std::vector<std::string> target_macs;
         bool require_target_mac = false;
         bool require_80mhz_3x212 = false;
         bool require_complete_meta = false;
@@ -132,16 +135,19 @@ class CSIParser {
     void reset();
 
   private:
+    struct PeerParserState {
+        int8_t last_valid_rssi_db = 0;
+        bool has_last_tsf = false;
+        uint64_t last_raw_tsf_us = 0;
+        uint64_t last_monotonic_tsf_us = 0;
+        uint64_t tsf_offset_us = 0;
+        uint16_t last_phy_ppdu_id = 0;
+    };
+
     std::vector<uint8_t> pending_;
-    int8_t last_valid_rssi_db_ = 0;
     Policy policy_{};
     Stats stats_{};
-    bool has_last_tsf_ = false;
-    uint64_t last_raw_tsf_us_ = 0;
-    uint64_t last_monotonic_tsf_us_ = 0;
-    uint64_t tsf_offset_us_ = 0;
-    uint16_t last_phy_ppdu_id_ = 0;
-    std::string last_mac_;
+    std::unordered_map<std::string, PeerParserState> peer_states_;
     bool decodeRecord(const uint8_t *record, size_t size, CSIData &frame);
 };
 

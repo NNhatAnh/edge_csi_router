@@ -18,9 +18,9 @@ constexpr double kStepS = 0.25;
 constexpr double kLeftCtx = 0.20;
 constexpr double kLookahead = 0.05;
 constexpr double kUsableMarginS = 0.12;
-constexpr double kMaxGapS = 0.30;
+constexpr double kMaxGapS = 0.45;
 constexpr double kSegmentBreakS = 1.0;
-constexpr size_t kMinPacketsInWin = 45;
+constexpr size_t kMinPacketsInWin = 32;
 constexpr double kGlitchDropDb = 10.0;
 constexpr double kPi = 3.14159265358979323846;
 
@@ -89,12 +89,111 @@ std::vector<double> sosfiltfilt(const std::array<std::array<double, 6>, NSec> &s
     return std::vector<double>(work.begin() + pad, work.begin() + pad + n);
 }
 
-bool isBadAgcFrame(const CSIData &frame) {
-    const uint8_t a0 = frame.agc_indices[0];
-    const uint8_t a1 = frame.agc_indices[1];
-    const uint8_t a2 = frame.agc_indices[2];
-    return (a0 == 0 && a1 == 0 && a2 == 0) ||
-           (a0 == 64 && a1 == 64 && a2 == 64);
+bool hasValidCsiSamples(const CSIData &frame) {
+    if (frame.chains.empty()) return false;
+    const size_t nch = std::min<size_t>(frame.chains.size(), 2);
+    for (size_t c = 0; c < nch; ++c) {
+        const auto &amps = frame.chains[c].amplitudes;
+        if (amps.empty()) return false;
+        float max_amp = 0.0f;
+        for (size_t i = 0; i < amps.size(); i += 8) {
+            if (amps[i] > max_amp) max_amp = amps[i];
+        }
+        if (max_amp <= 1.0f) return false;
+    }
+    return true;
+}
+
+/** Trích xuất vector hình dạng kênh chuẩn hóa trên Block 2-3 (2 chain x 104 tone ngoài DC). */
+bool extractBlock23Shape(const std::array<std::array<float, 212>, 3> &amp, std::array<float, 208> &out) {
+    size_t k = 0;
+    double sq_sum = 0.0;
+    for (int c = 0; c < 2; ++c) {
+        double mean_c = 0.0;
+        std::array<float, 104> tmp{};
+        size_t j = 0;
+        for (int t = 106; t < 212; ++t) {
+            if (t % 53 == 26) continue;
+            const float v = std::log1pf(std::max(0.0f, amp[c][t]));
+            tmp[j++] = v;
+            mean_c += v;
+        }
+        mean_c /= 104.0;
+        for (size_t i = 0; i < 104; ++i) {
+            const float d = tmp[i] - static_cast<float>(mean_c);
+            out[k++] = d;
+            sq_sum += static_cast<double>(d) * static_cast<double>(d);
+        }
+    }
+    if (sq_sum <= 1.0e-8) return false;
+    const float inv = static_cast<float>(1.0 / std::sqrt(sq_sum));
+    for (float &v : out) v *= inv;
+    return true;
+}
+
+float dot208(const std::array<float, 208> &a, const std::array<float, 208> &b) {
+    double s = 0.0;
+    for (size_t i = 0; i < 208; ++i) {
+        s += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    }
+    return static_cast<float>(s);
+}
+
+/** Sandwich Outlier Guard: đánh dấu các xung tráo MAC cô lập 1-2 gói mà vẫn bảo toàn chuyển động thật. */
+void applySandwichOutlierGuard(const std::vector<std::array<float, 208>> &shapes,
+                               const std::vector<uint8_t> &shape_ok,
+                               std::vector<uint8_t> &valid_3x4) {
+    const size_t M = shapes.size();
+    if (M < 3 || shape_ok.size() != M || valid_3x4.size() < M * 12) return;
+
+    constexpr float kNeighborMatchMin = 0.80f;
+    constexpr float kMidDivergeMax = 0.74f;
+    constexpr float kMarginMin = 0.16f;
+
+    std::vector<uint8_t> is_outlier(M, 0);
+
+    // Chặng 1: xung cô lập 1 gói (A - B - A)
+    for (size_t mi = 1; mi + 1 < M; ++mi) {
+        if (!shape_ok[mi - 1] || !shape_ok[mi] || !shape_ok[mi + 1]) continue;
+        if (is_outlier[mi - 1] || is_outlier[mi] || is_outlier[mi + 1]) continue;
+        const float c_lr = dot208(shapes[mi - 1], shapes[mi + 1]);
+        if (c_lr < kNeighborMatchMin) continue;
+        const float c_max = std::max(dot208(shapes[mi - 1], shapes[mi]), dot208(shapes[mi], shapes[mi + 1]));
+        if (c_max < kMidDivergeMax && (c_lr - c_max) >= kMarginMin) {
+            is_outlier[mi] = 1;
+        }
+    }
+
+    // Chặng 2: xung cô lập 2 gói liên tiếp (A - B - B - A)
+    for (size_t mi = 1; mi + 2 < M; ++mi) {
+        if (!shape_ok[mi - 1] || !shape_ok[mi] || !shape_ok[mi + 1] || !shape_ok[mi + 2]) continue;
+        if (is_outlier[mi - 1] || is_outlier[mi] || is_outlier[mi + 1] || is_outlier[mi + 2]) continue;
+        const float c_lr = dot208(shapes[mi - 1], shapes[mi + 2]);
+        if (c_lr < kNeighborMatchMin) continue;
+        const float max_m1 = std::max(dot208(shapes[mi - 1], shapes[mi]), dot208(shapes[mi], shapes[mi + 2]));
+        const float max_m2 = std::max(dot208(shapes[mi - 1], shapes[mi + 1]), dot208(shapes[mi + 1], shapes[mi + 2]));
+        const float worst_mid = std::max(max_m1, max_m2);
+        if (worst_mid < kMidDivergeMax && (c_lr - worst_mid) >= kMarginMin) {
+            is_outlier[mi] = 1;
+            is_outlier[mi + 1] = 1;
+        }
+    }
+
+    size_t valid_ok = 0;
+    size_t masked = 0;
+    for (size_t mi = 0; mi < M; ++mi) {
+        if (shape_ok[mi] && !is_outlier[mi]) ++valid_ok;
+        if (is_outlier[mi]) ++masked;
+    }
+    // Không bao giờ che vượt quá ngưỡng an toàn để tránh làm rỗng nội suy
+    if (masked == 0 || valid_ok < std::max<size_t>(16, M / 3)) return;
+
+    for (size_t mi = 0; mi < M; ++mi) {
+        if (!is_outlier[mi]) continue;
+        for (int g = 0; g < 12; ++g) {
+            valid_3x4[mi * 12 + g] = 0;
+        }
+    }
 }
 
 double medianVal(std::vector<double> v) {
@@ -152,7 +251,17 @@ void MotionDetector::initBasis() {
     basis_ready_ = true;
 }
 
+void MotionDetector::setSharedOrigin(uint64_t tsf_origin_us, uint64_t host_origin_ns) {
+    if (has_shared_origin_) return;
+    has_shared_origin_ = true;
+    shared_tsf_origin_us_ = tsf_origin_us;
+    shared_host_origin_ns_ = host_origin_ns;
+}
+
 void MotionDetector::reset() {
+    has_shared_origin_ = false;
+    shared_tsf_origin_us_ = 0;
+    shared_host_origin_ns_ = 0;
     has_time_origin_ = false;
     tsf_origin_us_ = 0;
     last_tsf_us_ = 0;
@@ -171,6 +280,7 @@ void MotionDetector::reset() {
     flat_pos_in_b23_.fill(0);
 
     trace_cols_.clear();
+    ++doppler_version_;
     macro_enter_cols_ = 0;
     macro_quiet_cols_ = 0;
 
@@ -379,6 +489,18 @@ bool MotionDetector::stepDopplerWindow() {
             valid_3x4[mi * 12 + g] = ((levels[mi * 12 + g] - ref) > -kGlitchDropDb) ? 1 : 0;
         }
     }
+
+    // Sandwich Outlier Guard: lọc xung tráo MAC cô lập 1-2 nhịp để Bước 4.5 nội suy mượt mà
+    std::vector<std::array<float, 208>> shapes(M);
+    std::vector<uint8_t> shape_ok(M, 0);
+    for (size_t mi = 0; mi < M; ++mi) {
+        const bool chain01_b23_valid = valid_3x4[mi * 12 + 2] && valid_3x4[mi * 12 + 3] &&
+                                       valid_3x4[mi * 12 + 6] && valid_3x4[mi * 12 + 7];
+        if (chain01_b23_valid && extractBlock23Shape(sel[mi]->amp, shapes[mi])) {
+            shape_ok[mi] = 1;
+        }
+    }
+    applySandwichOutlierGuard(shapes, shape_ok, valid_3x4);
 
     // Bước 4.3 & 4.4: Tính trung bình AGC theo từng nhóm trên ĐỦ Block 2-3 (312 cột) trước khi trích 42 sóng
     // Cụ thể: 6 nhóm (c in {0,1,2}, b in {2,3}) -> chỉ trừ mu trên đúng các cột của 42 sóng thuộc nhóm đó,
@@ -605,6 +727,7 @@ bool MotionDetector::stepDopplerWindow() {
 
     if (pushed && !trace_cols_.empty()) {
         updateAccelTrace();
+        ++doppler_version_;
         const auto &bk = trace_cols_.back();
         doppler_ready_ = true;
         last_energy_db_ = bk.energy_db;
@@ -745,8 +868,8 @@ void MotionDetector::update(CSIData &frame) {
         return;
     }
 
-    // Lọc bỏ ngay gói khuyết subband & gói AGC lỗi (0,0,0)/(64,64,64)
-    if (frame.is_partial_bw || isBadAgcFrame(frame)) {
+    // Lọc bỏ gói khuyết subband hoặc khung IQ toàn 0 (giữ cả gói AGC 0/64 có CSI hợp lệ)
+    if (frame.is_partial_bw || !hasValidCsiSamples(frame)) {
         syncOutputFlags(frame);
         return;
     }
@@ -763,17 +886,35 @@ void MotionDetector::update(CSIData &frame) {
 
     if (!has_time_origin_) {
         has_time_origin_ = true;
-        tsf_origin_us_ = tsf;
         last_tsf_us_ = tsf;
         last_host_ns_ = host_ns;
-        time_shift_s_ = 0.0;
+        if (has_shared_origin_) {
+            if (shared_tsf_origin_us_ > 0 && tsf >= shared_tsf_origin_us_) {
+                tsf_origin_us_ = shared_tsf_origin_us_;
+                time_shift_s_ = 0.0;
+            } else {
+                tsf_origin_us_ = tsf;
+                time_shift_s_ = (host_ns > shared_host_origin_ns_)
+                                    ? static_cast<double>(host_ns - shared_host_origin_ns_) * 1.0e-9
+                                    : 0.0;
+            }
+        } else {
+            tsf_origin_us_ = tsf;
+            time_shift_s_ = 0.0;
+        }
     } else if (tsf <= last_tsf_us_) {
         if (tsf == last_tsf_us_) {
             syncOutputFlags(frame);
             return;
         }
-        // Xử lý quấn vòng / reset TSF như Bước 2.1
-        time_shift_s_ = std::max(latest_t_s_ + 0.011, latest_t_s_ + 1.01);
+        // Xử lý quấn vòng / reset TSF: bám theo đồng hồ đơn điệu chung của phiên thu
+        double host_t = latest_t_s_ + 0.011;
+        if (has_shared_origin_ && host_ns > shared_host_origin_ns_) {
+            host_t = static_cast<double>(host_ns - shared_host_origin_ns_) * 1.0e-9;
+        } else if (last_host_ns_ > 0 && host_ns > last_host_ns_) {
+            host_t = latest_t_s_ + static_cast<double>(host_ns - last_host_ns_) * 1.0e-9;
+        }
+        time_shift_s_ = std::max(latest_t_s_ + 0.005, host_t);
         tsf_origin_us_ = tsf;
     }
     const double t_sec = time_shift_s_ + static_cast<double>(tsf - tsf_origin_us_) * 1.0e-6;
@@ -826,7 +967,7 @@ void MotionDetector::update(CSIData &frame) {
     syncOutputFlags(frame);
 }
 
-std::string MotionDetector::getDopplerSnapshotJson() const {
+std::string MotionDetector::getDopplerSnapshotJson(bool compact) const {
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(2);
 
@@ -834,6 +975,7 @@ std::string MotionDetector::getDopplerSnapshotJson() const {
     const double cutoff = end_t - 10.0 - 0.15;
 
     std::vector<const DopplerCol *> slice;
+    slice.reserve(trace_cols_.size());
     for (const auto &col : trace_cols_) {
         if (col.t >= cutoff)
             slice.push_back(&col);
@@ -853,6 +995,7 @@ std::string MotionDetector::getDopplerSnapshotJson() const {
         oss << slice[j]->t;
     }
     oss << "],\"doppler_db\":[";
+    oss << std::setprecision(compact ? 1 : 2);
     for (size_t j = 0; j < slice.size(); ++j) {
         if (j) oss << ',';
         oss << '[';
@@ -862,7 +1005,7 @@ std::string MotionDetector::getDopplerSnapshotJson() const {
         }
         oss << ']';
     }
-    oss << "],\"doppler_f90\":[";
+    oss << std::setprecision(2) << "],\"doppler_f90\":[";
     for (size_t j = 0; j < slice.size(); ++j) {
         if (j) oss << ',';
         oss << '[' << slice[j]->t << ',' << safeVal(slice[j]->f90_hz) << ']';
@@ -872,20 +1015,22 @@ std::string MotionDetector::getDopplerSnapshotJson() const {
         if (j) oss << ',';
         oss << '[' << slice[j]->t << ',' << safeVal(slice[j]->energy_db) << ']';
     }
-    oss << "],\"rms_db\":[";
-    for (size_t j = 0; j < slice.size(); ++j) {
-        if (j) oss << ',';
-        oss << std::setprecision(3) << '[' << slice[j]->t << ',' << safeVal(slice[j]->rms_db) << ']';
-    }
-    oss << "],\"velocity_mps\":[";
-    for (size_t j = 0; j < slice.size(); ++j) {
-        if (j) oss << ',';
-        oss << std::setprecision(3) << '[' << slice[j]->t << ',' << safeVal(slice[j]->velocity_mps) << ']';
-    }
-    oss << "],\"accel_mps2\":[";
-    for (size_t j = 0; j < slice.size(); ++j) {
-        if (j) oss << ',';
-        oss << std::setprecision(2) << '[' << slice[j]->t << ',' << safeVal(slice[j]->accel_mps2) << ']';
+    if (!compact) {
+        oss << "],\"rms_db\":[";
+        for (size_t j = 0; j < slice.size(); ++j) {
+            if (j) oss << ',';
+            oss << std::setprecision(3) << '[' << slice[j]->t << ',' << safeVal(slice[j]->rms_db) << ']';
+        }
+        oss << "],\"velocity_mps\":[";
+        for (size_t j = 0; j < slice.size(); ++j) {
+            if (j) oss << ',';
+            oss << std::setprecision(3) << '[' << slice[j]->t << ',' << safeVal(slice[j]->velocity_mps) << ']';
+        }
+        oss << "],\"accel_mps2\":[";
+        for (size_t j = 0; j < slice.size(); ++j) {
+            if (j) oss << ',';
+            oss << std::setprecision(2) << '[' << slice[j]->t << ',' << safeVal(slice[j]->accel_mps2) << ']';
+        }
     }
 
     float pk_f90 = 0.0f, pk_e = 0.0f, pk_v = 0.0f, pk_a = 0.0f, pk_rms = 0.0f;

@@ -13,6 +13,10 @@
 namespace {
 constexpr size_t kIFFTSize = 256;
 constexpr float kPi = 3.14159265358979323846f;
+std::mutex &calFileMutex() {
+    static std::mutex m;
+    return m;
+}
 
 // Đảo bit cho IFFT 256 điểm (8 bits)
 uint8_t bitReverse8(uint8_t x) {
@@ -306,11 +310,15 @@ bool DistanceEstimator::calibrate(const std::string &mac, float actual_distance_
         std::chrono::system_clock::now().time_since_epoch()).count();
 
     {
-        std::lock_guard<std::mutex> lock(cal_mutex_);
-        calibrations_[makeCalKey(use_mac, band_)] = cal;
+        std::lock_guard<std::mutex> flock(calFileMutex());
+        // Đồng bộ lại từ file trước khi lưu để nhiều DeviceContext không ghi đè mất hiệu chuẩn của nhau
+        loadCalibrationsFromFile();
+        {
+            std::lock_guard<std::mutex> lock(cal_mutex_);
+            calibrations_[makeCalKey(use_mac, band_)] = cal;
+        }
+        saveCalibrationsToFile();
     }
-
-    saveCalibrationsToFile();
 
     dynamic_a_1m_ = cal.a_1m;
     is_custom_calibrated_ = true;
@@ -331,16 +339,20 @@ bool DistanceEstimator::calibrate(const std::string &mac, float actual_distance_
 bool DistanceEstimator::resetCalibration(const std::string &mac) {
     std::string use_mac = mac.empty() ? target_mac_ : mac;
     {
-        std::lock_guard<std::mutex> lock(cal_mutex_);
-        if (use_mac.empty()) {
-            calibrations_.clear();
-        } else {
-            calibrations_.erase(makeCalKey(use_mac, WifiBand::Band24GHz));
-            calibrations_.erase(makeCalKey(use_mac, WifiBand::Band5GHz));
-            calibrations_.erase(makeCalKey(use_mac, WifiBand::Band6GHz));
+        std::lock_guard<std::mutex> flock(calFileMutex());
+        loadCalibrationsFromFile();
+        {
+            std::lock_guard<std::mutex> lock(cal_mutex_);
+            if (use_mac.empty()) {
+                calibrations_.clear();
+            } else {
+                calibrations_.erase(makeCalKey(use_mac, WifiBand::Band24GHz));
+                calibrations_.erase(makeCalKey(use_mac, WifiBand::Band5GHz));
+                calibrations_.erase(makeCalKey(use_mac, WifiBand::Band6GHz));
+            }
         }
+        saveCalibrationsToFile();
     }
-    saveCalibrationsToFile();
     applyBandDefaults();
     reset();
     return true;

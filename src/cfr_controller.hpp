@@ -10,10 +10,29 @@
 #include <string>
 #include <vector>
 
+struct CaptureTargetConfig {
+    std::string mac;
+    std::string ip;
+    int bandwidth = 0;
+};
+
+struct CaptureTargetStatus {
+    std::string mac;
+    std::string ip;
+    int bandwidth = 0;
+    bool cfr_enabled = false;
+    bool connected = true;
+    int disconnect_count = 0;
+    std::string sta_cfr_path;
+    std::string error;
+};
+
 struct CaptureConfig {
+    std::string capture_mode = "single"; // "single" | "multi"
     std::string mac;
     std::string iface;
     std::string ip;
+    std::vector<CaptureTargetConfig> targets;
     int period = 10;              // cfr_capture period ms (0 = mọi PPDU khớp)
     int bandwidth = 0;            // 0: 20, 1: 40, 2: 80, 3: 160, 4: 320
     int method = 0;
@@ -28,8 +47,11 @@ struct CaptureConfig {
 
 struct CFRCaptureStatus {
     bool running = false;
+    std::string capture_mode = "single"; // "single" | "multi"
+    size_t max_multi_targets = 2;
     std::string target_mac;
     std::string target_ip;
+    std::vector<CaptureTargetStatus> targets;
     std::string iface;
     std::string phy = "phy00";
     std::string hw = "ath12k_hw2";
@@ -62,6 +84,8 @@ struct CFRCaptureStatus {
 
 class CFRController {
   public:
+    static constexpr size_t kMaxMultiTargets = 2;
+
     CFRController();
     ~CFRController();
 
@@ -102,6 +126,8 @@ class CFRController {
     bool running_ = false;
     std::string target_mac_;
     std::string target_ip_;
+    std::string capture_mode_ = "single";
+    std::vector<CaptureTargetStatus> targets_;
     std::string iface_;
     std::string phy_ = "phy00";
     std::string hw_ = "ath12k_hw2";
@@ -155,6 +181,7 @@ class CFRController {
     void checkTargetConnectionLocked();
     void checkSafetyGuardLocked();
     bool isTargetStationConnectedLocked() const;
+    bool isStationConnectedLocked(const std::string &mac) const;
     bool stopCaptureLocked();
     bool acquireSpoolLockLocked(std::string &err);
     void releaseSpoolLockLocked();

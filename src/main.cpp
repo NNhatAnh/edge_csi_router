@@ -220,6 +220,9 @@ void followDirectRelay(const Options &options, WebServer &server, CFRController 
                 parser.reset();
                 CSIParser::Policy pol;
                 pol.target_mac = cstat.target_mac;
+                for (const auto &t : cstat.targets) {
+                    if (!t.mac.empty()) pol.target_macs.push_back(t.mac);
+                }
                 pol.require_target_mac = cstat.filter_mac;
                 pol.require_80mhz_3x212 = cstat.strict_80mhz;
                 pol.require_complete_meta = (cstat.profile == "dataset");
@@ -304,7 +307,7 @@ int main(int argc, char **argv) {
                 cfr_controller.finalizeSessionMetadata(
                     prober.getStatus(false).toStimulusJson(),
                     server.getParserStats());
-                server.resetMotionCalibration();
+                server.stopAndResetDeviceContexts();
                 prober.setEnabled(false);
                 CFRCaptureStatus cstat = cfr_controller.getStatus();
                 std::cerr << "[Main] Capture stopped: "

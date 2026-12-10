@@ -510,6 +510,9 @@ let currentProberConfig = {
     clients: []
 };
 
+const MAX_MULTI_TARGETS_DEFAULT = 2;
+const TX_PALETTE = ['#00e5ff', '#f97316', '#22c55e', '#ec4899', '#a78bfa', '#eab308'];
+
 let activeView = 'overview';
 let overviewChartMode = 'heatmap'; // 'heatmap' | 'motion'
 let latestFrame = null;
@@ -520,6 +523,16 @@ let frameRate = 0;
 let lastFrameAt = 0;
 let renderRequested = false;
 let lastDomUpdateAt = 0;
+
+let selectedMultiTargets = []; // [{ mac, ip, iface, hostname, bandwidth }]
+let focusedMultiMac = '';
+let multiSummaryData = null;
+let multiDopplerMap = {};
+let multiMotionHistory = {};
+let multiLastRenderKey = '';
+let userModeSwitchAt = 0;
+let lastDopplerSig = '';
+let lastRenderedMultiSig = '';
 
 function scheduleRender() {
     if (!renderRequested) {
@@ -1600,12 +1613,14 @@ async function setView(view) {
     const gestureVPanel = document.getElementById('gesture-v-panel');
 
     const overviewTechPanel = document.getElementById('overview-tech-panel');
+    const multiWorkspace = document.getElementById('multi-tx-workspace');
     if (view === 'gesture_v') {
         if (cfrState.running) {
             await stopCfrCapture(false);
         }
         if (cfrPanel) { cfrPanel.hidden = true; cfrPanel.style.display = 'none'; }
         if (proberPanel) { proberPanel.hidden = true; proberPanel.style.display = 'none'; }
+        if (multiWorkspace) { multiWorkspace.hidden = true; multiWorkspace.style.display = 'none'; }
         if (metricGrid) { metricGrid.hidden = true; metricGrid.style.display = 'none'; }
         if (chartPanel) { chartPanel.hidden = true; chartPanel.style.display = 'none'; }
         if (overviewTechPanel) { overviewTechPanel.hidden = true; overviewTechPanel.style.display = 'none'; }
@@ -1621,6 +1636,7 @@ async function setView(view) {
         if (chartPanel) { chartPanel.hidden = false; chartPanel.style.display = ''; }
         if (overviewTechPanel) { overviewTechPanel.hidden = false; overviewTechPanel.style.display = ''; }
         if (gestureVPanel) { gestureVPanel.hidden = true; gestureVPanel.style.display = 'none'; }
+        syncMultiWorkspaceVisibility();
         updateOverviewChartHeader();
         if (overviewChartMode === 'heatmap' || overviewChartMode === 'motion') {
             pollDopplerHeatmap();
@@ -1670,6 +1686,9 @@ chainSelect.addEventListener('change', scheduleRender);
 calibrateButton.addEventListener('click', requestCalibration);
 
 function getTargetMacForDistance() {
+    if (cfrState && cfrState.capture_mode === 'multi' && focusedMultiMac) {
+        return focusedMultiMac.toUpperCase();
+    }
     let targetMac = cfrState.targetMac || cfrState.target_mac || '';
     if (!targetMac && currentProberConfig && currentProberConfig.clients && currentProberConfig.clients.length > 0) {
         const c5 = currentProberConfig.clients.find(c => c.is_5ghz) || currentProberConfig.clients[0];
@@ -1962,14 +1981,16 @@ function acceptFrame(frame) {
         updateDomMetrics(frame, isNewFrame, now);
     }
 
+    const isMultiView = (cfrState && cfrState.capture_mode === 'multi') && activeView === 'overview';
     const dopplerPolledView = activeView === 'overview' &&
-        (overviewChartMode === 'heatmap' || (overviewChartMode === 'motion' && Boolean(latestDopplerSnapshot?.ready)));
+        (isMultiView || overviewChartMode === 'heatmap' || (overviewChartMode === 'motion' && Boolean(latestDopplerSnapshot?.ready)));
     if (!dopplerPolledView) {
         scheduleRender();
     }
 }
 
 let csiEventSource = null;
+let csiEventSourceMac = '';
 
 function cleanupStream() {
     if (csiEventSource) {
@@ -1977,19 +1998,26 @@ function cleanupStream() {
             csiEventSource.close();
         } catch (_) {}
         csiEventSource = null;
+        csiEventSourceMac = '';
     }
 }
 window.addEventListener('beforeunload', cleanupStream);
 window.addEventListener('pagehide', cleanupStream);
 
-function connectStream() {
+function connectStream(forceReconnect = false) {
     if (!('EventSource' in window)) {
         setStatus('offline', 'Browser does not support EventSource');
         return;
     }
+    const desiredMac = (cfrState.capture_mode === 'multi' && focusedMultiMac) ? focusedMultiMac.toLowerCase() : '';
+    if (!forceReconnect && csiEventSource && csiEventSourceMac === desiredMac && csiEventSource.readyState !== 2) {
+        return;
+    }
     cleanupStream();
-    const source = new EventSource('/events');
+    const url = desiredMac ? `/events?mac=${encodeURIComponent(desiredMac)}` : '/events';
+    const source = new EventSource(url);
     csiEventSource = source;
+    csiEventSourceMac = desiredMac;
     let consecutiveJsonErrors = 0;
     source.addEventListener('csi', event => {
         let frame = null;
@@ -2008,6 +2036,47 @@ function connectStream() {
             acceptFrame(frame);
         } catch (err) {
             console.error('Error rendering CSI frame in UI:', err);
+        }
+    });
+    source.addEventListener('multi_summary', event => {
+        try {
+            const ms = JSON.parse(event.data);
+            if (!ms || !Array.isArray(ms.devices)) return;
+            const justSwitchedSingle = (cfrState.capture_mode === 'single') &&
+                ((performance.now() - userModeSwitchAt) < 4000 || !cfrState.running && ms.capture_mode !== 'multi');
+            if (justSwitchedSingle) {
+                return;
+            }
+            multiSummaryData = ms;
+            const hasLiveMulti = ms.capture_mode === 'multi' && (cfrState.running || ms.devices.some(d => d.live));
+            if (hasLiveMulti && cfrState.capture_mode !== 'multi') {
+                cfrState.capture_mode = 'multi';
+                syncMultiWorkspaceVisibility();
+                renderCfrUI();
+            }
+            const nowMs = performance.now();
+            ms.devices.forEach(d => {
+                const mk = (d.mac_key || d.mac || '').toLowerCase();
+                if (!mk) return;
+                if (!multiMotionHistory[mk]) multiMotionHistory[mk] = [];
+                if (d.has_data) {
+                    multiMotionHistory[mk].push({
+                        time: nowMs,
+                        db: Number(d.doppler_energy_db) || 0,
+                        score: Number(d.motion_score) || 0
+                    });
+                    if (multiMotionHistory[mk].length > 160) multiMotionHistory[mk].shift();
+                }
+            });
+            if (!focusedMultiMac && ms.devices.length > 0) {
+                focusedMultiMac = ms.devices[0].mac || '';
+            }
+            updateMultiTxWorkspaceDOM(ms);
+            if (overviewChartMode !== 'heatmap') {
+                scheduleRender();
+            }
+        } catch (err) {
+            console.warn('Error parsing multi_summary SSE:', err);
         }
     });
     source.onopen = () => {
@@ -2031,7 +2100,7 @@ function resizeCanvas() {
     scheduleRender();
 }
 
-const DOPPLER_COLOR_LUT = (() => {
+const DOPPLER_RGB_LUT = (() => {
     const stops = [
         [0.00, [13, 22, 34]],
         [0.22, [20, 48, 88]],
@@ -2040,31 +2109,40 @@ const DOPPLER_COLOR_LUT = (() => {
         [0.86, [249, 115, 22]],
         [1.00, [239, 68, 68]]
     ];
-    const lut = new Array(256);
+    const rArr = new Uint8Array(256);
+    const gArr = new Uint8Array(256);
+    const bArr = new Uint8Array(256);
+    const cssArr = new Array(256);
     for (let k = 0; k < 256; k++) {
         const t = k / 255;
-        let col = 'rgb(239,68,68)';
+        let rr = 239, gg = 68, bb = 68;
         for (let i = 0; i < stops.length - 1; i++) {
             const [t0, c0] = stops[i];
             const [t1, c1] = stops[i + 1];
             if (t <= t1) {
                 const f = (t - t0) / Math.max(1e-6, t1 - t0);
-                const r = Math.round(c0[0] + f * (c1[0] - c0[0]));
-                const g = Math.round(c0[1] + f * (c1[1] - c0[1]));
-                const b = Math.round(c0[2] + f * (c1[2] - c0[2]));
-                col = `rgb(${r},${g},${b})`;
+                rr = Math.round(c0[0] + f * (c1[0] - c0[0]));
+                gg = Math.round(c0[1] + f * (c1[1] - c0[1]));
+                bb = Math.round(c0[2] + f * (c1[2] - c0[2]));
                 break;
             }
         }
-        lut[k] = col;
+        rArr[k] = rr;
+        gArr[k] = gg;
+        bArr[k] = bb;
+        cssArr[k] = `rgb(${rr},${gg},${bb})`;
     }
-    return lut;
+    return { r: rArr, g: gArr, b: bArr, css: cssArr };
 })();
 
 function dopplerColor(dbVal) {
     const idx = Math.max(0, Math.min(255, Math.round((Number(dbVal) || 0) * (255 / 30))));
-    return DOPPLER_COLOR_LUT[idx];
+    return DOPPLER_RGB_LUT.css[idx];
 }
+
+let heatmapOffscreenCanvas = null;
+let heatmapOffscreenCtx = null;
+let heatmapOffscreenImg = null;
 
 function updateDopplerKpiUI(mon) {
     const m = mon?.metrics;
@@ -2082,7 +2160,8 @@ function updateDopplerKpiUI(mon) {
     if (domElements.dkpiRmsPk) domElements.dkpiRmsPk.textContent = `${pkLbl}: ${Number(m.rms_peak_db || 0).toFixed(2)} dB`;
 }
 
-function drawDopplerHeatmap(mon, width, height) {
+function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride = null) {
+    if (!targetCtx) return;
     const ratio = Math.max(1, window.devicePixelRatio || 1);
     const padL = 54 * ratio, padR = 54 * ratio, padT = 14 * ratio, padB = 28 * ratio;
     const plotW = Math.max(40, width - padL - padR), plotH = Math.max(40, height - padT - padB);
@@ -2091,116 +2170,157 @@ function drawDopplerHeatmap(mon, width, height) {
     const x = tv => padL + plotW * (tv - start) / 10;
     const y = f => padT + plotH * (fMax - Math.max(fMin, Math.min(fMax, f))) / (fMax - fMin);
 
-    context.fillStyle = '#0d1622';
-    context.fillRect(padL, padT, plotW, plotH);
+    targetCtx.fillStyle = '#0d1622';
+    targetCtx.fillRect(padL, padT, plotW, plotH);
 
     const times = mon?.doppler_t ?? [], cols = mon?.doppler_db ?? [], freqs = mon?.freqs_hz ?? [];
     if (mon?.ready && times.length && cols.length && freqs.length) {
-        context.save();
-        context.beginPath();
-        context.rect(padL, padT, plotW, plotH);
-        context.clip();
-        const stepW = Math.max(2 * ratio, plotW * 0.085 / 10 + ratio);
-        const cellH = plotH / freqs.length + ratio;
+        targetCtx.save();
+        targetCtx.beginPath();
+        targetCtx.rect(padL, padT, plotW, plotH);
+        targetCtx.clip();
+
+        // Vẽ toàn bộ ma trận heatmap lên offscreen buffer 200xN rồi blit 1 lần bằng drawImage
+        const texW = 200;
+        const texH = freqs.length;
+        if (!heatmapOffscreenCanvas || heatmapOffscreenCanvas.width !== texW || heatmapOffscreenCanvas.height !== texH) {
+            heatmapOffscreenCanvas = document.createElement('canvas');
+            heatmapOffscreenCanvas.width = texW;
+            heatmapOffscreenCanvas.height = texH;
+            heatmapOffscreenCtx = heatmapOffscreenCanvas.getContext('2d');
+            heatmapOffscreenImg = heatmapOffscreenCtx.createImageData(texW, texH);
+        }
+        const px = heatmapOffscreenImg.data;
+        const bgR = 13, bgG = 22, bgB = 34;
+        for (let i = 0; i < px.length; i += 4) {
+            px[i] = bgR; px[i + 1] = bgG; px[i + 2] = bgB; px[i + 3] = 255;
+        }
+        const rLut = DOPPLER_RGB_LUT.r;
+        const gLut = DOPPLER_RGB_LUT.g;
+        const bLut = DOPPLER_RGB_LUT.b;
+        const scale = 255 / 30;
         for (let j = 0; j < times.length; j++) {
             const tj = times[j];
             if (tj < start - 0.15 || tj > end + 0.1) continue;
-            const x0 = x(tj) - stepW * 0.5;
             const col = cols[j];
-            for (let fi = 0; fi < freqs.length; fi++) {
-                context.fillStyle = dopplerColor(col[fi] ?? 0);
-                const y0 = padT + plotH - (fi + 1) * (plotH / freqs.length);
-                context.fillRect(x0, y0, stepW, cellH);
+            if (!col) continue;
+            const xStart = Math.max(0, Math.floor(((tj - 0.0425 - start) / 10) * texW));
+            const xEnd = Math.min(texW, Math.max(xStart + 1, Math.ceil(((tj + 0.0425 - start) / 10) * texW)));
+            for (let fi = 0; fi < texH; fi++) {
+                const rawVal = Number(col[fi]) || 0;
+                const lutIdx = rawVal <= 0 ? 0 : (rawVal >= 30 ? 255 : Math.round(rawVal * scale));
+                const r = rLut[lutIdx], g = gLut[lutIdx], b = bLut[lutIdx];
+                const rowOffset = (texH - 1 - fi) * texW;
+                for (let xp = xStart; xp < xEnd; xp++) {
+                    const p = (rowOffset + xp) * 4;
+                    px[p] = r; px[p + 1] = g; px[p + 2] = b;
+                }
             }
         }
+        heatmapOffscreenCtx.putImageData(heatmapOffscreenImg, 0, 0);
+        const prevSmooth = targetCtx.imageSmoothingEnabled;
+        targetCtx.imageSmoothingEnabled = false;
+        targetCtx.drawImage(heatmapOffscreenCanvas, padL, padT, plotW, plotH);
+        targetCtx.imageSmoothingEnabled = prevSmooth;
+
         const f90Pts = (mon.doppler_f90 ?? []).filter(([, v]) => Number.isFinite(v));
         if (f90Pts.length >= 2) {
-            context.beginPath();
+            targetCtx.beginPath();
             f90Pts.forEach(([pt, pv], idx) => {
                 const px = x(pt);
                 const py = y(Math.max(fMin, pv));
-                if (idx === 0) context.moveTo(px, py);
-                else context.lineTo(px, py);
+                if (idx === 0) targetCtx.moveTo(px, py);
+                else targetCtx.lineTo(px, py);
             });
-            context.strokeStyle = 'rgba(255,255,255,0.92)';
-            context.lineWidth = 2 * ratio;
-            context.setLineDash([5 * ratio, 4 * ratio]);
-            context.stroke();
-            context.setLineDash([]);
+            targetCtx.strokeStyle = 'rgba(255,255,255,0.92)';
+            targetCtx.lineWidth = 2 * ratio;
+            targetCtx.setLineDash([5 * ratio, 4 * ratio]);
+            targetCtx.stroke();
+            targetCtx.setLineDash([]);
         }
-        context.restore();
+        targetCtx.restore();
     } else {
-        const calFrames = Number(latestFrame?.motion_calibration_frames || 0);
-        context.save();
-        context.fillStyle = 'rgba(159, 179, 197, 0.85)';
-        context.font = `${12.5 * ratio}px "DM Mono", monospace`;
-        context.textAlign = 'center';
-        context.textBaseline = 'middle';
-        context.fillText(
+        const calFrames = calFramesOverride !== null
+            ? Number(calFramesOverride || 0)
+            : Number(latestFrame?.motion_calibration_frames || 0);
+        targetCtx.save();
+        targetCtx.fillStyle = 'rgba(159, 179, 197, 0.85)';
+        targetCtx.font = `${12.5 * ratio}px "DM Mono", monospace`;
+        targetCtx.textAlign = 'center';
+        targetCtx.textBaseline = 'middle';
+        targetCtx.fillText(
             currentLang === 'vi'
                 ? `Đang hiệu chuẩn 42 sóng Doppler (${calFrames}/160 mẫu nền)...`
                 : `Calibrating 42-tone Doppler (${calFrames}/160 baseline frames)...`,
             padL + plotW / 2,
             padT + plotH / 2
         );
-        context.restore();
+        targetCtx.restore();
     }
 
     // Lưới tần số 5..45 Hz
-    context.font = `${11 * ratio}px "DM Mono", monospace`;
-    context.textBaseline = 'middle';
+    targetCtx.font = `${11 * ratio}px "DM Mono", monospace`;
+    targetCtx.textBaseline = 'middle';
     for (const fTick of [5, 15, 25, 35, 45]) {
         const gy = y(fTick);
-        context.strokeStyle = 'rgba(255,255,255,0.12)';
-        context.lineWidth = 1 * ratio;
-        context.setLineDash([3 * ratio, 4 * ratio]);
-        context.beginPath();
-        context.moveTo(padL, gy);
-        context.lineTo(padL + plotW, gy);
-        context.stroke();
-        context.setLineDash([]);
-        context.fillStyle = '#9fb3c5';
-        context.textAlign = 'right';
-        context.fillText(`${fTick} Hz`, padL - 6 * ratio, gy);
+        targetCtx.strokeStyle = 'rgba(255,255,255,0.12)';
+        targetCtx.lineWidth = 1 * ratio;
+        targetCtx.setLineDash([3 * ratio, 4 * ratio]);
+        targetCtx.beginPath();
+        targetCtx.moveTo(padL, gy);
+        targetCtx.lineTo(padL + plotW, gy);
+        targetCtx.stroke();
+        targetCtx.setLineDash([]);
+        targetCtx.fillStyle = '#9fb3c5';
+        targetCtx.textAlign = 'right';
+        targetCtx.fillText(`${fTick} Hz`, padL - 6 * ratio, gy);
     }
 
     // Thanh thang màu dB bên phải (0 -> +30 dB theo chuẩn STFT Heatmap)
     const barX = padL + plotW + 10 * ratio;
     const barW = 10 * ratio;
-    const barGrad = context.createLinearGradient(0, padT + plotH, 0, padT);
+    const barGrad = targetCtx.createLinearGradient(0, padT + plotH, 0, padT);
     barGrad.addColorStop(0.00, '#0d1622');
     barGrad.addColorStop(0.22, '#143058');
     barGrad.addColorStop(0.45, '#0e7490');
     barGrad.addColorStop(0.68, '#eab308');
     barGrad.addColorStop(0.86, '#f97316');
     barGrad.addColorStop(1.00, '#ef4444');
-    context.fillStyle = barGrad;
-    context.fillRect(barX, padT, barW, plotH);
-    context.strokeStyle = 'rgba(255,255,255,0.18)';
-    context.lineWidth = 1 * ratio;
-    context.strokeRect(barX, padT, barW, plotH);
+    targetCtx.fillStyle = barGrad;
+    targetCtx.fillRect(barX, padT, barW, plotH);
+    targetCtx.strokeStyle = 'rgba(255,255,255,0.18)';
+    targetCtx.lineWidth = 1 * ratio;
+    targetCtx.strokeRect(barX, padT, barW, plotH);
 
-    context.fillStyle = '#9fb3c5';
-    context.font = `${10 * ratio}px "DM Mono", monospace`;
-    context.textAlign = 'left';
-    context.textBaseline = 'top';
-    context.fillText('+30', barX + barW + 4 * ratio, padT);
-    context.textBaseline = 'middle';
-    context.fillText('+15', barX + barW + 4 * ratio, padT + plotH / 2);
-    context.textBaseline = 'bottom';
-    context.fillText('0 dB', barX + barW + 4 * ratio, padT + plotH);
+    targetCtx.fillStyle = '#9fb3c5';
+    targetCtx.font = `${10 * ratio}px "DM Mono", monospace`;
+    targetCtx.textAlign = 'left';
+    targetCtx.textBaseline = 'top';
+    targetCtx.fillText('+30', barX + barW + 4 * ratio, padT);
+    targetCtx.textBaseline = 'middle';
+    targetCtx.fillText('+15', barX + barW + 4 * ratio, padT + plotH / 2);
+    targetCtx.textBaseline = 'bottom';
+    targetCtx.fillText('0 dB', barX + barW + 4 * ratio, padT + plotH);
 
     // Mốc thời gian 10s
-    context.fillStyle = '#a9b8c7';
-    context.font = `${12 * ratio}px "DM Mono", monospace`;
-    context.textBaseline = 'alphabetic';
-    context.textAlign = 'left';
-    context.fillText(`${start.toFixed(1)} s`, padL, height - 7 * ratio);
-    context.textAlign = 'right';
-    context.fillText(`${end.toFixed(1)} s`, padL + plotW, height - 7 * ratio);
+    targetCtx.fillStyle = '#a9b8c7';
+    targetCtx.font = `${12 * ratio}px "DM Mono", monospace`;
+    targetCtx.textBaseline = 'alphabetic';
+    targetCtx.textAlign = 'left';
+    targetCtx.fillText(`${start.toFixed(1)} s`, padL, height - 7 * ratio);
+    targetCtx.textAlign = 'right';
+    targetCtx.fillText(`${end.toFixed(1)} s`, padL + plotW, height - 7 * ratio);
+}
+
+function drawDopplerHeatmap(mon, width, height) {
+    drawDopplerHeatmapOn(context, mon, width, height, latestFrame?.motion_calibration_frames || 0);
 }
 
 function drawCurrent() {
+    if (cfrState && cfrState.capture_mode === 'multi' && activeView === 'overview') {
+        drawMultiTxCanvases();
+        return;
+    }
     const width = canvas.width;
     const height = canvas.height;
     context.clearRect(0, 0, width, height);
@@ -2291,8 +2411,8 @@ function drawCurrent() {
     }
 }
 
-function drawLineChart(values, color, width, height, label, overlay = false, references = []) {
-    if (!values || values.length === 0) return;
+function drawLineChartOn(targetCtx, values, color, width, height, label, overlay = false, references = [], fixedBounds = null, dashed = false) {
+    if (!targetCtx || !values || values.length === 0) return;
     const ratio = Math.max(1, window.devicePixelRatio || 1);
     const left = 62 * ratio;
     const right = 16 * ratio;
@@ -2301,88 +2421,96 @@ function drawLineChart(values, color, width, height, label, overlay = false, ref
     const plotWidth = width - left - right;
     const plotHeight = height - top - bottom;
 
-    let min = Math.min(...values);
-    let max = Math.max(...values);
-    if (!overlay && references.length) {
-        references.forEach(ref => {
-            if (Number.isFinite(ref.value)) {
-                min = Math.min(min, ref.value);
-                max = Math.max(max, ref.value);
-            }
-        });
+    let min = fixedBounds ? fixedBounds.min : Math.min(...values);
+    let max = fixedBounds ? fixedBounds.max : Math.max(...values);
+    if (!fixedBounds) {
+        if (!overlay && references.length) {
+            references.forEach(ref => {
+                if (Number.isFinite(ref.value)) {
+                    min = Math.min(min, ref.value);
+                    max = Math.max(max, ref.value);
+                }
+            });
+        }
+        if (min === max) {
+            min -= 1;
+            max += 1;
+        }
+        const range = (max - min) * 0.1 || 0.1;
+        min -= range;
+        max += range;
     }
-    if (min === max) {
-        min -= 1;
-        max += 1;
-    }
-    const range = (max - min) * 0.1 || 0.1;
-    min -= range;
-    max += range;
 
     if (!overlay) {
-        context.strokeStyle = 'rgba(129, 150, 181, 0.16)';
-        context.lineWidth = 1 * ratio;
+        targetCtx.strokeStyle = 'rgba(129, 150, 181, 0.16)';
+        targetCtx.lineWidth = 1 * ratio;
         for (let i = 0; i <= 4; ++i) {
             const y = top + (plotHeight * i) / 4;
-            context.beginPath();
-            context.moveTo(left, y);
-            context.lineTo(width - right, y);
-            context.stroke();
+            targetCtx.beginPath();
+            targetCtx.moveTo(left, y);
+            targetCtx.lineTo(width - right, y);
+            targetCtx.stroke();
         }
 
-        // Vẽ các đường ngưỡng tham chiếu (Reference Threshold Lines)
         if (references && references.length) {
             references.forEach(ref => {
                 if (Number.isFinite(ref.value) && ref.value >= min && ref.value <= max) {
                     const y = top + ((max - ref.value) / (max - min)) * plotHeight;
-                    context.save();
-                    context.strokeStyle = ref.color || 'rgba(255, 255, 255, 0.4)';
-                    context.lineWidth = (ref.lineWidth || 1.8) * ratio;
+                    targetCtx.save();
+                    targetCtx.strokeStyle = ref.color || 'rgba(255, 255, 255, 0.4)';
+                    targetCtx.lineWidth = (ref.lineWidth || 1.8) * ratio;
                     if (ref.dashed !== false) {
-                        context.setLineDash([8 * ratio, 6 * ratio]);
+                        targetCtx.setLineDash([8 * ratio, 6 * ratio]);
                     }
-                    context.beginPath();
-                    context.moveTo(left, y);
-                    context.lineTo(width - right, y);
-                    context.stroke();
+                    targetCtx.beginPath();
+                    targetCtx.moveTo(left, y);
+                    targetCtx.lineTo(width - right, y);
+                    targetCtx.stroke();
 
-                    // Nhãn ngưỡng hiển thị trực quan ngay trên đường vẽ
                     if (ref.label) {
-                        context.fillStyle = ref.color || '#fff';
-                        context.font = `bold ${12 * ratio}px "DM Mono", monospace`;
-                        context.textAlign = 'right';
-                        context.textBaseline = 'bottom';
-                        context.fillText(`${ref.label}: ${ref.value.toFixed(4)}`, width - right, y - 3 * ratio);
+                        targetCtx.fillStyle = ref.color || '#fff';
+                        targetCtx.font = `bold ${12 * ratio}px "DM Mono", monospace`;
+                        targetCtx.textAlign = 'right';
+                        targetCtx.textBaseline = 'bottom';
+                        targetCtx.fillText(`${ref.label}: ${ref.value.toFixed(4)}`, width - right, y - 3 * ratio);
                     }
-                    context.restore();
+                    targetCtx.restore();
                 }
             });
         }
     }
 
-    context.save();
-    context.strokeStyle = color;
-    context.lineWidth = 2.4 * ratio;
-    context.shadowColor = color;
-    context.shadowBlur = 6 * ratio;
-    context.beginPath();
+    targetCtx.save();
+    targetCtx.strokeStyle = color;
+    targetCtx.lineWidth = (dashed ? 2.0 : 2.4) * ratio;
+    if (dashed) {
+        targetCtx.setLineDash([6 * ratio, 4 * ratio]);
+    }
+    targetCtx.shadowColor = color;
+    targetCtx.shadowBlur = dashed ? 0 : 6 * ratio;
+    targetCtx.beginPath();
     values.forEach((value, index) => {
+        const clamped = Math.max(min, Math.min(max, Number(value) || 0));
         const x = left + (values.length === 1 ? plotWidth / 2 : (index / (values.length - 1)) * plotWidth);
-        const y = top + ((max - value) / (max - min)) * plotHeight;
-        if (index === 0) context.moveTo(x, y);
-        else context.lineTo(x, y);
+        const y = top + ((max - clamped) / (max - min)) * plotHeight;
+        if (index === 0) targetCtx.moveTo(x, y);
+        else targetCtx.lineTo(x, y);
     });
-    context.stroke();
-    context.restore();
+    targetCtx.stroke();
+    targetCtx.restore();
 
     if (!overlay) {
-        context.fillStyle = '#9cb0c9';
-        context.font = `${12 * ratio}px "DM Mono", monospace`;
-        context.textAlign = 'right';
-        context.textBaseline = 'bottom';
-        context.fillText(max.toPrecision(4), left - 8 * ratio, top + 10 * ratio);
-        context.fillText(min.toPrecision(4), left - 8 * ratio, height - bottom);
+        targetCtx.fillStyle = '#9cb0c9';
+        targetCtx.font = `${12 * ratio}px "DM Mono", monospace`;
+        targetCtx.textAlign = 'right';
+        targetCtx.textBaseline = 'bottom';
+        targetCtx.fillText(max.toPrecision(4), left - 8 * ratio, top + 10 * ratio);
+        targetCtx.fillText(min.toPrecision(4), left - 8 * ratio, height - bottom);
     }
+}
+
+function drawLineChart(values, color, width, height, label, overlay = false, references = []) {
+    drawLineChartOn(context, values, color, width, height, label, overlay, references, null, false);
 }
 
 function setLegend(items) {
@@ -2406,6 +2534,9 @@ function setLegend(items) {
 // ============================================================================
 let cfrState = {
     running: false,
+    capture_mode: 'single', // 'single' | 'multi'
+    max_multi_targets: MAX_MULTI_TARGETS_DEFAULT,
+    targets: [],
     profile: 'demo',
     probe_interval_ms: 10,
     probe_protocol: 'mixed',
@@ -2513,8 +2644,8 @@ function updateAvailableBandwidths(targetClient, targetCard) {
         opt.textContent = bwMap[val] || (val + ' code');
     });
 
-    // 2. Interactive Bandwidth Chips
-    const chips = document.querySelectorAll('.cfr-bw-chip');
+    // 2. Interactive Bandwidth Chips (CHỈ tác động nhóm #cfr-bw-chips, không chạm nút chuyển chế độ/tốc độ!)
+    const chips = document.querySelectorAll('#cfr-bw-chips .cfr-bw-chip');
     chips.forEach(chip => {
         const val = parseInt(chip.dataset.bw, 10);
         const isSupported = supported.includes(val);
@@ -2582,7 +2713,7 @@ function renderCfrUI() {
             cfrElements.bandwidthSelect.value = String(cfrState.bandwidth);
         }
     }
-    document.querySelectorAll('.cfr-bw-chip').forEach(chip => {
+    document.querySelectorAll('#cfr-bw-chips .cfr-bw-chip').forEach(chip => {
         const chipVal = parseInt(chip.dataset.bw, 10);
         const isSelected = (chipVal === cfrState.bandwidth);
         chip.classList.toggle('active', isSelected);
@@ -2614,9 +2745,15 @@ function renderCfrUI() {
 
     // Target display
     if (cfrElements.targetDisplay) {
-        if (cfrState.running && cfrState.target_mac) {
+        if (cfrState.running && cfrState.capture_mode === 'multi' && Array.isArray(cfrState.targets) && cfrState.targets.length > 0) {
+            cfrElements.targetDisplay.textContent = cfrState.targets.map((t, i) => `TX${i + 1}:${t.mac}`).join(' · ');
+        } else if (cfrState.running && cfrState.target_mac) {
             const ipPart = cfrState.target_ip ? ` (${cfrState.target_ip})` : '';
             cfrElements.targetDisplay.textContent = `${cfrState.target_mac}${ipPart}`;
+        } else if (cfrState.capture_mode === 'multi') {
+            cfrElements.targetDisplay.textContent = selectedMultiTargets.length > 0
+                ? selectedMultiTargets.map((t, i) => `TX${i + 1}:${t.hostname || t.mac}`).join(' · ')
+                : `Chưa chọn thiết bị (5 GHz · max ${cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT})`;
         } else {
             if (currentProberConfig.target_ip && currentProberConfig.target_ip !== 'auto') {
                 const matched = Array.isArray(currentProberConfig.clients) ? currentProberConfig.clients.find(c => c.ip === currentProberConfig.target_ip) : null;
@@ -2647,11 +2784,22 @@ function renderCfrUI() {
         cfrElements.uptimeDisplay.textContent = formatUptime(cfrState.uptime_sec);
     }
 
+    document.querySelectorAll('#cfr-capture-mode-chips .cfr-bw-chip').forEach(btn => {
+        btn.classList.remove('unsupported');
+        btn.classList.toggle('active', btn.dataset.captureMode === cfrState.capture_mode);
+        btn.disabled = cfrState.running;
+        btn.title = cfrState.running
+            ? (currentLang === 'vi' ? 'Dừng phiên thu hiện tại trước khi đổi sang Thu 1 / Đa thiết bị' : 'Stop capture before switching Single / Multi mode')
+            : (btn.dataset.captureMode === 'multi' ? 'Thu & XLTH đồng thời nhiều thiết bị trên 5 GHz' : 'Thu & xử lý 1 thiết bị');
+    });
     document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
+        btn.classList.remove('unsupported');
         btn.classList.toggle('active', btn.dataset.profile === cfrState.profile);
         btn.disabled = cfrState.running;
     });
     document.querySelectorAll('#cfr-rate-chips .cfr-bw-chip').forEach(btn => {
+        btn.classList.remove('unsupported');
+        btn.disabled = false;
         const ms = parseInt(btn.dataset.ms, 10);
         btn.classList.toggle('active', ms === Number(cfrState.probe_interval_ms));
     });
@@ -2705,6 +2853,25 @@ async function fetchCfrStatus() {
         const data = await res.json();
         const prevRunning = cfrState.running;
         cfrState.running = Boolean(data.running);
+        if (data.max_multi_targets) cfrState.max_multi_targets = Number(data.max_multi_targets);
+        if (cfrState.running && data.capture_mode) {
+            cfrState.capture_mode = data.capture_mode;
+        }
+        if (Array.isArray(data.targets)) {
+            cfrState.targets = data.targets;
+            if (cfrState.running && cfrState.capture_mode === 'multi' && data.targets.length > 0) {
+                selectedMultiTargets = data.targets.map(t => ({
+                    mac: t.mac,
+                    ip: t.ip || '',
+                    iface: data.iface || 'phy00.0-0',
+                    bandwidth: Number(t.bandwidth) || 0,
+                    hostname: (currentProberConfig.clients || []).find(c => c.mac && c.mac.toUpperCase() === t.mac.toUpperCase())?.hostname || ''
+                }));
+                if (!focusedMultiMac || !selectedMultiTargets.some(s => s.mac.toUpperCase() === focusedMultiMac.toUpperCase())) {
+                    focusedMultiMac = selectedMultiTargets[0].mac;
+                }
+            }
+        }
         if (cfrState.running && data.profile) cfrState.profile = data.profile;
         if (cfrState.running && data.probe_interval_ms) cfrState.probe_interval_ms = Number(data.probe_interval_ms);
         if (cfrState.running && typeof data.record_raw === 'boolean') cfrState.record_raw = data.record_raw;
@@ -2736,6 +2903,7 @@ async function fetchCfrStatus() {
             updateAvailableBandwidths();
         }
 
+        syncMultiWorkspaceVisibility();
         renderCfrUI();
 
         if (prevRunning !== cfrState.running) {
@@ -2744,8 +2912,14 @@ async function fetchCfrStatus() {
                 frameRate = 0;
                 receiveTimes = [];
                 motionHistory = [];
+                multiSummaryData = null;
+                multiDopplerMap = {};
+                multiMotionHistory = {};
                 setStatus('waiting', cfrState.last_error || t('caption_waiting_csi'));
+                updateMultiTxWorkspaceDOM(null);
                 scheduleRender();
+            } else {
+                connectStream(true);
             }
             if (currentProberConfig.cards) {
                 renderCardsTables(currentProberConfig.cards, currentProberConfig.clients, currentProberConfig.target_ip);
@@ -2769,44 +2943,73 @@ async function startCfrCapture(target = null) {
         } catch (_) {}
     }
 
+    const isMultiMode = (cfrState.capture_mode === 'multi' && !target);
     let mac = '';
     let ip = '';
     let iface = '';
+    let targetsPayload = [];
 
-    if (target && target.mac) {
-        mac = target.mac;
-        ip = target.ip || '';
-        iface = target.iface || '';
-    } else if (currentProberConfig.target_ip && currentProberConfig.target_ip !== 'auto') {
-        const matched = Array.isArray(currentProberConfig.clients) ? currentProberConfig.clients.find(c => c.ip === currentProberConfig.target_ip || (c.mac && c.mac.toUpperCase() === currentProberConfig.target_ip.toUpperCase())) : null;
-        if (matched) {
-            mac = matched.mac;
-            ip = matched.ip;
-            iface = matched.iface;
-        } else {
-            ip = currentProberConfig.target_ip;
+    if (isMultiMode) {
+        const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
+        if (!selectedMultiTargets || selectedMultiTargets.length === 0) {
+            if (cfrElements.errorBanner) {
+                cfrElements.errorBanner.textContent = `Vui lòng chọn 1–${maxT} thiết bị trên băng tần 5 GHz ở danh sách bên dưới.`;
+                cfrElements.errorBanner.hidden = false;
+            }
+            if (proberElements.selectionBadge) {
+                proberElements.selectionBadge.classList.add('pulse-warning');
+                setTimeout(() => proberElements.selectionBadge && proberElements.selectionBadge.classList.remove('pulse-warning'), 2500);
+            }
+            const panel = document.getElementById('prober-panel');
+            if (panel) panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            if (cfrElements.startBtn) cfrElements.startBtn.disabled = false;
+            return;
         }
-    } else if (v6State.mac) {
-        mac = v6State.mac;
-        ip = v6State.ip;
-    }
+        const defaultBw = cfrElements.bandwidthSelect ? (parseInt(cfrElements.bandwidthSelect.value, 10) || 2) : 2;
+        targetsPayload = selectedMultiTargets.slice(0, maxT).map(t => ({
+            mac: t.mac,
+            ip: t.ip || '',
+            bandwidth: (t.bandwidth !== undefined && t.bandwidth >= 0) ? t.bandwidth : defaultBw
+        }));
+        mac = targetsPayload[0].mac;
+        ip = targetsPayload[0].ip;
+        iface = selectedMultiTargets[0].iface || 'phy00.0-0';
+        focusedMultiMac = mac;
+    } else {
+        if (target && target.mac) {
+            mac = target.mac;
+            ip = target.ip || '';
+            iface = target.iface || '';
+        } else if (currentProberConfig.target_ip && currentProberConfig.target_ip !== 'auto') {
+            const matched = Array.isArray(currentProberConfig.clients) ? currentProberConfig.clients.find(c => c.ip === currentProberConfig.target_ip || (c.mac && c.mac.toUpperCase() === currentProberConfig.target_ip.toUpperCase())) : null;
+            if (matched) {
+                mac = matched.mac;
+                ip = matched.ip;
+                iface = matched.iface;
+            } else {
+                ip = currentProberConfig.target_ip;
+            }
+        } else if (v6State.mac) {
+            mac = v6State.mac;
+            ip = v6State.ip;
+        }
 
-    // Bắt buộc người dùng phải chọn một thiết bị cụ thể trước khi thu (Không tự ý chọn thiết bị ma hoặc tự động thu)
-    if (!mac) {
-        if (cfrElements.errorBanner) {
-            cfrElements.errorBanner.textContent = t('prompt_select_device');
-            cfrElements.errorBanner.hidden = false;
+        if (!mac) {
+            if (cfrElements.errorBanner) {
+                cfrElements.errorBanner.textContent = t('prompt_select_device');
+                cfrElements.errorBanner.hidden = false;
+            }
+            if (proberElements.selectionBadge) {
+                proberElements.selectionBadge.classList.add('pulse-warning');
+                setTimeout(() => proberElements.selectionBadge && proberElements.selectionBadge.classList.remove('pulse-warning'), 2500);
+            }
+            const panel = document.getElementById('prober-panel');
+            if (panel) {
+                panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }
+            if (cfrElements.startBtn) cfrElements.startBtn.disabled = false;
+            return;
         }
-        if (proberElements.selectionBadge) {
-            proberElements.selectionBadge.classList.add('pulse-warning');
-            setTimeout(() => proberElements.selectionBadge && proberElements.selectionBadge.classList.remove('pulse-warning'), 2500);
-        }
-        const panel = document.getElementById('prober-panel');
-        if (panel) {
-            panel.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        }
-        if (cfrElements.startBtn) cfrElements.startBtn.disabled = false;
-        return;
     }
 
     // Kích hoạt chế độ master capture và đồng bộ sang Model V6
@@ -2823,35 +3026,45 @@ async function startCfrCapture(target = null) {
     }
     const profile = cfrState.profile || 'demo';
     const isDataset = (profile === 'dataset');
-    const cfrPeriod = isDataset ? 0 : 10;
-    const probeIntervalMs = Number(cfrState.probe_interval_ms) || (isDataset ? 3 : 10);
+    const cfrPeriod = isDataset ? 0 : (isMultiMode ? (Number(cfrState.probe_interval_ms) || 20) : 10);
+    const probeIntervalMs = Number(cfrState.probe_interval_ms) || (isDataset ? 3 : (isMultiMode ? 20 : 10));
     const probeProtocol = isDataset ? 'icmp' : 'mixed';
     const recordRaw = Boolean(cfrState.record_raw);
     const autoProbe = true;
 
     try {
+        const reqBody = {
+            action: 'start',
+            capture_mode: isMultiMode ? 'multi' : 'single',
+            profile: profile,
+            mac: mac,
+            ip: ip,
+            iface: iface,
+            bandwidth: bandwidth,
+            period: cfrPeriod,
+            probe_interval_ms: probeIntervalMs,
+            probe_protocol: probeProtocol,
+            record_raw: recordRaw,
+            strict_80mhz: isDataset,
+            filter_mac: isDataset || isMultiMode,
+            auto_probe: autoProbe
+        };
+        if (isMultiMode && targetsPayload.length > 0) {
+            reqBody.targets = targetsPayload;
+        }
         const res = await fetch('/api/cfr', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                action: 'start',
-                profile: profile,
-                mac: mac,
-                ip: ip,
-                iface: iface,
-                bandwidth: bandwidth,
-                period: cfrPeriod,
-                probe_interval_ms: probeIntervalMs,
-                probe_protocol: probeProtocol,
-                record_raw: recordRaw,
-                strict_80mhz: isDataset,
-                filter_mac: isDataset,
-                auto_probe: autoProbe
-            })
+            body: JSON.stringify(reqBody)
         });
         const data = await res.json();
         if (res.ok && data.status === 'ok') {
             cfrState.running = true;
+            cfrState.capture_mode = data.capture_mode || (isMultiMode ? 'multi' : 'single');
+            if (Array.isArray(data.targets)) cfrState.targets = data.targets;
+            multiSummaryData = null;
+            multiDopplerMap = {};
+            multiMotionHistory = {};
             v6State.running = true;
             updateV6UIControls(true);
             captureStartedAt = performance.now();
@@ -2872,7 +3085,9 @@ async function startCfrCapture(target = null) {
             cfrState.bandwidth = Number(data.bandwidth) || bandwidth;
             cfrState.latest_file = data.latest_file || '';
             cfrState.latest_file_size = Number(data.latest_file_size) || 0;
+            syncMultiWorkspaceVisibility();
             renderCfrUI();
+            connectStream(true);
             if (autoProbe) loadProberStatus();
         } else {
             cfrState.last_error = data.error || data.message || 'Lỗi khởi chạy capture';
@@ -2903,6 +3118,10 @@ async function stopCfrCapture(clearMaster = true) {
         const data = await res.json();
         if (res.ok) {
             cfrState.running = false;
+            cfrState.targets = [];
+            multiSummaryData = null;
+            multiDopplerMap = {};
+            multiMotionHistory = {};
             v6State.running = false;
             updateV6UIControls(false);
             renderV({ state: 'READY', stroke_progress: 0, stroke_fraction: 0, score: 0, label: 0 });
@@ -2912,11 +3131,13 @@ async function stopCfrCapture(clearMaster = true) {
             receiveTimes = [];
             motionHistory = [];
             setStatus('waiting', t('caption_waiting_csi'));
+            updateMultiTxWorkspaceDOM(null);
             scheduleRender();
             await fetchCfrStatus();
             renderCfrUI();
             currentProberConfig.enabled = false;
             renderProberUI(currentProberConfig);
+            await loadProberStatus(true);
         }
     } catch (err) {
         console.warn('Failed to stop CFR capture:', err);
@@ -2961,37 +3182,89 @@ function getSignalClass(snrStr, signalStr) {
 function renderProberUI(data, isFullRender = true) {
     if (!data) return;
 
-    // Update selection summary badge
-    const targetIp = (data.target_ip && data.target_ip !== 'auto') ? data.target_ip : '';
-    if (!targetIp) {
+    // Update selection summary badge (với nút × gỡ nhanh từng TX ở multi mode)
+    if (cfrState.capture_mode === 'multi') {
+        const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
         if (proberElements.selectionBadge) {
-            proberElements.selectionBadge.textContent = t('unselected_device');
-            proberElements.selectionBadge.classList.remove('selected');
+            if (selectedMultiTargets.length === 0) {
+                proberElements.selectionBadge.textContent = `Đa thiết bị (5 GHz): Chưa chọn (0/${maxT})`;
+                proberElements.selectionBadge.classList.remove('selected');
+            } else {
+                proberElements.selectionBadge.classList.add('selected');
+                proberElements.selectionBadge.replaceChildren();
+                const prefix = document.createElement('span');
+                prefix.textContent = `Đã chọn ${selectedMultiTargets.length}/${maxT} TX 5 GHz:`;
+                proberElements.selectionBadge.appendChild(prefix);
+                selectedMultiTargets.forEach((t, idx) => {
+                    const pill = document.createElement('span');
+                    pill.className = 'sel-tx-pill';
+                    const lbl = document.createElement('span');
+                    lbl.textContent = `TX${idx + 1}: ${t.hostname || t.mac}`;
+                    pill.appendChild(lbl);
+                    if (!cfrState.running) {
+                        const rmBtn = document.createElement('button');
+                        rmBtn.type = 'button';
+                        rmBtn.className = 'sel-tx-remove';
+                        rmBtn.title = `Bỏ chọn ${t.hostname || t.mac}`;
+                        rmBtn.textContent = '×';
+                        rmBtn.addEventListener('click', ev => {
+                            ev.stopPropagation();
+                            if (cfrState.running) return;
+                            const removeIdx = selectedMultiTargets.findIndex(x => x.mac.toUpperCase() === t.mac.toUpperCase());
+                            if (removeIdx >= 0) {
+                                selectedMultiTargets.splice(removeIdx, 1);
+                                focusedMultiMac = selectedMultiTargets.length > 0 ? selectedMultiTargets[0].mac : '';
+                                currentProberConfig.target_ip = selectedMultiTargets.length > 0
+                                    ? (selectedMultiTargets[0].ip || selectedMultiTargets[0].mac)
+                                    : '';
+                                updateMultiTxWorkspaceDOM(multiSummaryData);
+                                renderProberUI(currentProberConfig, true);
+                                renderCfrUI();
+                                saveProberConfig();
+                            }
+                        });
+                        pill.appendChild(rmBtn);
+                    }
+                    proberElements.selectionBadge.appendChild(pill);
+                });
+            }
         }
     } else {
-        const matchedClient = Array.isArray(data.clients) ? data.clients.find(c => c.ip === targetIp || (c.mac && c.mac.toUpperCase() === targetIp.toUpperCase())) : null;
-        if (proberElements.selectionBadge) {
-            proberElements.selectionBadge.classList.add('selected');
-            if (matchedClient) {
-                const rssiPart = (matchedClient.signal_dbm && matchedClient.signal_dbm !== '—') ? ` · RSSI: ${matchedClient.signal_dbm}` : '';
-                proberElements.selectionBadge.textContent = `${t('selecting_device')}${matchedClient.hostname || matchedClient.ip} (${matchedClient.ip || matchedClient.mac})${rssiPart}`;
-            } else {
-                proberElements.selectionBadge.textContent = `${t('selecting_device')}${targetIp}`;
+        const targetIp = (data.target_ip && data.target_ip !== 'auto') ? data.target_ip : '';
+        if (!targetIp) {
+            if (proberElements.selectionBadge) {
+                proberElements.selectionBadge.textContent = t('unselected_device');
+                proberElements.selectionBadge.classList.remove('selected');
+            }
+        } else {
+            const matchedClient = Array.isArray(data.clients) ? data.clients.find(c => c.ip === targetIp || (c.mac && c.mac.toUpperCase() === targetIp.toUpperCase())) : null;
+            if (proberElements.selectionBadge) {
+                proberElements.selectionBadge.classList.add('selected');
+                if (matchedClient) {
+                    const rssiPart = (matchedClient.signal_dbm && matchedClient.signal_dbm !== '—') ? ` · RSSI: ${matchedClient.signal_dbm}` : '';
+                    proberElements.selectionBadge.textContent = `${t('selecting_device')}${matchedClient.hostname || matchedClient.ip} (${matchedClient.ip || matchedClient.mac})${rssiPart}`;
+                } else {
+                    proberElements.selectionBadge.textContent = `${t('selecting_device')}${targetIp}`;
+                }
             }
         }
     }
 
-    populateGestureDeviceSelect(data.clients, targetIp);
+    const activeSingleIp = (data.target_ip && data.target_ip !== 'auto') ? data.target_ip : '';
+    populateGestureDeviceSelect(data.clients, activeSingleIp);
 
     if (isFullRender) {
-        renderCardsTables(data.cards, data.clients, targetIp);
+        renderCardsTables(data.cards, data.clients, activeSingleIp);
     }
 
     let activeClient = null;
     let activeCard = null;
     if (Array.isArray(data.clients)) {
-        if (targetIp) {
-            activeClient = data.clients.find(c => c.ip === targetIp || (c.mac && c.mac.toUpperCase() === targetIp.toUpperCase()));
+        if (cfrState.capture_mode === 'multi' && selectedMultiTargets.length > 0) {
+            const fmac = focusedMultiMac || selectedMultiTargets[0].mac;
+            activeClient = data.clients.find(c => c.mac && c.mac.toUpperCase() === fmac.toUpperCase()) || data.clients.find(c => c.band === '5GHz');
+        } else if (activeSingleIp) {
+            activeClient = data.clients.find(c => c.ip === activeSingleIp || (c.mac && c.mac.toUpperCase() === activeSingleIp.toUpperCase()));
         }
     }
     if (activeClient && Array.isArray(data.cards)) {
@@ -3128,6 +3401,19 @@ function renderCardsTables(cards, clients, currentTargetIp) {
             right.appendChild(cardRssiBadge);
         }
 
+        const isMultiMode = (cfrState.capture_mode === 'multi');
+        const is5GhzCard = (card.band === '5GHz') || (card.iface && card.iface.includes('.0-'));
+        const isLockedInMulti = isMultiMode && !is5GhzCard;
+        if (isLockedInMulti) {
+            panel.classList.add('card-locked-single');
+        }
+        if (isLockedInMulti) {
+            const lockNote = document.createElement('span');
+            lockNote.className = 'card-multi-note';
+            lockNote.textContent = 'Chỉ dùng ở chế độ Thu 1 thiết bị';
+            right.appendChild(lockNote);
+        }
+
         header.append(left, right);
         panel.appendChild(header);
 
@@ -3167,22 +3453,81 @@ function renderCardsTables(cards, clients, currentTargetIp) {
 
                 const isCapturingThis = cfrState.running && (
                     (cfrState.target_mac && c.mac && cfrState.target_mac.toUpperCase() === c.mac.toUpperCase()) ||
-                    (cfrState.target_ip && c.ip && cfrState.target_ip === c.ip)
+                    (cfrState.target_ip && c.ip && cfrState.target_ip === c.ip) ||
+                    (Array.isArray(cfrState.targets) && cfrState.targets.some(t => t.mac && c.mac && t.mac.toUpperCase() === c.mac.toUpperCase() && t.cfr_enabled !== false))
                 );
 
-                const isSelected = Boolean(currentTargetIp && currentTargetIp !== 'auto' && (currentTargetIp === c.ip || currentTargetIp === c.mac));
+                const multiIdx = isMultiMode
+                    ? selectedMultiTargets.findIndex(t => t.mac && c.mac && t.mac.toUpperCase() === c.mac.toUpperCase())
+                    : -1;
+                const isSelected = isMultiMode
+                    ? (multiIdx >= 0)
+                    : Boolean(currentTargetIp && currentTargetIp !== 'auto' && (currentTargetIp === c.ip || currentTargetIp === c.mac));
 
                 if (isSelected) tr.classList.add('selected-row');
 
-                // 1. Selector input cell (hỗ trợ click để chọn hoặc bỏ chọn về auto)
+                // 1. Selector input cell (radio ở single mode; checkbox đa chọn tối đa MAX_MULTI_TARGETS trên 5GHz ở multi mode)
                 const tdSelect = document.createElement('td');
                 tdSelect.style.textAlign = 'center';
                 const input = document.createElement('input');
-                input.type = 'radio';
-                input.name = 'target-device-radio';
+                input.type = isMultiMode ? 'checkbox' : 'radio';
+                if (!isMultiMode) input.name = 'target-device-radio';
                 input.checked = isSelected;
+                input.disabled = isLockedInMulti || (isMultiMode && cfrState.running);
 
                 const toggleSelection = () => {
+                    if (isLockedInMulti) return;
+                    if (isMultiMode) {
+                        if (cfrState.running || !c.mac) return;
+                        const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
+                        const existIdx = selectedMultiTargets.findIndex(t => t.mac.toUpperCase() === c.mac.toUpperCase());
+                        if (existIdx >= 0) {
+                            selectedMultiTargets.splice(existIdx, 1);
+                            input.checked = false;
+                            tr.classList.remove('selected-row');
+                        } else {
+                            if (selectedMultiTargets.length >= maxT) {
+                                if (cfrElements.errorBanner) {
+                                    cfrElements.errorBanner.textContent = `Chế độ đa thiết bị hiện hỗ trợ chọn tối đa ${maxT} thiết bị trên 5 GHz. Bỏ chọn 1 thiết bị trước khi thêm.`;
+                                    cfrElements.errorBanner.hidden = false;
+                                }
+                                input.checked = false;
+                                return;
+                            }
+                            let maxBw = 2;
+                            if (c.supported_bandwidths && c.supported_bandwidths.length > 0) {
+                                maxBw = c.supported_bandwidths[c.supported_bandwidths.length - 1];
+                            }
+                            selectedMultiTargets.push({
+                                mac: c.mac,
+                                ip: c.ip || '',
+                                iface: c.iface || 'phy00.0-0',
+                                hostname: c.hostname || '',
+                                bandwidth: maxBw
+                            });
+                            input.checked = true;
+                            tr.classList.add('selected-row');
+                            if (cfrElements.errorBanner) cfrElements.errorBanner.hidden = true;
+                        }
+                        if (selectedMultiTargets.length > 0) {
+                            focusedMultiMac = selectedMultiTargets[0].mac;
+                            cfrState.targetMac = selectedMultiTargets[0].mac;
+                            cfrState.targetIp = selectedMultiTargets[0].ip;
+                            currentProberConfig.target_ip = selectedMultiTargets[0].ip || selectedMultiTargets[0].mac;
+                            cfrState.bandwidth = selectedMultiTargets[0].bandwidth;
+                            if (cfrElements.bandwidthSelect) cfrElements.bandwidthSelect.value = String(cfrState.bandwidth);
+                            updateAvailableBandwidths(c, card);
+                        } else {
+                            focusedMultiMac = '';
+                            currentProberConfig.target_ip = '';
+                        }
+                        updateMultiTxWorkspaceDOM(multiSummaryData);
+                        renderProberUI(currentProberConfig, false);
+                        renderCfrUI();
+                        saveProberConfig();
+                        return;
+                    }
+
                     if (!clientTarget) return;
                     if (currentProberConfig.target_ip === clientTarget) {
                         // Đang chọn -> BỎ CHỌN (về trạng thái chưa chọn thiết bị nào)
@@ -3215,7 +3560,6 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                             cfrElements.bandwidthSelect.value = String(maxBw);
                         }
 
-
                         updateAvailableBandwidths(c, card);
 
                         // Tắt banner lỗi nếu trước đó đang cảnh báo nhắc chọn thiết bị
@@ -3244,12 +3588,16 @@ function renderCardsTables(cards, clients, currentTargetIp) {
 
                 tdSelect.appendChild(input);
 
-                // 2. Device Name cell (hiển thị tag CSI Live nếu đang thu)
+                // 2. Device Name cell (hiển thị tag TX# và CSI Live nếu đang thu)
                 const tdDevice = document.createElement('td');
                 let capturingBadge = '';
+                if (isMultiMode && multiIdx >= 0) {
+                    const col = TX_PALETTE[multiIdx % TX_PALETTE.length];
+                    capturingBadge += `<span class="multi-tx-index" style="background:${col};margin-left:6px;">TX${multiIdx + 1}</span>`;
+                }
                 if (isCapturingThis) {
                     tr.classList.add('capturing-row');
-                    capturingBadge = `<span class="capturing-badge-inline"><span class="pulse-dot"></span>${t('badge_capturing')}</span>`;
+                    capturingBadge += `<span class="capturing-badge-inline"><span class="pulse-dot"></span>${t('badge_capturing')}</span>`;
                 }
                 tdDevice.innerHTML = `<span class="device-name-cell"><span class="device-name-text">${escapeHtml(c.hostname || 'Device')}</span>${capturingBadge}</span>`;
 
@@ -3344,6 +3692,56 @@ function computeClientsSignature(cards, clients) {
     return `${cardSig}##${cSig}`;
 }
 
+function pruneDisconnectedTargets(data) {
+    if (cfrState.running || !data || !Array.isArray(data.cards) || data.cards.length === 0) {
+        return false;
+    }
+    const clients = Array.isArray(data.clients) ? data.clients : [];
+    let changed = false;
+
+    if (selectedMultiTargets.length > 0) {
+        const kept = [];
+        selectedMultiTargets.forEach(t => {
+            const live = clients.find(c => c.mac && t.mac && c.mac.toUpperCase() === t.mac.toUpperCase());
+            if (live) {
+                kept.push({
+                    mac: live.mac,
+                    ip: live.ip || t.ip || '',
+                    iface: live.iface || t.iface || 'phy00.0-0',
+                    hostname: live.hostname || t.hostname || '',
+                    bandwidth: t.bandwidth
+                });
+            } else {
+                changed = true;
+            }
+        });
+        if (changed) {
+            selectedMultiTargets = kept;
+            focusedMultiMac = selectedMultiTargets.length > 0 ? selectedMultiTargets[0].mac : '';
+        }
+    }
+
+    const curSingle = data.target_ip || currentProberConfig?.target_ip || '';
+    if (curSingle && curSingle !== 'auto') {
+        const stillOnline = clients.some(c =>
+            c.ip === curSingle || (c.mac && c.mac.toUpperCase() === curSingle.toUpperCase())
+        );
+        if (!stillOnline) {
+            if (cfrState.capture_mode === 'multi' && selectedMultiTargets.length > 0) {
+                data.target_ip = selectedMultiTargets[0].ip || selectedMultiTargets[0].mac;
+            } else {
+                data.target_ip = '';
+                if (cfrState.target_mac) cfrState.target_mac = '';
+                if (cfrState.targetMac) cfrState.targetMac = '';
+                if (cfrState.target_ip) cfrState.target_ip = '';
+                if (cfrState.targetIp) cfrState.targetIp = '';
+            }
+            changed = true;
+        }
+    }
+    return changed;
+}
+
 async function loadProberStatus(forceScan = false) {
     if (forceScan && isScanningNetwork) return;
     if (forceScan) {
@@ -3358,14 +3756,28 @@ async function loadProberStatus(forceScan = false) {
         const res = await fetch(url);
         if (!res.ok) return;
         const data = await res.json();
+        const pruned = pruneDisconnectedTargets(data);
         currentProberConfig = data;
+        // Đồng bộ lại hostname mới nhất cho multiSummaryData nếu danh sách clients đã cập nhật
+        if (multiSummaryData && Array.isArray(multiSummaryData.devices) && Array.isArray(data.clients)) {
+            multiSummaryData.devices.forEach(d => {
+                const live = data.clients.find(c => c.mac && d.mac && c.mac.toUpperCase() === d.mac.toUpperCase());
+                if (live && live.hostname) d.hostname = live.hostname;
+            });
+            updateMultiTxWorkspaceDOM(multiSummaryData);
+        }
         const newSig = computeClientsSignature(data.cards, data.clients);
-        const shouldFullRender = forceScan || !proberTableRenderedOnce || (newSig !== lastRenderedClientsSig);
+        const shouldFullRender = forceScan || pruned || !proberTableRenderedOnce || (newSig !== lastRenderedClientsSig);
         if (shouldFullRender) {
             lastRenderedClientsSig = newSig;
             proberTableRenderedOnce = true;
         }
         renderProberUI(data, shouldFullRender);
+        if (pruned) {
+            updateMultiTxWorkspaceDOM(multiSummaryData);
+            renderCfrUI();
+            saveProberConfig();
+        }
     } catch (e) {
         console.warn('Cannot load prober status', e);
     } finally {
@@ -3381,15 +3793,24 @@ async function loadProberStatus(forceScan = false) {
 
 async function saveProberConfig() {
     try {
-        const target_ip = currentProberConfig.target_ip || 'auto';
-        const target_ips = (target_ip && target_ip !== 'auto') ? [target_ip] : [];
-        const interval_ms = 10;
+        const isMultiMode = (cfrState.capture_mode === 'multi');
+        const target_ips = isMultiMode
+            ? selectedMultiTargets.map(t => t.ip || t.mac).filter(Boolean)
+            : ((currentProberConfig.target_ip && currentProberConfig.target_ip !== 'auto') ? [currentProberConfig.target_ip] : []);
+        const target_ip = target_ips[0] || 'auto';
+        const interval_ms = Number(cfrState.probe_interval_ms) || (isMultiMode ? 20 : 10);
         const enabled = cfrState.running;
 
         const res = await fetch('/api/prober', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ enabled, mode: 'single', target_ip, target_ips, interval_ms })
+            body: JSON.stringify({
+                enabled,
+                mode: isMultiMode ? 'multi' : 'single',
+                target_ip,
+                target_ips,
+                interval_ms
+            })
         });
         if (res.ok) {
             const data = await res.json();
@@ -3446,6 +3867,68 @@ if (cfrElements.recordRawChk) {
         renderCfrUI();
     });
 }
+document.querySelectorAll('#cfr-capture-mode-chips .cfr-bw-chip').forEach(btn => {
+    btn.addEventListener('click', () => {
+        if (cfrState.running) return;
+        const nextMode = (btn.dataset.captureMode === 'multi') ? 'multi' : 'single';
+        if (cfrState.capture_mode === nextMode) return;
+        cfrState.capture_mode = nextMode;
+        userModeSwitchAt = performance.now();
+
+        if (currentProberConfig && Array.isArray(currentProberConfig.clients)) {
+            pruneDisconnectedTargets(currentProberConfig);
+        }
+
+        if (nextMode === 'multi') {
+            if (cfrState.profile === 'demo' && Number(cfrState.probe_interval_ms) === 10) {
+                cfrState.probe_interval_ms = 20;
+            }
+            // Giữ lại thiết bị 5 GHz đang chọn trước đó (nếu còn online) làm TX1
+            if (selectedMultiTargets.length === 0 && currentProberConfig && Array.isArray(currentProberConfig.clients) && currentProberConfig.target_ip) {
+                const matched = currentProberConfig.clients.find(c =>
+                    (c.ip === currentProberConfig.target_ip || (c.mac && c.mac.toUpperCase() === currentProberConfig.target_ip.toUpperCase())) &&
+                    ((c.band === '5GHz') || (c.iface && c.iface.includes('.0-')))
+                );
+                if (matched) {
+                    const maxBw = (matched.supported_bandwidths && matched.supported_bandwidths.length)
+                        ? matched.supported_bandwidths[matched.supported_bandwidths.length - 1] : 2;
+                    selectedMultiTargets = [{
+                        mac: matched.mac,
+                        ip: matched.ip || '',
+                        iface: matched.iface || 'phy00.0-0',
+                        hostname: matched.hostname || '',
+                        bandwidth: maxBw
+                    }];
+                    focusedMultiMac = matched.mac;
+                }
+            }
+        } else {
+            if (cfrState.profile === 'demo' && Number(cfrState.probe_interval_ms) === 20) {
+                cfrState.probe_interval_ms = 10;
+            }
+            multiSummaryData = null;
+            multiDopplerMap = {};
+            multiMotionHistory = {};
+            multiLastRenderKey = '';
+            focusedMultiMac = '';
+            if (selectedMultiTargets.length > 0 && currentProberConfig) {
+                currentProberConfig.target_ip = selectedMultiTargets[0].ip || selectedMultiTargets[0].mac;
+                cfrState.targetMac = selectedMultiTargets[0].mac;
+                cfrState.targetIp = selectedMultiTargets[0].ip || '';
+            }
+        }
+
+        syncMultiWorkspaceVisibility();
+        updateMultiTxWorkspaceDOM(multiSummaryData);
+        renderCfrUI();
+        if (currentProberConfig.cards) {
+            renderProberUI(currentProberConfig, true);
+        }
+        connectStream(true);
+        pollDopplerHeatmap();
+        saveProberConfig();
+    });
+});
 document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
     btn.addEventListener('click', () => {
         if (cfrState.running) return;
@@ -3460,7 +3943,7 @@ document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
                 cfrElements.bandwidthSelect.dispatchEvent(new Event('change'));
             }
         } else {
-            cfrState.probe_interval_ms = 10;
+            cfrState.probe_interval_ms = (cfrState.capture_mode === 'multi') ? 20 : 10;
             cfrState.probe_protocol = 'mixed';
             cfrState.record_raw = false;
         }
@@ -3473,10 +3956,11 @@ document.querySelectorAll('#cfr-rate-chips .cfr-bw-chip').forEach(btn => {
         cfrState.probe_interval_ms = ms;
         renderCfrUI();
         if (cfrState.running) {
+            const effPeriod = (cfrState.profile === 'dataset') ? 0 : (cfrState.capture_mode === 'multi' ? ms : 10);
             fetch('/api/cfr', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ action: 'update_period', period: cfrState.profile === 'dataset' ? 0 : 10, probe_interval_ms: ms })
+                body: JSON.stringify({ action: 'update_period', period: effPeriod, probe_interval_ms: ms })
             }).catch(() => {});
         }
     });
@@ -3489,14 +3973,14 @@ if (cfrElements.bandwidthSelect) {
         if (cfrElements.bandwidthDisplay) {
             cfrElements.bandwidthDisplay.textContent = bwMap[val] || '20 MHz';
         }
-        document.querySelectorAll('.cfr-bw-chip').forEach(chip => {
+        document.querySelectorAll('#cfr-bw-chips .cfr-bw-chip').forEach(chip => {
             const chipVal = parseInt(chip.dataset.bw, 10);
             chip.classList.toggle('active', chipVal === val);
         });
     });
 }
 
-document.querySelectorAll('.cfr-bw-chip').forEach(chip => {
+document.querySelectorAll('#cfr-bw-chips .cfr-bw-chip').forEach(chip => {
     chip.addEventListener('click', () => {
         if (cfrState.running || chip.disabled || chip.classList.contains('unsupported')) return;
         const val = parseInt(chip.dataset.bw, 10);
@@ -3540,17 +4024,24 @@ window.setInterval(() => {
     if (cfrState.running && !latestFrame && captureStartedAt && (performance.now() - captureStartedAt > 2000) && autoWakeAttempts < 2) {
         autoWakeAttempts++;
         console.log('[CSI] Auto-wake triggering extra probe burst for sleeping station...');
-        fetch('/api/cfr', {
+        const isMulti = (cfrState.capture_mode === 'multi' && selectedMultiTargets.length > 0);
+        const bodyPayload = isMulti
+            ? {
+                enabled: true,
+                mode: 'multi',
+                target_ips: selectedMultiTargets.map(t => t.ip || t.mac).filter(Boolean),
+                interval_ms: Number(cfrState.probe_interval_ms) || 20
+              }
+            : {
+                enabled: true,
+                mode: 'single',
+                target_ip: cfrState.target_ip || cfrState.target_mac || 'auto',
+                interval_ms: Number(cfrState.probe_interval_ms) || 10
+              };
+        fetch('/api/prober', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                action: 'start',
-                mac: cfrState.target_mac || 'auto',
-                ip: cfrState.target_ip || '',
-                iface: cfrState.iface || '',
-                bandwidth: cfrState.bandwidth || 0,
-                auto_probe: true
-            })
+            body: JSON.stringify(bodyPayload)
         }).catch(() => {});
     }
 }, 1000);
@@ -3637,19 +4128,540 @@ function updateOverviewChartHeader() {
     }
 }
 
+// ============================================================================
+// Multi-TX Workspace (1 Màn hình Tổng hợp + Lưới động Tx1..Txn)
+// ============================================================================
+function syncMultiWorkspaceVisibility() {
+    const ws = document.getElementById('multi-tx-workspace');
+    const chartPanel = document.getElementById('chart-panel');
+    const showMulti = (activeView === 'overview' && cfrState.capture_mode === 'multi');
+    if (ws) {
+        ws.hidden = !showMulti;
+        ws.style.display = showMulti ? 'flex' : 'none';
+    }
+    if (chartPanel && activeView === 'overview') {
+        chartPanel.hidden = showMulti;
+        chartPanel.style.display = showMulti ? 'none' : '';
+    }
+}
+
+function resolveTxHostname(d, fallbackIdx) {
+    if (d && d.hostname) return d.hostname;
+    const macU = (d?.mac || '').toUpperCase();
+    const matched = (macU && currentProberConfig && Array.isArray(currentProberConfig.clients))
+        ? currentProberConfig.clients.find(c => c.mac && c.mac.toUpperCase() === macU)
+        : null;
+    if (matched && matched.hostname) return matched.hostname;
+    return d?.mac || `Thiết bị ${fallbackIdx + 1}`;
+}
+
+function getMultiTxListSnapshot(msData) {
+    if (msData && Array.isArray(msData.devices) && msData.devices.length > 0) {
+        return msData.devices;
+    }
+    return selectedMultiTargets.map((t, idx) => ({
+        tx_index: idx + 1,
+        mac: t.mac,
+        mac_key: (t.mac || '').toLowerCase(),
+        ip: t.ip || '',
+        hostname: t.hostname || '',
+        live: false,
+        has_data: false,
+        fps: 0,
+        probe_sent: 0,
+        probe_replies: 0,
+        probe_rtt_ms: 0,
+        motion_calibrated: false,
+        motion_calibration_frames: 0,
+        presence_status: 'calibrating',
+        macro_activity: 'none',
+        motion_score: 0,
+        doppler_energy_db: 0,
+        doppler_hz: 0,
+        doppler_velocity_mps: 0,
+        wave_detected: false,
+        wave_confidence: 0,
+        estimated_distance_m: 0,
+        distance_zone: 'unknown',
+        link_stability_score: 0,
+        link_status_text: 'calibrating',
+        rssi_comb_db: 0
+    }));
+}
+
+function formatMultiPresenceBadge(d) {
+    if (d.wave_detected || d.macro_activity === 'waving') {
+        return { text: currentLang === 'vi' ? 'VẪY TAY' : 'WAVING', cls: 'motion-chip chip-waving' };
+    }
+    if (d.presence_status === 'human_moving') {
+        return { text: currentLang === 'vi' ? 'CÓ DI CHUYỂN' : 'MOVING', cls: 'motion-chip chip-moving' };
+    }
+    if (d.motion_calibrated) {
+        return { text: currentLang === 'vi' ? 'TĨNH LẶNG' : 'EMPTY', cls: 'motion-chip chip-idle' };
+    }
+    return {
+        text: currentLang === 'vi'
+            ? `HIỆU CHUẨN (${Math.min(40, d.motion_calibration_frames || 0)}/40)`
+            : `CAL (${Math.min(40, d.motion_calibration_frames || 0)}/40)`,
+        cls: 'motion-chip'
+    };
+}
+
+function updateMultiTxWorkspaceDOM(msData) {
+    syncMultiWorkspaceVisibility();
+    const txList = getMultiTxListSnapshot(msData);
+
+    // 1. Update Fusion header & KPI strip
+    const fusion = msData?.fusion;
+    const liveEl = document.getElementById('fusion-live-count');
+    const presEl = document.getElementById('fusion-presence-chip');
+    const enEl = document.getElementById('fusion-energy-val');
+    const moEl = document.getElementById('fusion-motion-val');
+    const domEl = document.getElementById('fusion-dominant-val');
+    const barEl = document.getElementById('fusion-dom-bar');
+    const lblEl = document.getElementById('fusion-dom-labels');
+
+    if (liveEl) {
+        const liveCnt = fusion ? fusion.live_tx_count : 0;
+        const totCnt = fusion ? fusion.total_tx_count : txList.length;
+        liveEl.textContent = `${liveCnt}/${totCnt} TX Live`;
+    }
+    if (presEl) {
+        if (!fusion || txList.length === 0) {
+            presEl.textContent = 'CHỜ DỮ LIỆU';
+            presEl.className = 'motion-chip';
+        } else {
+            const p = formatMultiPresenceBadge({
+                wave_detected: fusion.macro_activity === 'waving',
+                macro_activity: fusion.macro_activity,
+                presence_status: fusion.presence_status,
+                motion_calibrated: fusion.presence_status !== 'calibrating',
+                motion_calibration_frames: 0
+            });
+            presEl.textContent = p.text;
+            presEl.className = p.cls;
+        }
+    }
+    if (enEl) enEl.textContent = `${Number(fusion?.energy_db || 0).toFixed(1)} dB`;
+    if (moEl) moEl.textContent = Number(fusion?.motion_score || 0).toFixed(3);
+    if (domEl) {
+        if (fusion && fusion.dominant_mac && Number(fusion.energy_db || 0) >= 0.25) {
+            const domIdx = txList.findIndex(t => t.mac && t.mac.toUpperCase() === fusion.dominant_mac.toUpperCase());
+            const domItem = domIdx >= 0 ? txList[domIdx] : null;
+            const prefix = domIdx >= 0 ? `TX${domIdx + 1}` : '';
+            const dispName = fusion.dominant_name || (domItem ? resolveTxHostname(domItem, domIdx) : fusion.dominant_mac);
+            domEl.textContent = `${prefix ? prefix + ' · ' : ''}${dispName}`;
+        } else {
+            domEl.textContent = '—';
+        }
+    }
+    if (barEl && lblEl) {
+        const shares = Array.isArray(fusion?.shares) ? fusion.shares : [];
+        if (shares.length === 0) {
+            barEl.replaceChildren();
+            lblEl.textContent = '—';
+        } else {
+            if (barEl.children.length !== shares.length) {
+                barEl.replaceChildren();
+                shares.forEach((s, idx) => {
+                    const seg = document.createElement('div');
+                    seg.className = 'fusion-dom-seg';
+                    seg.style.background = TX_PALETTE[idx % TX_PALETTE.length];
+                    barEl.appendChild(seg);
+                });
+            }
+            shares.forEach((s, idx) => {
+                if (barEl.children[idx]) {
+                    barEl.children[idx].style.width = `${Math.max(0, Math.min(100, Number(s.pct) || 0)).toFixed(1)}%`;
+                }
+            });
+            lblEl.innerHTML = shares.map((s, idx) => {
+                const sMac = (s.mac_key || s.mac || '').toLowerCase();
+                const txIdx = sMac ? txList.findIndex(t => (t.mac_key || t.mac || '').toLowerCase() === sMac) : idx;
+                const useIdx = txIdx >= 0 ? txIdx : idx;
+                const col = TX_PALETTE[useIdx % TX_PALETTE.length];
+                const txItem = txList[useIdx];
+                const txName = txItem ? resolveTxHostname(txItem, useIdx) : '';
+                const label = txName ? `TX${useIdx + 1} (${escapeHtml(txName)})` : `TX${useIdx + 1}`;
+                return `<span style="color:${col}">${label}: ${Number(s.pct || 0).toFixed(0)}%</span>`;
+            }).join('');
+        }
+    }
+
+    // 2. Render dynamic n TX panels in #multi-tx-grid (only rebuild DOM when MAC list changes)
+    const grid = document.getElementById('multi-tx-grid');
+    if (!grid) return;
+
+    const sig = txList.map(t => (t.mac_key || t.mac || '').toLowerCase()).join('|');
+    if (sig !== multiLastRenderKey) {
+        multiLastRenderKey = sig;
+        grid.replaceChildren();
+        txList.forEach((d, idx) => {
+            const mk = (d.mac_key || d.mac || '').toLowerCase();
+            const color = TX_PALETTE[idx % TX_PALETTE.length];
+            const card = document.createElement('article');
+            card.className = 'panel multi-tx-card';
+            card.dataset.macKey = mk;
+            card.innerHTML = `
+                <div class="multi-tx-header">
+                    <div class="multi-tx-title-wrap">
+                        <div class="multi-tx-badge-row">
+                            <span class="multi-tx-index" style="background:${color}">TX ${idx + 1}</span>
+                            <span class="multi-tx-name">${escapeHtml(resolveTxHostname(d, idx))}</span>
+                        </div>
+                        <span class="multi-tx-mac">${escapeHtml(d.mac || '')}${d.ip ? ` · ${escapeHtml(d.ip)}` : ''}</span>
+                    </div>
+                    <div class="multi-tx-meta-right">
+                        <span class="multi-tx-fps" data-role="fps">0.0 FPS</span>
+                        <span class="motion-chip" data-role="presence">CHỜ DỮ LIỆU</span>
+                        <button type="button" class="multi-tx-focus-btn" data-role="focus-btn">Focus</button>
+                    </div>
+                </div>
+                <div class="multi-tx-stats-grid">
+                    <div class="multi-tx-stat">
+                        <span>DOPPLER · f₉₀</span>
+                        <strong data-role="doppler">0.0 dB</strong>
+                        <small data-role="vel">f₉₀: 0.0 Hz · 0.00 m/s</small>
+                    </div>
+                    <div class="multi-tx-stat">
+                        <span>CHUYỂN ĐỘNG / VẪY</span>
+                        <strong data-role="motion">0.000</strong>
+                        <small data-role="wave">Wave: 0%</small>
+                    </div>
+                    <div class="multi-tx-stat">
+                        <span>KHOẢNG CÁCH</span>
+                        <strong data-role="dist">— m</strong>
+                        <small data-role="zone">—</small>
+                    </div>
+                    <div class="multi-tx-stat">
+                        <span>ỔN ĐỊNH · RSSI · PROBE</span>
+                        <strong data-role="stab">— /100</strong>
+                        <small data-role="probe">RSSI: — · Reply: 0</small>
+                    </div>
+                </div>
+                <div class="multi-chart-wrap">
+                    <canvas class="multi-tx-canvas" data-mac-key="${escapeHtml(mk)}" aria-label="Biểu đồ TX ${idx + 1}"></canvas>
+                </div>
+            `;
+            const focusBtn = card.querySelector('[data-role="focus-btn"]');
+            card._refs = {
+                nameEl: card.querySelector('.multi-tx-name'),
+                macEl: card.querySelector('.multi-tx-mac'),
+                focusBtn,
+                fpsEl: card.querySelector('[data-role="fps"]'),
+                presChip: card.querySelector('[data-role="presence"]'),
+                dopEl: card.querySelector('[data-role="doppler"]'),
+                velEl: card.querySelector('[data-role="vel"]'),
+                moEl: card.querySelector('[data-role="motion"]'),
+                wEl: card.querySelector('[data-role="wave"]'),
+                distEl: card.querySelector('[data-role="dist"]'),
+                zoneEl: card.querySelector('[data-role="zone"]'),
+                stabEl: card.querySelector('[data-role="stab"]'),
+                prbEl: card.querySelector('[data-role="probe"]')
+            };
+            if (focusBtn) {
+                focusBtn.addEventListener('click', () => {
+                    focusedMultiMac = d.mac || '';
+                    cfrState.targetMac = focusedMultiMac;
+                    cfrState.targetIp = d.ip || '';
+                    connectStream(true);
+                    pollDopplerHeatmap();
+                    updateMultiTxWorkspaceDOM(multiSummaryData);
+                });
+            }
+            grid.appendChild(card);
+        });
+    }
+
+    // Update live text stats on each TX panel using cached refs
+    const focusLower = (focusedMultiMac || '').toLowerCase();
+    txList.forEach((d, idx) => {
+        const mk = (d.mac_key || d.mac || '').toLowerCase();
+        const card = grid.children[idx];
+        if (!card) return;
+        const r = card._refs || {};
+        const isFocused = (mk === focusLower) || (!focusLower && idx === 0);
+        card.classList.toggle('focused-tx', isFocused);
+        if (r.nameEl) r.nameEl.textContent = resolveTxHostname(d, idx);
+        if (r.macEl) r.macEl.textContent = `${d.mac || ''}${d.ip ? ` · ${d.ip}` : ''}`;
+        if (r.focusBtn) {
+            r.focusBtn.classList.toggle('active', isFocused);
+            r.focusBtn.textContent = isFocused ? 'Đang Focus' : 'Focus';
+        }
+        if (r.fpsEl) {
+            r.fpsEl.textContent = `${Number(d.fps || 0).toFixed(1)} FPS`;
+            r.fpsEl.classList.toggle('live', Boolean(d.live && Number(d.fps) > 0));
+        }
+        if (r.presChip) {
+            const p = formatMultiPresenceBadge(d);
+            r.presChip.textContent = p.text;
+            r.presChip.className = p.cls;
+        }
+        if (r.dopEl) r.dopEl.textContent = `${Number(d.doppler_energy_db || 0).toFixed(1)} dB`;
+        if (r.velEl) r.velEl.textContent = `f₉₀: ${Number(d.doppler_hz || 0).toFixed(1)} Hz · ${Number(d.doppler_velocity_mps || 0).toFixed(2)} m/s`;
+        if (r.moEl) r.moEl.textContent = Number(d.motion_score || 0).toFixed(3);
+        if (r.wEl) r.wEl.textContent = d.wave_detected ? `VẪY (${Math.round((Number(d.wave_confidence) || 0) * 100)}%)` : `Wave: ${Math.round((Number(d.wave_confidence) || 0) * 100)}%`;
+        if (r.distEl) r.distEl.textContent = d.has_data && Number(d.estimated_distance_m) > 0 ? `${Number(d.estimated_distance_m).toFixed(2)} m` : '— m';
+        if (r.zoneEl) {
+            const zm = getDistanceZoneMeta(d.distance_zone || 'unknown');
+            r.zoneEl.textContent = d.has_data ? zm.label : '—';
+        }
+        if (r.stabEl) r.stabEl.textContent = d.has_data ? `${Math.round(Number(d.link_stability_score || 0))}/100` : '— /100';
+        if (r.prbEl) {
+            const rssiTxt = d.rssi_comb_db ? `${d.rssi_comb_db} dBm` : '—';
+            const rttTxt = Number(d.probe_rtt_ms) > 0 ? ` (${Number(d.probe_rtt_ms).toFixed(1)}ms)` : '';
+            r.prbEl.textContent = `RSSI: ${rssiTxt} · Reply: ${d.probe_replies || 0}/${d.probe_sent || 0}${rttTxt}`;
+        }
+    });
+}
+
+function ensureMultiCanvasSized(cv) {
+    if (!cv) return { width: 300, height: 180 };
+    const bounds = cv.getBoundingClientRect();
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const width = Math.max(260, Math.floor((bounds.width || 400) * ratio));
+    const height = Math.max(150, Math.floor((bounds.height || 200) * ratio));
+    if (cv.width !== width || cv.height !== height) {
+        cv.width = width;
+        cv.height = height;
+    }
+    return { width, height };
+}
+
+function buildFusedDopplerSnapshot(txList) {
+    const readyMons = [];
+    txList.forEach(d => {
+        const mk = (d.mac_key || d.mac || '').toLowerCase();
+        const mon = multiDopplerMap[mk];
+        if (mon && mon.ready && Array.isArray(mon.doppler_t) && mon.doppler_t.length && Array.isArray(mon.doppler_db) && Array.isArray(mon.freqs_hz)) {
+            readyMons.push(mon);
+        }
+    });
+    if (readyMons.length === 0) {
+        return { ready: false, end_t: 10, doppler_t: [], doppler_db: [], freqs_hz: [], doppler_f90: [] };
+    }
+    if (readyMons.length === 1) return readyMons[0];
+
+    // Chọn snapshot có end_t mới nhất làm lưới thời gian chuẩn, lấy max từng ô (t, f).
+    // Nếu 1 TX bị trễ end_t > 0.35s so với base, tự căn theo tuổi tương đối (end_t - t) để không mất mép phải!
+    readyMons.sort((a, b) => (b.end_t || 0) - (a.end_t || 0));
+    const base = readyMons[0];
+    const baseEnd = Number(base.end_t) || 0;
+    const times = base.doppler_t;
+    const freqs = base.freqs_hz;
+    const fusedCols = new Array(times.length);
+    const fusedF90 = new Array(times.length);
+
+    for (let j = 0; j < times.length; ++j) {
+        const tj = times[j];
+        const tjAge = baseEnd - tj;
+        const row = new Array(freqs.length).fill(0);
+        let bestSum = -1e9;
+        let bestF90 = 0;
+        for (let m = 0; m < readyMons.length; ++m) {
+            const mon = readyMons[m];
+            const mt = mon.doppler_t;
+            const monEnd = Number(mon.end_t) || baseEnd;
+            const useRelative = Math.abs(monEnd - baseEnd) > 0.35;
+            // Tìm cột gần tj (hoặc cùng tuổi tjAge) nhất trong giới hạn 0.18s
+            let bestIdx = -1;
+            let bestDt = 0.18;
+            for (let k = mt.length - 1; k >= 0; --k) {
+                const dt = useRelative
+                    ? Math.abs((monEnd - mt[k]) - tjAge)
+                    : Math.abs(mt[k] - tj);
+                if (dt < bestDt) {
+                    bestDt = dt;
+                    bestIdx = k;
+                }
+            }
+            if (bestIdx >= 0 && Array.isArray(mon.doppler_db[bestIdx])) {
+                const srcCol = mon.doppler_db[bestIdx];
+                let colMax = -1e9;
+                for (let fi = 0; fi < freqs.length; ++fi) {
+                    const v = Number(srcCol[fi] ?? 0);
+                    if (v > row[fi]) row[fi] = v;
+                    if (v > colMax) colMax = v;
+                }
+                if (colMax > bestSum && Array.isArray(mon.doppler_f90) && mon.doppler_f90[bestIdx]) {
+                    bestSum = colMax;
+                    bestF90 = Number(mon.doppler_f90[bestIdx][1] || 0);
+                }
+            }
+        }
+        fusedCols[j] = row;
+        fusedF90[j] = [tj, bestF90];
+    }
+
+    return {
+        ready: true,
+        end_t: base.end_t,
+        freqs_hz: freqs,
+        doppler_t: times,
+        doppler_db: fusedCols,
+        doppler_f90: fusedF90
+    };
+}
+
+function drawMultiTxCanvases() {
+    const ws = document.getElementById('multi-tx-workspace');
+    if (!ws || ws.hidden) return;
+    const txList = getMultiTxListSnapshot(multiSummaryData);
+    const fusionCanvas = document.getElementById('fusion-signal-chart');
+    const fusionEmpty = document.getElementById('fusion-chart-empty');
+    const fusionLegend = document.getElementById('fusion-chart-legend');
+
+    // Chuẩn bị dãy giá trị Đường Doppler dB và tìm sharedPeakDb chung để giữ CÙNG THANG ĐO
+    let sharedPeakDb = 15.0;
+    const txSeries = txList.map(d => {
+        const mk = (d.mac_key || d.mac || '').toLowerCase();
+        const mon = multiDopplerMap[mk];
+        let vals = [];
+        if (mon && mon.ready && Array.isArray(mon.energy_db) && mon.energy_db.length >= 2) {
+            vals = mon.energy_db.map(pt => Number(pt[1]) || 0);
+        } else if (Array.isArray(multiMotionHistory[mk]) && multiMotionHistory[mk].length > 0) {
+            vals = multiMotionHistory[mk].map(pt => Number(pt.db) || 0);
+        }
+        for (let i = 0; i < vals.length; ++i) {
+            if (vals[i] > sharedPeakDb) sharedPeakDb = vals[i];
+        }
+        return { d, mk, mon, vals };
+    });
+    const sharedBounds = { min: 0, max: Math.ceil(sharedPeakDb * 1.1) };
+
+    // 1. Vẽ Màn hình Tổng hợp (#fusion-signal-chart)
+    if (fusionCanvas) {
+        const { width, height } = ensureMultiCanvasSized(fusionCanvas);
+        const fCtx = fusionCanvas.getContext('2d');
+        fCtx.clearRect(0, 0, width, height);
+
+        const anyData = txList.some(d => d.has_data) || Object.keys(multiDopplerMap).length > 0;
+        if (fusionEmpty) fusionEmpty.hidden = anyData;
+
+        if (overviewChartMode === 'heatmap') {
+            const fusedMon = buildFusedDopplerSnapshot(txList);
+            const avgCal = txList.length > 0 ? Math.max(...txList.map(d => Number(d.motion_calibration_frames || 0))) : 0;
+            drawDopplerHeatmapOn(fCtx, fusedMon, width, height, avgCal);
+            if (fusionLegend) {
+                fusionLegend.replaceChildren();
+                const items = [{ name: 'Fusion STFT (max TX₁..TXₙ · 0..+30 dB)', color: '#f8fafc' }];
+                txList.forEach((d, idx) => {
+                    items.push({
+                        name: `TX${idx + 1} (${d.hostname || d.mac}): ${Number(d.doppler_energy_db || 0).toFixed(1)} dB`,
+                        color: TX_PALETTE[idx % TX_PALETTE.length]
+                    });
+                });
+                items.forEach(item => {
+                    const entry = document.createElement('span');
+                    entry.className = 'legend-item';
+                    entry.innerHTML = `<span class="legend-swatch" style="background:${item.color}"></span><span>${escapeHtml(item.name)}</span>`;
+                    fusionLegend.append(entry);
+                });
+            }
+        } else {
+            // Vẽ chồng tất cả đường TX trên cùng 1 hệ trục + đường Fusion Max
+            const nonEmpty = txSeries.filter(s => s.vals.length > 0);
+            if (nonEmpty.length > 0) {
+                const maxLen = Math.max(...nonEmpty.map(s => s.vals.length));
+                const fusionVals = new Array(maxLen).fill(0);
+                nonEmpty.forEach((s, idx) => {
+                    const padOffset = maxLen - s.vals.length;
+                    for (let i = 0; i < s.vals.length; ++i) {
+                        if (s.vals[i] > fusionVals[i + padOffset]) fusionVals[i + padOffset] = s.vals[i];
+                    }
+                    const color = TX_PALETTE[txList.indexOf(s.d) % TX_PALETTE.length];
+                    drawLineChartOn(fCtx, s.vals, color, width, height, 'Doppler (dB)', idx > 0, [], sharedBounds, false);
+                });
+                drawLineChartOn(fCtx, fusionVals, 'rgba(248, 250, 252, 0.92)', width, height, 'Fusion', true, [], sharedBounds, true);
+            }
+            if (fusionLegend) {
+                fusionLegend.replaceChildren();
+                const items = [{ name: 'Fusion Max (đường nét đứt)', color: '#f8fafc' }];
+                txList.forEach((d, idx) => {
+                    items.push({
+                        name: `TX${idx + 1} (${d.hostname || d.mac}): ${Number(d.doppler_energy_db || 0).toFixed(1)} dB`,
+                        color: TX_PALETTE[idx % TX_PALETTE.length]
+                    });
+                });
+                items.forEach(item => {
+                    const entry = document.createElement('span');
+                    entry.className = 'legend-item';
+                    entry.innerHTML = `<span class="legend-swatch" style="background:${item.color}"></span><span>${escapeHtml(item.name)}</span>`;
+                    fusionLegend.append(entry);
+                });
+            }
+        }
+    }
+
+    // 2. Vẽ từng Màn hình TX1, TX2, ..., Txn với CÙNG THANG ĐO
+    const grid = document.getElementById('multi-tx-grid');
+    if (!grid) return;
+    txSeries.forEach((item, idx) => {
+        const card = grid.children[idx];
+        const cv = card ? card.querySelector('canvas.multi-tx-canvas') : null;
+        if (!cv) return;
+        const { width, height } = ensureMultiCanvasSized(cv);
+        const txCtx = cv.getContext('2d');
+        txCtx.clearRect(0, 0, width, height);
+
+        if (overviewChartMode === 'heatmap') {
+            const mon = item.mon || { ready: false, end_t: 10, doppler_t: [], doppler_db: [], freqs_hz: [] };
+            drawDopplerHeatmapOn(txCtx, mon, width, height, item.d.motion_calibration_frames || 0);
+        } else {
+            const color = TX_PALETTE[idx % TX_PALETTE.length];
+            if (item.vals.length > 0) {
+                drawLineChartOn(txCtx, item.vals, color, width, height, 'Doppler (dB)', false, [], sharedBounds, false);
+            } else {
+                const ratio = Math.max(1, window.devicePixelRatio || 1);
+                txCtx.fillStyle = 'rgba(159, 179, 197, 0.78)';
+                txCtx.font = `${12 * ratio}px "DM Mono", monospace`;
+                txCtx.textAlign = 'center';
+                txCtx.textBaseline = 'middle';
+                txCtx.fillText(`Đang chờ dữ liệu TX ${idx + 1}...`, width / 2, height / 2);
+            }
+        }
+    });
+}
+
 async function pollDopplerHeatmap() {
-    if (activeView !== 'overview' || (overviewChartMode !== 'heatmap' && overviewChartMode !== 'motion')) return;
+    if (document.hidden || activeView !== 'overview' || (overviewChartMode !== 'heatmap' && overviewChartMode !== 'motion')) return;
     if (dopplerFetchInFlight) return;
     dopplerFetchInFlight = true;
     try {
-        const res = await fetch('/api/doppler');
+        const isMulti = (cfrState.capture_mode === 'multi') || (multiSummaryData && Array.isArray(multiSummaryData.devices) && multiSummaryData.devices.length > 1);
+        const base = isMulti ? '/api/doppler?all=1&compact=1' : '/api/doppler?compact=1';
+        const url = lastDopplerSig ? `${base}&sig=${encodeURIComponent(lastDopplerSig)}` : base;
+        const res = await fetch(url);
         if (!res.ok) return;
-        const mon = await res.json();
-        latestDopplerSnapshot = mon;
-        updateDopplerKpiUI(mon);
+        const payload = await res.json();
+        if (payload && payload.unchanged) {
+            if (payload.sig) lastDopplerSig = payload.sig;
+            return;
+        }
+        if (payload && payload.sig) {
+            lastDopplerSig = payload.sig;
+        }
+
+        let mon = payload;
+        if (isMulti && payload && payload.devices && typeof payload.devices === 'object') {
+            multiDopplerMap = payload.devices;
+            const keys = Object.keys(multiDopplerMap);
+            const focusKey = (focusedMultiMac || '').toLowerCase();
+            mon = (focusKey && multiDopplerMap[focusKey]) ? multiDopplerMap[focusKey] : (keys.length ? multiDopplerMap[keys[0]] : null);
+        }
+        if (mon) {
+            latestDopplerSnapshot = mon;
+            if (!isMulti) updateDopplerKpiUI(mon);
+        }
         const endT = Number(mon?.end_t ?? -1);
         const ready = Boolean(mon?.ready);
-        if (endT !== lastRenderedDopplerEndT || ready !== lastRenderedDopplerReady || !ready) {
+        const multiSig = isMulti ? (payload?.sig || Object.keys(multiDopplerMap).map(k => `${k}:${multiDopplerMap[k]?.end_t ?? ''}`).join('|')) : '';
+        if (isMulti) {
+            if (multiSig !== lastRenderedMultiSig || !ready) {
+                lastRenderedMultiSig = multiSig;
+                scheduleRender();
+            }
+        } else if (endT !== lastRenderedDopplerEndT || ready !== lastRenderedDopplerReady || !ready) {
             lastRenderedDopplerEndT = endT;
             lastRenderedDopplerReady = ready;
             scheduleRender();
@@ -3672,14 +4684,18 @@ function initChartModeTabs() {
 
         btnMotion.classList.toggle('active', overviewChartMode === 'motion');
         if (btnHeatmap) btnHeatmap.classList.toggle('active', overviewChartMode === 'heatmap');
+        document.querySelectorAll('.multi-chart-mode-btn').forEach(b => {
+            b.classList.toggle('active', b.dataset.mode === overviewChartMode);
+        });
         if (kpiBar) kpiBar.hidden = (overviewChartMode !== 'heatmap');
 
         updateOverviewChartHeader();
 
         if (overviewChartMode === 'heatmap' || overviewChartMode === 'motion') {
+            lastDopplerSig = '';
             pollDopplerHeatmap();
             if (!dopplerPollTimer) {
-                dopplerPollTimer = setInterval(pollDopplerHeatmap, 250);
+                dopplerPollTimer = setInterval(pollDopplerHeatmap, 300);
             }
         } else if (dopplerPollTimer) {
             clearInterval(dopplerPollTimer);
@@ -3690,6 +4706,9 @@ function initChartModeTabs() {
 
     btnMotion.onclick = () => setChartMode('motion');
     if (btnHeatmap) btnHeatmap.onclick = () => setChartMode('heatmap');
+    document.querySelectorAll('.multi-chart-mode-btn').forEach(b => {
+        b.onclick = () => setChartMode(b.dataset.mode || 'heatmap');
+    });
 
     if (!chartTabsInitialized) {
         chartTabsInitialized = true;

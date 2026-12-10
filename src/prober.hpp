@@ -8,6 +8,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 struct WifiCardInfo {
@@ -37,12 +38,23 @@ struct ClientInfo {
     std::vector<int> supported_bandwidths = {0};
 };
 
+struct TargetProbeStats {
+    std::string ip;
+    std::string mac;
+    uint64_t packets_sent = 0;
+    uint64_t replies = 0;
+    uint64_t timeouts = 0;
+    double actual_hz = 0.0;
+    double avg_rtt_ms = 0.0;
+};
+
 struct ProberStatus {
     bool enabled = false;
-    std::string mode = "single"; // Cố định single mode (đơn mục tiêu)
+    std::string mode = "single"; // "single" | "multi"
     std::string protocol = "mixed"; // "mixed" (ICMP+ARP+UDP) | "icmp"
     std::string target_ip;
     std::vector<std::string> target_ips; // Tương thích ngược JSON
+    std::vector<TargetProbeStats> target_stats;
     int interval_ms = 50;
     std::string interface_name;
     uint64_t packets_sent = 0;
@@ -75,6 +87,9 @@ class ActiveProber {
                    const std::vector<std::string> &target_ips, int interval_ms,
                    const std::string &target_mac_hint = "",
                    const std::string &protocol = "");
+    void setMultiConfig(bool enabled,
+                        const std::vector<std::pair<std::string, std::string>> &ip_mac_targets,
+                        int interval_ms, const std::string &protocol = "");
     void resetStats();
     void triggerBurst(const std::string &ip, const std::string &target_mac_hint = "", int count = 5);
     ProberStatus getStatus(bool scan_network = false);
@@ -92,11 +107,23 @@ class ActiveProber {
     std::vector<ClientInfo> cached_clients_;
     std::chrono::steady_clock::time_point last_scan_time_{};
 
+    void pruneOfflineIdleTargets(const std::vector<WifiCardInfo> &cards,
+                                 const std::vector<ClientInfo> &clients,
+                                 ProberStatus &status);
+
     std::mutex mutex_;
     std::condition_variable cv_;
     bool enabled_ = false;
+    std::string mode_ = "single";
     std::string target_ip_;
     std::string target_mac_hint_;
+    struct TargetEntry {
+        std::string ip;
+        std::string mac_hint;
+        TargetProbeStats stats;
+        uint64_t rate_window_sent = 0;
+    };
+    std::vector<TargetEntry> target_entries_;
     std::atomic<int> warmup_counter_{0};
     int interval_ms_ = 50;
     std::string protocol_ = "mixed"; // "mixed" | "icmp"
@@ -119,6 +146,7 @@ class ActiveProber {
 
     struct PendingPing {
         uint16_t seq = 0;
+        std::string target_ip;
         uint64_t sent_ns = 0;
     };
     std::vector<PendingPing> pending_pings_;

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <cerrno>
+#include <cmath>
 #include <cstring>
 #include <ifaddrs.h>
 #include <net/if.h>
@@ -19,6 +20,63 @@
 
 namespace {
 constexpr size_t kMaximumClientWorkers = 64;
+
+bool extractChannelShape(const CSIData &frame, std::array<float, 208> &out) {
+    if (frame.is_partial_bw || frame.chains.size() < 2 || frame.tonesPerChain() != 212) {
+        return false;
+    }
+    size_t k = 0;
+    double sq_sum = 0.0;
+    for (int c = 0; c < 2; ++c) {
+        const auto &amps = frame.chains[c].amplitudes;
+        if (amps.size() != 212) return false;
+        double mean_c = 0.0;
+        std::array<float, 104> tmp{};
+        size_t j = 0;
+        for (int t = 106; t < 212; ++t) {
+            if (t % 53 == 26) continue;
+            const float v = std::log1pf(std::max(0.0f, amps[t]));
+            tmp[j++] = v;
+            mean_c += v;
+        }
+        mean_c /= 104.0;
+        for (size_t i = 0; i < 104; ++i) {
+            const float d = tmp[i] - static_cast<float>(mean_c);
+            out[k++] = d;
+            sq_sum += static_cast<double>(d) * static_cast<double>(d);
+        }
+    }
+    if (sq_sum <= 1.0e-8) return false;
+    const float inv = static_cast<float>(1.0 / std::sqrt(sq_sum));
+    for (float &v : out) v *= inv;
+    return true;
+}
+
+float dotShape(const std::array<float, 208> &a, const std::array<float, 208> &b) {
+    double s = 0.0;
+    for (size_t i = 0; i < 208; ++i) {
+        s += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+    }
+    return static_cast<float>(s);
+}
+
+void computeShapeQuantiles(const std::array<float, 208> &shape,
+                           const std::deque<std::array<float, 208>> &hist,
+                           float &out_q75, float &out_q70, float &out_med) {
+    if (hist.empty()) {
+        out_q75 = out_q70 = out_med = 0.0f;
+        return;
+    }
+    std::array<float, 64> sims{};
+    const size_t n = std::min(hist.size(), sims.size());
+    for (size_t i = 0; i < n; ++i) {
+        sims[i] = dotShape(shape, hist[i]);
+    }
+    std::sort(sims.begin(), sims.begin() + static_cast<std::ptrdiff_t>(n), std::greater<float>());
+    out_q75 = sims[n / 4];
+    out_q70 = sims[(n * 3) / 10];
+    out_med = sims[n / 2];
+}
 
 bool isSocketClosed(int fd) {
     if (fd < 0) return true;
@@ -178,6 +236,79 @@ bool extractJsonInt(const std::string &body, const std::string &key, int &out) {
     }
 }
 
+std::string normalizeMacLowerStr(std::string mac) {
+    std::transform(mac.begin(), mac.end(), mac.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return mac;
+}
+
+std::string normalizeMacUpperStr(std::string mac) {
+    std::transform(mac.begin(), mac.end(), mac.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::toupper(c)); });
+    return mac;
+}
+
+uint64_t steadyNowNs() {
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+}
+
+void extractJsonStringArray(const std::string &body, const std::string &key,
+                            std::vector<std::string> &out) {
+    out.clear();
+    const std::string needle = "\"" + key + "\"";
+    const size_t pos = body.find(needle);
+    if (pos == std::string::npos) return;
+    const size_t arr_start = body.find('[', pos + needle.size());
+    if (arr_start == std::string::npos) return;
+    const size_t arr_end = body.find(']', arr_start + 1);
+    if (arr_end == std::string::npos) return;
+
+    size_t cur = arr_start + 1;
+    while (cur < arr_end) {
+        const size_t q1 = body.find('\"', cur);
+        if (q1 == std::string::npos || q1 >= arr_end) break;
+        const size_t q2 = body.find('\"', q1 + 1);
+        if (q2 == std::string::npos || q2 > arr_end) break;
+        std::string val = body.substr(q1 + 1, q2 - q1 - 1);
+        if (!val.empty()) out.push_back(std::move(val));
+        cur = q2 + 1;
+    }
+}
+
+void extractCfrTargetsFromJson(const std::string &body,
+                               std::vector<CaptureTargetConfig> &out) {
+    out.clear();
+    const std::string needle = "\"targets\"";
+    const size_t pos = body.find(needle);
+    if (pos == std::string::npos) return;
+    const size_t arr_start = body.find('[', pos + needle.size());
+    if (arr_start == std::string::npos) return;
+    const size_t arr_end = body.find(']', arr_start + 1);
+    if (arr_end == std::string::npos) return;
+
+    size_t cur = arr_start + 1;
+    while (cur < arr_end) {
+        const size_t obj_start = body.find('{', cur);
+        if (obj_start == std::string::npos || obj_start >= arr_end) break;
+        const size_t obj_end = body.find('}', obj_start + 1);
+        if (obj_end == std::string::npos || obj_end > arr_end) break;
+
+        const std::string obj = body.substr(obj_start, obj_end - obj_start + 1);
+        CaptureTargetConfig t;
+        t.bandwidth = -1;
+        extractJsonString(obj, "mac", t.mac);
+        extractJsonString(obj, "ip", t.ip);
+        extractJsonInt(obj, "bandwidth", t.bandwidth);
+        if (!t.mac.empty()) {
+            out.push_back(std::move(t));
+        }
+        cur = obj_end + 1;
+    }
+}
+
 std::string getQueryParam(const std::string &raw_target, const std::string &key) {
     const size_t qpos = raw_target.find('?');
     if (qpos == std::string::npos) return "";
@@ -203,9 +334,23 @@ void appendCfrStatusJson(std::ostringstream &ss,
                          const CSIParser::Stats &pstats,
                          bool include_error) {
     ss << "\"running\":" << (status.running ? "true" : "false")
+       << ",\"capture_mode\":\"" << status.capture_mode << "\""
+       << ",\"max_multi_targets\":" << status.max_multi_targets
        << ",\"profile\":\"" << status.profile << "\""
        << ",\"target_mac\":\"" << status.target_mac << "\""
        << ",\"target_ip\":\"" << status.target_ip << "\""
+       << ",\"targets\":[";
+    for (size_t i = 0; i < status.targets.size(); ++i) {
+        if (i > 0) ss << ",";
+        const auto &t = status.targets[i];
+        ss << "{\"mac\":\"" << escapeJsonString(t.mac) << "\""
+           << ",\"ip\":\"" << escapeJsonString(t.ip) << "\""
+           << ",\"bandwidth\":" << t.bandwidth
+           << ",\"cfr_enabled\":" << (t.cfr_enabled ? "true" : "false")
+           << ",\"connected\":" << (t.connected ? "true" : "false")
+           << ",\"error\":\"" << escapeJsonString(t.error) << "\"}";
+    }
+    ss << "]"
        << ",\"iface\":\"" << status.iface << "\""
        << ",\"phy\":\"" << status.phy << "\""
        << ",\"hw\":\"" << status.hw << "\""
@@ -304,7 +449,8 @@ void WebServer::stop() {
         if (!is_running_.exchange(false))
             return;
     }
-    data_changed_.notify_all();
+    sse_cv_.notify_all();
+    stopAndResetDeviceContexts();
     {
         std::lock_guard<std::mutex> rlock(raw_subs_mutex_);
         for (auto &sub : raw_subscribers_) {
@@ -342,94 +488,377 @@ void WebServer::stop() {
     }
 }
 
-void WebServer::publish(const CSIData &frame) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
-    latest_frame_ = frame;
-    motion_detector_.update(latest_frame_);
-    wave_detector_.update(latest_frame_);
+std::shared_ptr<WebServer::DeviceContext> WebServer::findDeviceContext(const std::string &mac_raw) const {
+    const std::string key = normalizeMacLowerStr(mac_raw);
+    std::lock_guard<std::mutex> lock(devices_mutex_);
+    if (!key.empty()) {
+        auto it = devices_.find(key);
+        if (it != devices_.end()) return it->second;
+    }
+    if (!primary_mac_key_.empty()) {
+        auto it = devices_.find(primary_mac_key_);
+        if (it != devices_.end()) return it->second;
+    }
+    if (!device_order_.empty()) {
+        auto it = devices_.find(device_order_.front());
+        if (it != devices_.end()) return it->second;
+    }
+    return nullptr;
+}
 
-    // Cập nhật cấu hình băng thông từ chính metadata phần cứng của frame (0 syscall, 0 popen)
-    distance_estimator_.setChannelBandwidth(latest_frame_.channel_bw);
-
-    // Tự động nhận diện băng tần (2.4 GHz vs 5.2 GHz vs 6 GHz) từ CFRController chỉ khi đổi interface
-    if (cfr_controller_) {
-        const std::string iface = cfr_controller_->getCaptureIface();
-        if (iface != last_capture_iface_ && !iface.empty()) {
-            last_capture_iface_ = iface;
-            distance_estimator_.setFrequencyMHz(cfr_controller_->getCenterFreqMHz());
-        }
-
-        // Tự động nhận diện profile thiết bị (Apple / Samsung / Phổ thông) chỉ khi đổi target
-        if (prober_) {
-            const std::string target_mac = cfr_controller_->getTargetMac();
-            if (target_mac != last_target_mac_) {
-                last_target_mac_ = target_mac;
-                cached_target_hostname_ = "";
-                if (!target_mac.empty()) {
-                    ProberStatus pstat = prober_->getStatus(false);
-                    for (const auto &c : pstat.clients) {
-                        if (equalsIgnoreCase(c.mac, target_mac)) {
-                            cached_target_hostname_ = c.hostname;
-                            break;
-                        }
-                    }
-                }
-                distance_estimator_.setTargetDevice(target_mac, cached_target_hostname_);
+std::shared_ptr<WebServer::DeviceContext> WebServer::getOrCreateDeviceContext(
+    const std::string &mac_raw, const std::string &ip,
+    const std::string &iface, const std::string &hostname) {
+    const std::string key = normalizeMacLowerStr(mac_raw.empty() ? "default" : mac_raw);
+    std::shared_ptr<DeviceContext> ctx;
+    {
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        auto it = devices_.find(key);
+        if (it != devices_.end()) {
+            ctx = it->second;
+            std::lock_guard<std::mutex> slock(ctx->state_mutex);
+            if (!ip.empty() && ctx->ip.empty()) ctx->ip = ip;
+            if (!iface.empty() && ctx->iface.empty()) ctx->iface = iface;
+            if (!hostname.empty()) ctx->hostname = hostname;
+        } else {
+            ctx = std::make_shared<DeviceContext>();
+            ctx->mac_key = key;
+            ctx->mac_upper = normalizeMacUpperStr(mac_raw.empty() ? "DEFAULT" : mac_raw);
+            ctx->ip = ip;
+            ctx->iface = iface.empty() ? "phy00.0-0" : iface;
+            ctx->hostname = hostname;
+            devices_[key] = ctx;
+            device_order_.push_back(key);
+            if (primary_mac_key_.empty()) {
+                primary_mac_key_ = key;
+            }
+            if ((!cfr_controller_ || !cfr_controller_->isCapturingLive()) && device_order_.size() > 1) {
+                capture_mode_ = "multi";
             }
         }
     }
+    startDeviceWorker(ctx);
+    return ctx;
+}
 
-    // Lấy RSSI trung bình từ driver kernel station dump nếu có để làm neo kiểm chuẩn
-    // Cache kết quả mỗi 500ms để tránh deep copy vector clients trên từng frame (100 FPS)
-    int fallback_rssi = cached_fallback_rssi_;
-    const auto now_rssi = std::chrono::steady_clock::now();
-    if (prober_ && cfr_controller_ &&
-        std::chrono::duration_cast<std::chrono::milliseconds>(now_rssi - last_rssi_check_time_).count() >= 500) {
-        last_rssi_check_time_ = now_rssi;
-        const std::string t_mac = cfr_controller_->getTargetMac();
-        if (!t_mac.empty()) {
+void WebServer::startDeviceWorker(const std::shared_ptr<DeviceContext> &ctx) {
+    if (!ctx) return;
+    std::lock_guard<std::mutex> lock(ctx->inbox_mutex);
+    if (ctx->worker_running) return;
+    ctx->stop_worker = false;
+    ctx->worker_running = true;
+    ctx->worker = std::thread([this, ctx]() {
+        while (true) {
+            CSIData frame;
+            {
+                std::unique_lock<std::mutex> qlock(ctx->inbox_mutex);
+                ctx->inbox_cv.wait(qlock, [&] {
+                    return ctx->stop_worker || !ctx->inbox.empty();
+                });
+                if (ctx->stop_worker) break;
+                frame = std::move(ctx->inbox.front());
+                ctx->inbox.pop_front();
+            }
+            processDeviceFrame(ctx, std::move(frame));
+        }
+    });
+}
+
+void WebServer::stopAndResetDeviceContexts() {
+    std::unordered_map<std::string, std::shared_ptr<DeviceContext>> old_devices;
+    {
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        old_devices.swap(devices_);
+        device_order_.clear();
+        primary_mac_key_.clear();
+        capture_mode_ = "single";
+        session_origin_ready_ = false;
+        session_tsf_origin_us_ = 0;
+        session_host_origin_ns_ = 0;
+        reassigned_frames_total_ = 0;
+    }
+    for (auto &kv : old_devices) {
+        auto &ctx = kv.second;
+        if (!ctx) continue;
+        {
+            std::lock_guard<std::mutex> qlock(ctx->inbox_mutex);
+            ctx->stop_worker = true;
+        }
+        ctx->inbox_cv.notify_all();
+        if (ctx->worker.joinable()) {
+            ctx->worker.join();
+        }
+    }
+    {
+        std::lock_guard<std::mutex> slock(sse_mutex_);
+        ++global_sequence_;
+    }
+    sse_cv_.notify_all();
+}
+
+void WebServer::configureReplayDevices(const std::vector<std::string> &macs) {
+    stopAndResetDeviceContexts();
+    std::lock_guard<std::mutex> lock(devices_mutex_);
+    capture_mode_ = (macs.size() > 1) ? "multi" : "single";
+    for (const auto &m : macs) {
+        const std::string key = normalizeMacLowerStr(m);
+        if (key.empty() || devices_.count(key)) continue;
+        auto ctx = std::make_shared<DeviceContext>();
+        ctx->mac_key = key;
+        ctx->mac_upper = normalizeMacUpperStr(m);
+        ctx->iface = "phy00.0-0";
+        devices_[key] = ctx;
+        device_order_.push_back(key);
+        if (primary_mac_key_.empty()) primary_mac_key_ = key;
+    }
+}
+
+void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CSIData frame) {
+    if (!ctx) return;
+    const uint64_t now_ns = steadyNowNs();
+
+    int fallback_rssi = 0;
+    std::string target_mac_upper;
+    std::string target_hostname;
+    bool need_sync_profile = false;
+    {
+        std::lock_guard<std::mutex> lock(ctx->state_mutex);
+        if (ctx->has_shared_origin) {
+            ctx->motion_detector.setSharedOrigin(ctx->shared_tsf_origin_us, ctx->shared_host_origin_ns);
+        }
+        ctx->motion_detector.update(frame);
+        ctx->wave_detector.update(frame);
+        ctx->distance_estimator.setChannelBandwidth(frame.channel_bw);
+
+        const std::string cap_iface = !ctx->iface.empty()
+            ? ctx->iface
+            : (cfr_controller_ ? cfr_controller_->getCaptureIface() : "phy00.0-0");
+        if (cap_iface != ctx->last_capture_iface && !cap_iface.empty()) {
+            ctx->last_capture_iface = cap_iface;
+            const float f_mhz = cfr_controller_
+                ? CFRController::getFrequencyFromIface(cap_iface)
+                : 5210.0f;
+            ctx->distance_estimator.setFrequencyMHz(f_mhz);
+        }
+
+        if (!ctx->target_profile_synced && !ctx->mac_upper.empty()) {
+            ctx->target_profile_synced = true;
+            need_sync_profile = true;
+            target_mac_upper = ctx->mac_upper;
+            target_hostname = ctx->hostname;
+        }
+        fallback_rssi = ctx->cached_fallback_rssi;
+    }
+
+    if (need_sync_profile) {
+        if (target_hostname.empty() && prober_) {
             ProberStatus pstat = prober_->getStatus(false);
             for (const auto &c : pstat.clients) {
-                if (equalsIgnoreCase(c.mac, t_mac)) {
-                    int sig = std::atoi(c.signal_dbm.c_str());
-                    if (sig < 0 && sig > -100) {
-                        cached_fallback_rssi_ = sig;
-                        fallback_rssi = sig;
-                    }
+                if (equalsIgnoreCase(c.mac, target_mac_upper)) {
+                    target_hostname = c.hostname;
                     break;
                 }
             }
         }
+        std::lock_guard<std::mutex> lock(ctx->state_mutex);
+        ctx->hostname = target_hostname;
+        ctx->distance_estimator.setTargetDevice(target_mac_upper, target_hostname);
     }
 
-    // Khoảng cách và mức RSSI được tính toán trực tiếp từ biên độ CSI và AGC phần cứng của frame
-    distance_estimator_.process(latest_frame_, fallback_rssi);
-
-    // Đánh giá độ ổn định và chất lượng kết nối của client (kết hợp RSSI + CSI)
-    link_stability_estimator_.process(latest_frame_);
-
-    // Quyết định trạng thái chuyển động & cử chỉ vĩ mô (Doppler 42 sóng + WaveDetector):
-    const bool is_macro_moving =
-        (latest_frame_.motion_calibrated && latest_frame_.presence_detected) ||
-        latest_frame_.wave_detected;
-
-    latest_frame_.presence_detected = is_macro_moving;
-
-    if (!latest_frame_.motion_calibrated && !latest_frame_.wave_detected) {
-        latest_frame_.presence_status = "calibrating";
-        latest_frame_.macro_activity = "none";
-    } else if (is_macro_moving) {
-        latest_frame_.presence_status = "human_moving";
-        latest_frame_.macro_activity =
-            latest_frame_.wave_detected ? "waving" : "moving";
-    } else {
-        latest_frame_.presence_status = "empty_room";
-        latest_frame_.macro_activity = "none";
+    // Cache RSSI từ kernel station dump tối đa mỗi 500ms
+    const auto now_tp = std::chrono::steady_clock::now();
+    bool check_rssi = false;
+    {
+        std::lock_guard<std::mutex> lock(ctx->state_mutex);
+        if (prober_ && !ctx->mac_upper.empty() &&
+            std::chrono::duration_cast<std::chrono::milliseconds>(now_tp - ctx->last_rssi_check_time).count() >= 500) {
+            ctx->last_rssi_check_time = now_tp;
+            check_rssi = true;
+            target_mac_upper = ctx->mac_upper;
+        }
+    }
+    if (check_rssi) {
+        ProberStatus pstat = prober_->getStatus(false);
+        for (const auto &c : pstat.clients) {
+            if (equalsIgnoreCase(c.mac, target_mac_upper)) {
+                int sig = std::atoi(c.signal_dbm.c_str());
+                if (sig < 0 && sig > -100) {
+                    std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                    ctx->cached_fallback_rssi = sig;
+                    fallback_rssi = sig;
+                }
+                break;
+            }
+        }
     }
 
-    has_frame_ = true;
-    ++sequence_;
-    data_changed_.notify_all();
+    {
+        std::lock_guard<std::mutex> lock(ctx->state_mutex);
+        ctx->distance_estimator.process(frame, fallback_rssi);
+        ctx->link_stability_estimator.process(frame);
+
+        const bool is_macro_moving =
+            (frame.motion_calibrated && frame.presence_detected) ||
+            frame.wave_detected;
+        frame.presence_detected = is_macro_moving;
+
+        if (!frame.motion_calibrated && !frame.wave_detected) {
+            frame.presence_status = "calibrating";
+            frame.macro_activity = "none";
+        } else if (is_macro_moving) {
+            frame.presence_status = "human_moving";
+            frame.macro_activity = frame.wave_detected ? "waving" : "moving";
+        } else {
+            frame.presence_status = "empty_room";
+            frame.macro_activity = "none";
+        }
+
+        if (ctx->last_frame_mono_ns > 0 && now_ns > ctx->last_frame_mono_ns) {
+            const double dt_s = static_cast<double>(now_ns - ctx->last_frame_mono_ns) * 1.0e-9;
+            if (dt_s >= 0.0005 && dt_s <= 2.0) {
+                const double inst_fps = 1.0 / dt_s;
+                ctx->fps_ema = (ctx->fps_ema <= 0.0) ? inst_fps : (0.85 * ctx->fps_ema + 0.15 * inst_fps);
+            }
+        }
+        ctx->last_frame_mono_ns = now_ns;
+        ctx->latest_frame = std::move(frame);
+        ctx->has_frame = true;
+        ++ctx->valid_frames;
+        ++ctx->sequence;
+    }
+
+    {
+        std::lock_guard<std::mutex> slock(sse_mutex_);
+        ++global_sequence_;
+    }
+    sse_cv_.notify_all();
+}
+
+void WebServer::publish(const CSIData &frame) {
+    CSIData routed_frame = frame;
+    const std::string raw_mac = !routed_frame.peer_mac.empty() ? routed_frame.peer_mac : routed_frame.ap_mac;
+    std::string target_key = normalizeMacLowerStr(raw_mac);
+    std::shared_ptr<DeviceContext> ctx;
+
+    {
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        if (!target_key.empty()) {
+            auto it = devices_.find(target_key);
+            if (it != devices_.end()) {
+                ctx = it->second;
+            }
+        }
+        // Ở chế độ thu 1 thiết bị đang chạy live (hoặc frame thiếu MAC): đẩy vào thiết bị chính
+        if (!ctx && capture_mode_ == "single" && !primary_mac_key_.empty() &&
+            ((cfr_controller_ && cfr_controller_->isCapturingLive()) || target_key.empty())) {
+            auto it = devices_.find(primary_mac_key_);
+            if (it != devices_.end()) {
+                ctx = it->second;
+            }
+        }
+        // Ở chế độ multi live: bỏ qua MAC lạ không nằm trong danh sách targets đã đăng ký
+        if (!ctx && capture_mode_ == "multi" && cfr_controller_ && cfr_controller_->isCapturingLive()) {
+            return;
+        }
+    }
+
+    if (!ctx) {
+        ctx = getOrCreateDeviceContext(raw_mac);
+    }
+    if (!ctx) return;
+
+    // Định tuyến đa thiết bị không rơi gói dựa trên rolling raw-buffer (chỉ lưu theo raw_mac gốc)
+    std::array<float, DeviceContext::kShapeDim> shape{};
+    const bool has_shape = extractChannelShape(routed_frame, shape);
+    const std::shared_ptr<DeviceContext> orig_ctx = ctx;
+    const uint64_t pkt_ts_ns = (routed_frame.timestamp_ns > 0) ? routed_frame.timestamp_ns : steadyNowNs();
+    {
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        if (has_shape && devices_.size() >= 2 && orig_ctx->raw_shape_hist.size() >= 18) {
+            const bool keep_smooth = orig_ctx->has_last_kept_shape &&
+                                     (pkt_ts_ns >= orig_ctx->last_kept_ns) &&
+                                     ((pkt_ts_ns - orig_ctx->last_kept_ns) <= 120000000ULL) &&
+                                     (dotShape(shape, orig_ctx->last_kept_shape) >= 0.80f);
+            if (!keep_smooth) {
+                float self_q75 = 0.0f, self_q70 = 0.0f, self_med = 0.0f;
+                computeShapeQuantiles(shape, orig_ctx->raw_shape_hist, self_q75, self_q70, self_med);
+
+                std::shared_ptr<DeviceContext> best_other;
+                float best_other_med = -2.0f;
+                float best_other_q75 = -2.0f;
+                for (const auto &kv : devices_) {
+                    const auto &other = kv.second;
+                    if (!other || other == orig_ctx || other->raw_shape_hist.size() < 18) continue;
+                    const bool recently_active = (other->last_raw_frame_ns == 0) ||
+                                                 (pkt_ts_ns <= other->last_raw_frame_ns) ||
+                                                 ((pkt_ts_ns - other->last_raw_frame_ns) <= 3000000000ULL);
+                    if (!recently_active) continue;
+                    float oq75 = 0.0f, oq70 = 0.0f, omed = 0.0f;
+                    computeShapeQuantiles(shape, other->raw_shape_hist, oq75, oq70, omed);
+                    if (omed > best_other_med) {
+                        best_other_med = omed;
+                        best_other_q75 = oq75;
+                        best_other = other;
+                    }
+                }
+                if (best_other && best_other_med > self_q70 + 0.12f && best_other_q75 >= 0.80f) {
+                    ctx = best_other;
+                    routed_frame.peer_mac = best_other->mac_key;
+                    ++reassigned_frames_total_;
+                    ++best_other->reassigned_in_frames;
+                    if (!routed_frame.has_wmi_rxmeta) {
+                        // Tránh mang fallback RSSI cũ của raw_mac sang DistanceEstimator của TX đích
+                        routed_frame.rssi_comb_db = 0;
+                    }
+                }
+            }
+        }
+        if (has_shape) {
+            if (ctx == orig_ctx) {
+                orig_ctx->last_kept_shape = shape;
+                orig_ctx->has_last_kept_shape = true;
+                orig_ctx->last_kept_ns = pkt_ts_ns;
+            }
+            if (orig_ctx->raw_shape_hist.size() >= DeviceContext::kRawShapeHistLen) {
+                orig_ctx->raw_shape_hist.pop_front();
+            }
+            orig_ctx->raw_shape_hist.push_back(shape);
+        }
+        orig_ctx->last_raw_frame_ns = pkt_ts_ns;
+
+        if (!session_origin_ready_) {
+            session_tsf_origin_us_ =
+                (routed_frame.chip_tsf_us > 0) ? routed_frame.chip_tsf_us : (routed_frame.timestamp_ns / 1000ULL);
+            session_host_origin_ns_ = routed_frame.timestamp_ns;
+            session_origin_ready_ = true;
+        }
+        if (!ctx->has_shared_origin) {
+            ctx->has_shared_origin = true;
+            ctx->shared_tsf_origin_us = session_tsf_origin_us_;
+            ctx->shared_host_origin_ns = session_host_origin_ns_;
+        }
+
+        if (ctx->has_last_raw_tsf && routed_frame.raw_chip_tsf_us + 1000000ULL < ctx->last_raw_tsf_us) {
+            ctx->tsf_offset_us = ctx->last_mono_tsf_us + 1000ULL - routed_frame.raw_chip_tsf_us;
+        }
+        const uint64_t demux_tsf = routed_frame.raw_chip_tsf_us + ctx->tsf_offset_us;
+        routed_frame.chip_tsf_us = demux_tsf;
+        ctx->has_last_raw_tsf = true;
+        ctx->last_raw_tsf_us = routed_frame.raw_chip_tsf_us;
+        ctx->last_mono_tsf_us = demux_tsf;
+    }
+
+    startDeviceWorker(ctx);
+
+    {
+        std::lock_guard<std::mutex> qlock(ctx->inbox_mutex);
+        constexpr size_t kMaxInboxFrames = 128;
+        if (ctx->inbox.size() >= kMaxInboxFrames) {
+            ctx->inbox.pop_front();
+        }
+        ctx->inbox.push_back(std::move(routed_frame));
+    }
+    ctx->inbox_cv.notify_one();
 }
 
 void WebServer::publishRawBytes(const uint8_t *data, size_t size) {
@@ -450,46 +879,62 @@ void WebServer::publishRawBytes(const uint8_t *data, size_t size) {
 }
 
 void WebServer::updateParserStats(const CSIParser::Stats &stats) {
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::lock_guard<std::mutex> lock(devices_mutex_);
     parser_stats_ = stats;
 }
 
 CSIParser::Stats WebServer::getParserStats() const {
-    std::lock_guard<std::mutex> lock(data_mutex_);
+    std::lock_guard<std::mutex> lock(devices_mutex_);
     return parser_stats_;
 }
 
 void WebServer::resetMotionCalibration() {
+    std::vector<std::shared_ptr<DeviceContext>> list;
     {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        motion_detector_.reset();
-        wave_detector_.reset();
-        distance_estimator_.reset();
-        link_stability_estimator_.reset();
-        if (has_frame_) {
-            latest_frame_.motion_score = 0.0f;
-            latest_frame_.doppler_score = 0.0f;
-            latest_frame_.doppler_energy_db = 0.0f;
-            latest_frame_.doppler_hz = 0.0f;
-            latest_frame_.doppler_velocity_mps = 0.0f;
-            latest_frame_.doppler_accel_mps2 = 0.0f;
-            latest_frame_.doppler_rms_db = 0.0f;
-            latest_frame_.doppler_quiet_floor_db = -38.0f;
-            latest_frame_.doppler_ready = false;
-            latest_frame_.motion_threshold_high = 0.0f;
-            latest_frame_.motion_threshold_low = 0.0f;
-            latest_frame_.motion_window_samples = 0;
-            latest_frame_.motion_calibration_frames = 0;
-            latest_frame_.motion_calibration_stable = false;
-            latest_frame_.motion_ready = false;
-            latest_frame_.motion_calibrated = false;
-            latest_frame_.presence_detected = false;
-            latest_frame_.presence_status = "calibrating";
-            latest_frame_.macro_activity = "none";
-            ++sequence_;
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        for (const auto &k : device_order_) {
+            auto it = devices_.find(k);
+            if (it != devices_.end() && it->second) list.push_back(it->second);
         }
     }
-    data_changed_.notify_all();
+    for (auto &ctx : list) {
+        {
+            std::lock_guard<std::mutex> qlock(ctx->inbox_mutex);
+            ctx->inbox.clear();
+        }
+        std::lock_guard<std::mutex> slock(ctx->state_mutex);
+        ctx->motion_detector.reset();
+        ctx->wave_detector.reset();
+        ctx->distance_estimator.reset();
+        ctx->link_stability_estimator.reset();
+        if (ctx->has_frame) {
+            ctx->latest_frame.motion_score = 0.0f;
+            ctx->latest_frame.doppler_score = 0.0f;
+            ctx->latest_frame.doppler_energy_db = 0.0f;
+            ctx->latest_frame.doppler_hz = 0.0f;
+            ctx->latest_frame.doppler_velocity_mps = 0.0f;
+            ctx->latest_frame.doppler_accel_mps2 = 0.0f;
+            ctx->latest_frame.doppler_rms_db = 0.0f;
+            ctx->latest_frame.doppler_quiet_floor_db = -38.0f;
+            ctx->latest_frame.doppler_ready = false;
+            ctx->latest_frame.motion_threshold_high = 0.0f;
+            ctx->latest_frame.motion_threshold_low = 0.0f;
+            ctx->latest_frame.motion_window_samples = 0;
+            ctx->latest_frame.motion_calibration_frames = 0;
+            ctx->latest_frame.motion_calibration_stable = false;
+            ctx->latest_frame.motion_ready = false;
+            ctx->latest_frame.motion_calibrated = false;
+            ctx->latest_frame.presence_detected = false;
+            ctx->latest_frame.presence_status = "calibrating";
+            ctx->latest_frame.macro_activity = "none";
+            ++ctx->sequence;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> slock(sse_mutex_);
+        ++global_sequence_;
+    }
+    sse_cv_.notify_all();
 }
 
 void WebServer::runWebServer() {
@@ -739,7 +1184,7 @@ void WebServer::handleWebClient(int client_fd) {
         if (header_end != std::string::npos) {
             body = full_request.substr(header_end + 4);
         }
-        handleDistanceApi(client_fd, method, path, body);
+        handleDistanceApi(client_fd, method, raw_target, path, body);
         return;
     }
 
@@ -762,14 +1207,36 @@ void WebServer::handleWebClient(int client_fd) {
     }
 
     if (path == "/events") {
-        handleEventStream(client_fd);
+        handleEventStream(client_fd, raw_target);
         return;
     }
     if (path == "/api/doppler") {
         std::string body;
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            body = motion_detector_.getDopplerSnapshotJson();
+        const std::string all_flag = getQueryParam(raw_target, "all");
+        const std::string req_mac = getQueryParam(raw_target, "mac");
+        const std::string compact_flag = getQueryParam(raw_target, "compact");
+        const std::string req_sig = getQueryParam(raw_target, "sig");
+        const bool compact = (compact_flag == "1" || compact_flag == "true");
+        if (all_flag == "1" || all_flag == "true") {
+            body = buildAllDopplerJson(compact, req_sig);
+        } else {
+            auto ctx = findDeviceContext(req_mac);
+            if (ctx) {
+                std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                const std::string cur_sig = std::to_string(ctx->motion_detector.getDopplerVersion());
+                if (!req_sig.empty() && req_sig == cur_sig) {
+                    body = "{\"unchanged\":true,\"sig\":\"" + cur_sig + "\"}";
+                } else {
+                    body = ctx->motion_detector.getDopplerSnapshotJson(compact);
+                    if (!body.empty() && body.back() == '}') {
+                        body.pop_back();
+                        body += ",\"sig\":\"" + cur_sig + "\"}";
+                    }
+                }
+            } else {
+                MotionDetector empty_md;
+                body = empty_md.getDopplerSnapshotJson(compact);
+            }
         }
         sendAll(
             client_fd,
@@ -778,22 +1245,34 @@ void WebServer::handleWebClient(int client_fd) {
     }
     if (path == "/latest_csi.json") {
         std::string body;
-        {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            body =
-                has_frame_
-                    ? latest_frame_.toJson()
-                    : "{\"has_data\":false,\"subcarriers_count\":0,\"subband_mask\":0,\"is_partial_bw\":false,\"motion_"
-                      "score\":0,\"doppler_score\":0,\"doppler_energy_db\":0,\"doppler_hz\":0,\"doppler_velocity_mps\":0,\"doppler_accel_mps2\":0,\"doppler_rms_db\":0,\"doppler_quiet_floor_db\":-38,\"doppler_ready\":false,"
-                      "\"motion_ready\":false,\"motion_window_samples\":0,"
-                      "\"motion_calibrated\":false,\"motion_calibration_"
-                      "frames\":0,"
-                      "\"motion_calibration_stable\":false,"
-                      "\"motion_threshold_high\":0,\"motion_threshold_low\":0,"
-                      "\"presence_detected\":false,\"presence_status\":\"empty_room\","
-                      "\"macro_activity\":\"none\",\"wave_detected\":false,\"wave_confidence\":0,"
-                      "\"wave_status\":\"idle\",\"wave_samples_in_window\":0,"
-                      "\"wave_raw_prob\":0,\"wave_reason\":\"idle\",\"chains\":[]}";
+        const std::string all_flag = getQueryParam(raw_target, "all");
+        const std::string req_mac = getQueryParam(raw_target, "mac");
+        if (all_flag == "1" || all_flag == "true") {
+            body = buildMultiSummaryJson();
+        } else {
+            auto ctx = findDeviceContext(req_mac);
+            bool found = false;
+            if (ctx) {
+                std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                if (ctx->has_frame) {
+                    body = ctx->latest_frame.toJson();
+                    found = true;
+                }
+            }
+            if (!found) {
+                body =
+                    "{\"has_data\":false,\"subcarriers_count\":0,\"subband_mask\":0,\"is_partial_bw\":false,\"motion_"
+                    "score\":0,\"doppler_score\":0,\"doppler_energy_db\":0,\"doppler_hz\":0,\"doppler_velocity_mps\":0,\"doppler_accel_mps2\":0,\"doppler_rms_db\":0,\"doppler_quiet_floor_db\":-38,\"doppler_ready\":false,"
+                    "\"motion_ready\":false,\"motion_window_samples\":0,"
+                    "\"motion_calibrated\":false,\"motion_calibration_"
+                    "frames\":0,"
+                    "\"motion_calibration_stable\":false,"
+                    "\"motion_threshold_high\":0,\"motion_threshold_low\":0,"
+                    "\"presence_detected\":false,\"presence_status\":\"empty_room\","
+                    "\"macro_activity\":\"none\",\"wave_detected\":false,\"wave_confidence\":0,"
+                    "\"wave_status\":\"idle\",\"wave_samples_in_window\":0,"
+                    "\"wave_raw_prob\":0,\"wave_reason\":\"idle\",\"chains\":[]}";
+            }
         }
         sendAll(
             client_fd,
@@ -801,10 +1280,18 @@ void WebServer::handleWebClient(int client_fd) {
         return;
     }
     if (path == "/health.json") {
-        bool has_data;
+        bool has_data = false;
+        std::vector<std::shared_ptr<DeviceContext>> list;
         {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            has_data = has_frame_;
+            std::lock_guard<std::mutex> lock(devices_mutex_);
+            for (const auto &k : device_order_) {
+                auto it = devices_.find(k);
+                if (it != devices_.end() && it->second) list.push_back(it->second);
+            }
+        }
+        for (const auto &ctx : list) {
+            std::lock_guard<std::mutex> lock(ctx->state_mutex);
+            if (ctx->has_frame) { has_data = true; break; }
         }
         const std::string body =
             std::string("{\"status\":\"ok\",\"has_data\":") +
@@ -888,27 +1375,32 @@ void WebServer::handleProberApi(int client_fd, const std::string &method,
         ProberStatus current = prober_->getStatus(false);
         bool new_enabled = current.enabled;
         std::string new_target = current.target_ip;
+        std::vector<std::string> new_targets;
         int new_interval = current.interval_ms;
         std::string new_protocol = current.protocol;
+        std::string new_mode = current.mode;
 
         extractJsonBool(body, "enabled", new_enabled);
-        if (!extractJsonString(body, "target_ip", new_target)) {
-            const size_t pos = body.find("\"target_ips\"");
-            if (pos != std::string::npos) {
-                const size_t start_arr = body.find('[', pos);
-                const size_t first_q = (start_arr != std::string::npos) ? body.find('\"', start_arr) : std::string::npos;
-                if (first_q != std::string::npos) {
-                    const size_t second_q = body.find('\"', first_q + 1);
-                    if (second_q != std::string::npos) {
-                        new_target = body.substr(first_q + 1, second_q - first_q - 1);
-                    }
-                }
-            }
+        extractJsonString(body, "mode", new_mode);
+        extractJsonStringArray(body, "target_ips", new_targets);
+        if (new_targets.empty() && extractJsonString(body, "target_ip", new_target) &&
+            !new_target.empty() && new_target != "auto") {
+            new_targets.push_back(new_target);
         }
         extractJsonInt(body, "interval_ms", new_interval);
         extractJsonString(body, "protocol", new_protocol);
 
-        prober_->setConfig(new_enabled, new_target, new_interval, "", new_protocol);
+        prober_->setConfig(new_enabled, new_mode, new_targets, new_interval, "", new_protocol);
+        if (cfr_controller_ && !cfr_controller_->isRunning() && new_mode == "single") {
+            bool need_reset = false;
+            {
+                std::lock_guard<std::mutex> lock(devices_mutex_);
+                need_reset = (capture_mode_ == "multi" || device_order_.size() > 1);
+            }
+            if (need_reset) {
+                stopAndResetDeviceContexts();
+            }
+        }
     }
 
     bool force_scan = (path.find("scan=1") != std::string::npos ||
@@ -1015,12 +1507,7 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
                 prober_->setEnabled(false);
             }
             cfr_controller_->finalizeSessionMetadata(stim_json, pstats);
-            {
-                std::lock_guard<std::mutex> lock(data_mutex_);
-                has_frame_ = false;
-                motion_detector_.reset();
-                wave_detector_.reset();
-            }
+            stopAndResetDeviceContexts();
             CFRCaptureStatus st = cfr_controller_->getStatus();
             ProberStatus pstat = prober_ ? prober_->getStatus(false) : ProberStatus{};
             std::ostringstream ss;
@@ -1042,7 +1529,16 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             if (prober_ && (new_probe_ms >= 1 || new_period >= 10)) {
                 const int eff_probe = (new_probe_ms >= 1) ? new_probe_ms : new_period;
                 CFRCaptureStatus cstat = cfr_controller_->getStatus();
-                prober_->setConfig(true, cstat.target_ip, eff_probe, cstat.target_mac, cstat.probe_protocol);
+                std::vector<std::pair<std::string, std::string>> ip_macs;
+                for (const auto &t : cstat.targets) {
+                    if (!t.ip.empty() && t.ip != "N/A") {
+                        ip_macs.emplace_back(t.ip, t.mac);
+                    }
+                }
+                if (ip_macs.empty() && !cstat.target_ip.empty()) {
+                    ip_macs.emplace_back(cstat.target_ip, cstat.target_mac);
+                }
+                prober_->setMultiConfig(true, ip_macs, eff_probe, cstat.probe_protocol);
             }
             sendAll(client_fd,
                     httpResponse("200 OK", "application/json; charset=utf-8",
@@ -1051,13 +1547,17 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         }
 
         // Action: "start"
+        stopAndResetDeviceContexts();
         {
-            std::lock_guard<std::mutex> lock(data_mutex_);
-            has_frame_ = false;
-            motion_detector_.reset();
-            wave_detector_.reset();
+            std::lock_guard<std::mutex> lock(devices_mutex_);
             parser_stats_ = CSIParser::Stats{};
         }
+
+        std::string capture_mode = "single";
+        extractJsonString(body, "capture_mode", capture_mode);
+        std::vector<CaptureTargetConfig> req_targets;
+        extractCfrTargetsFromJson(body, req_targets);
+
         std::string mac;
         std::string iface;
         std::string ip;
@@ -1068,15 +1568,20 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         extractJsonString(body, "profile", profile);
         const bool is_dataset = (profile == "dataset");
 
-        int period = is_dataset ? 0 : 10;
+        if (req_targets.size() > 1) {
+            capture_mode = "multi";
+        }
+        const bool is_multi_mode = (capture_mode == "multi");
+
+        int period = is_dataset ? 0 : (is_multi_mode ? 20 : 10);
         int bandwidth = is_dataset ? 2 : 0;
         int method_id = 0;
-        int probe_interval_ms = is_dataset ? 3 : 10;
+        int probe_interval_ms = is_dataset ? 3 : (is_multi_mode ? 20 : 10);
         std::string probe_protocol = is_dataset ? "icmp" : "mixed";
         bool auto_probe = true;
         bool record_raw = is_dataset;
         bool strict_80mhz = is_dataset;
-        bool filter_mac = is_dataset;
+        bool filter_mac = is_dataset || is_multi_mode;
         int lease_sec = 0;
 
         bool has_bandwidth_param = extractJsonInt(body, "bandwidth", bandwidth);
@@ -1092,62 +1597,128 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         extractJsonBool(body, "filter_mac", filter_mac);
         extractJsonInt(body, "lease_sec", lease_sec);
 
-        // Nếu MAC trống hoặc "auto", tự động chọn thiết bị Wi-Fi tốt nhất
-        // Ưu tiên:
-        // 1. Thiết bị đang được chọn trong prober (nếu có target_ip cụ thể != "auto")
-        // 2. Thiết bị trên băng tần 5GHz có sóng mạnh nhất (vì 5GHz hỗ trợ 80MHz và Gesture Model 1)
-        // 3. Fallback sang 2.4GHz nếu không có thiết bị nào trên 5GHz
-        if ((mac.empty() || mac == "auto") && prober_) {
-            ProberStatus pstat = prober_->getStatus(false);
-            std::vector<ClientInfo> clients = pstat.clients;
-            if (clients.empty()) {
-                clients = prober_->scanClients();
+        if (is_multi_mode) {
+            if (req_targets.empty() && !mac.empty() && mac != "auto") {
+                req_targets.push_back({mac, ip, bandwidth});
+            }
+            if (req_targets.empty()) {
+                sendAll(client_fd,
+                        httpResponse("400 Bad Request", "application/json; charset=utf-8",
+                                     "{\"error\":\"Chế độ đa thiết bị cần chọn 1–2 thiết bị trên băng tần 5 GHz.\"}"));
+                return;
+            }
+            if (req_targets.size() > CFRController::kMaxMultiTargets) {
+                sendAll(client_fd,
+                        httpResponse("400 Bad Request", "application/json; charset=utf-8",
+                                     "{\"error\":\"Chế độ đa thiết bị hiện hỗ trợ tối đa " +
+                                     std::to_string(CFRController::kMaxMultiTargets) + " thiết bị 5 GHz.\"}"));
+                return;
+            }
+        }
+
+        // Chuẩn bị metadata cho từng target từ prober (quét mới nhất để phát hiện trạm đã ngắt kết nối)
+        std::vector<ClientInfo> scanned_clients;
+        bool has_ap_cards = false;
+        if (prober_) {
+            ProberStatus pstat = prober_->getStatus(true);
+            has_ap_cards = !pstat.cards.empty();
+            scanned_clients = pstat.clients;
+            if (scanned_clients.empty() && !has_ap_cards) {
+                scanned_clients = prober_->scanClients();
             }
 
-            const ClientInfo *chosen_client = nullptr;
-
-            // Nếu người dùng đã chọn 1 target_ip cụ thể trong prober (khác auto và rỗng)
-            if (!ip.empty() && ip != "auto" && ip != "N/A") {
-                for (const auto &c : clients) {
-                    if (c.ip == ip || c.mac == ip) {
-                        chosen_client = &c;
-                        break;
+            if (!is_multi_mode && req_targets.empty()) {
+                if (mac.empty() || mac == "auto") {
+                    const ClientInfo *chosen_client = nullptr;
+                    if (!ip.empty() && ip != "auto" && ip != "N/A") {
+                        for (const auto &c : scanned_clients) {
+                            if (c.ip == ip || equalsIgnoreCase(c.mac, ip)) {
+                                chosen_client = &c;
+                                break;
+                            }
+                        }
+                    } else if (!pstat.target_ips.empty() && !pstat.target_ips[0].empty() &&
+                               pstat.target_ips[0] != "auto" && pstat.target_ips[0] != "N/A") {
+                        for (const auto &c : scanned_clients) {
+                            if (c.ip == pstat.target_ips[0] || equalsIgnoreCase(c.mac, pstat.target_ips[0])) {
+                                chosen_client = &c;
+                                break;
+                            }
+                        }
                     }
-                }
-            } else if (!pstat.target_ips.empty() && !pstat.target_ips[0].empty() &&
-                       pstat.target_ips[0] != "auto" && pstat.target_ips[0] != "N/A") {
-                for (const auto &c : clients) {
-                    if (c.ip == pstat.target_ips[0] || c.mac == pstat.target_ips[0]) {
-                        chosen_client = &c;
-                        break;
+                    if (!chosen_client) {
+                        sendAll(client_fd,
+                                httpResponse("400 Bad Request", "application/json; charset=utf-8",
+                                             "{\"error\":\"Chưa chọn thiết bị Wi-Fi để thu thập CSI. Vui lòng chọn thiết bị trên giao diện.\"}"));
+                        return;
+                    }
+                    mac = chosen_client->mac;
+                    iface = chosen_client->iface;
+                    ip = (chosen_client->ip != "N/A" && !chosen_client->ip.empty()) ? chosen_client->ip : "";
+                    if (!has_bandwidth_param && chosen_client->max_bandwidth > 0) {
+                        bandwidth = chosen_client->max_bandwidth;
                     }
                 }
             }
+        }
 
-            if (!chosen_client) {
+        if (!is_multi_mode && req_targets.empty()) {
+            if (mac.empty()) {
                 sendAll(client_fd,
                         httpResponse("400 Bad Request", "application/json; charset=utf-8",
                                      "{\"error\":\"Chưa chọn thiết bị Wi-Fi để thu thập CSI. Vui lòng chọn thiết bị trên giao diện.\"}"));
                 return;
             }
+            req_targets.push_back({mac, ip, bandwidth});
+        }
 
-            mac = chosen_client->mac;
-            iface = chosen_client->iface;
-            ip = (chosen_client->ip != "N/A" && !chosen_client->ip.empty()) ? chosen_client->ip : "";
-            if (!has_bandwidth_param && chosen_client->max_bandwidth > 0) {
-                bandwidth = chosen_client->max_bandwidth;
+        // Bổ sung IP/hostname/bandwidth còn thiếu cho từng target & xác nhận kết nối/5GHz
+        std::vector<std::string> hostnames(req_targets.size());
+        for (size_t i = 0; i < req_targets.size(); ++i) {
+            auto &t = req_targets[i];
+            if (t.bandwidth < 0) t.bandwidth = bandwidth;
+            bool matched_online = false;
+            for (const auto &c : scanned_clients) {
+                if (equalsIgnoreCase(c.mac, t.mac)) {
+                    matched_online = true;
+                    if ((t.ip.empty() || t.ip == "N/A") && !c.ip.empty() && c.ip != "N/A") {
+                        t.ip = c.ip;
+                    }
+                    hostnames[i] = c.hostname;
+                    if (is_multi_mode && c.band == "2.4GHz") {
+                        sendAll(client_fd,
+                                httpResponse("400 Bad Request", "application/json; charset=utf-8",
+                                             "{\"error\":\"Thiết bị " + t.mac + " đang ở 2.4 GHz. Chế độ đa thiết bị chỉ thu trên 5 GHz.\"}"));
+                        return;
+                    }
+                    if (iface.empty() && !c.iface.empty()) {
+                        iface = c.iface;
+                    }
+                    if (!has_bandwidth_param && c.max_bandwidth > 0) {
+                        t.bandwidth = c.max_bandwidth;
+                    }
+                    break;
+                }
+            }
+            if (has_ap_cards && !matched_online) {
+                sendAll(client_fd,
+                        httpResponse("400 Bad Request", "application/json; charset=utf-8",
+                                     "{\"error\":\"Thiết bị " + t.mac + " đã ngắt kết nối Wi-Fi. Vui lòng chọn lại thiết bị đang kết nối.\"}"));
+                return;
+            }
+            if ((t.ip.empty() || t.ip == "N/A") && prober_) {
+                t.ip = prober_->findIpForMac(t.mac);
             }
         }
+        mac = req_targets.front().mac;
+        ip = req_targets.front().ip;
+        bandwidth = req_targets.front().bandwidth;
 
-        if (mac.empty()) {
-            sendAll(client_fd,
-                    httpResponse("400 Bad Request", "application/json; charset=utf-8",
-                                 "{\"error\":\"Chưa chọn thiết bị Wi-Fi để thu thập CSI. Vui lòng chọn thiết bị trên giao diện.\"}"));
-            return;
-        }
-
+        // Nếu chỉ cập nhật period trên cùng cấu hình single đang chạy
         CFRCaptureStatus cur_cfr = cfr_controller_->getStatus();
-        if (cur_cfr.running && equalsIgnoreCase(cur_cfr.target_mac, mac) &&
+        if (!is_multi_mode && req_targets.size() == 1 &&
+            cur_cfr.running && cur_cfr.capture_mode == "single" &&
+            equalsIgnoreCase(cur_cfr.target_mac, mac) &&
             (bandwidth == 0 || bandwidth == cur_cfr.bandwidth) &&
             profile == cur_cfr.profile &&
             record_raw == cur_cfr.record_raw) {
@@ -1155,13 +1726,9 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
                 cfr_controller_->updatePeriod(period);
                 cur_cfr.period = period;
             }
-            if (auto_probe && prober_) {
-                std::string burst_ip = (!ip.empty() && ip != "N/A") ? ip : cur_cfr.target_ip;
-                if (burst_ip.empty()) burst_ip = prober_->findIpForMac(mac);
-                if (!burst_ip.empty()) {
-                    prober_->setConfig(true, burst_ip, probe_interval_ms, mac, probe_protocol);
-                    prober_->triggerBurst(burst_ip, mac, 15);
-                }
+            if (auto_probe && prober_ && !ip.empty()) {
+                prober_->setMultiConfig(true, {{ip, mac}}, probe_interval_ms, probe_protocol);
+                prober_->triggerBurst(ip, mac, 15);
             }
             ProberStatus pstat = prober_ ? prober_->getStatus(false) : ProberStatus{};
             CSIParser::Stats pstats = getParserStats();
@@ -1173,28 +1740,40 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             return;
         }
 
-        // 1. Pre-warm: Đánh thức thiết bị trước bằng chuỗi gói thăm dò nếu auto_probe bật
+        // Pre-tạo các DeviceContext theo đúng thứ tự TX1, TX2... và gán chế độ
+        {
+            std::lock_guard<std::mutex> lock(devices_mutex_);
+            capture_mode_ = is_multi_mode ? "multi" : "single";
+        }
+        for (size_t i = 0; i < req_targets.size(); ++i) {
+            getOrCreateDeviceContext(req_targets[i].mac, req_targets[i].ip, iface, hostnames[i]);
+        }
+
+        // 1. Pre-warm: Đánh thức tất cả thiết bị mục tiêu bằng prober
         if (auto_probe && prober_) {
-            std::string burst_ip = (!ip.empty() && ip != "N/A") ? ip : "";
-            if (burst_ip.empty() && !mac.empty()) {
-                burst_ip = prober_->findIpForMac(mac);
-                if (!burst_ip.empty()) {
-                    ip = burst_ip;
+            std::vector<std::pair<std::string, std::string>> ip_macs;
+            for (const auto &t : req_targets) {
+                if (!t.ip.empty() && t.ip != "N/A") {
+                    ip_macs.emplace_back(t.ip, t.mac);
                 }
             }
-            if (!burst_ip.empty()) {
+            if (!ip_macs.empty()) {
                 prober_->resetStats();
-                prober_->setConfig(true, burst_ip, probe_interval_ms, mac, probe_protocol);
-                prober_->triggerBurst(burst_ip, mac, 10);
+                prober_->setMultiConfig(true, ip_macs, probe_interval_ms, probe_protocol);
+                for (const auto &kv : ip_macs) {
+                    prober_->triggerBurst(kv.first, kv.second, 8);
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(150));
             }
         }
 
         // 2. Kích hoạt thu CFR trực tiếp từ cfr_capture0
         CaptureConfig cap_cfg;
+        cap_cfg.capture_mode = is_multi_mode ? "multi" : "single";
         cap_cfg.mac = mac;
         cap_cfg.iface = iface;
         cap_cfg.ip = ip;
+        cap_cfg.targets = req_targets;
         cap_cfg.period = period;
         cap_cfg.bandwidth = bandwidth;
         cap_cfg.method = method_id;
@@ -1218,6 +1797,7 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             ss << "}";
             sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", ss.str()));
         } else {
+            stopAndResetDeviceContexts();
             if (auto_probe && prober_) {
                 prober_->setEnabled(false);
             }
@@ -1233,11 +1813,21 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
     // GET: Trả về trạng thái hiện tại
     CFRCaptureStatus status = cfr_controller_->getStatus();
     if (!status.running) {
-        std::lock_guard<std::mutex> lock(data_mutex_);
-        if (has_frame_) {
-            has_frame_ = false;
-            motion_detector_.reset();
-            wave_detector_.reset();
+        std::vector<std::shared_ptr<DeviceContext>> list;
+        {
+            std::lock_guard<std::mutex> lock(devices_mutex_);
+            for (const auto &k : device_order_) {
+                auto it = devices_.find(k);
+                if (it != devices_.end() && it->second) list.push_back(it->second);
+            }
+        }
+        bool any_live_frame = false;
+        for (const auto &ctx : list) {
+            std::lock_guard<std::mutex> lock(ctx->state_mutex);
+            if (ctx->has_frame) { any_live_frame = true; break; }
+        }
+        if (any_live_frame && prober_ && prober_->isEnabled()) {
+            stopAndResetDeviceContexts();
         }
     }
     ProberStatus pstat = prober_ ? prober_->getStatus(false) : ProberStatus{};
@@ -1470,7 +2060,29 @@ void WebServer::handleCfrRawStream(int client_fd, const std::string &raw_target)
 }
 
 void WebServer::handleDistanceApi(int client_fd, const std::string &method,
+                                  const std::string &raw_target,
                                   const std::string &path, const std::string &body) {
+    std::string req_mac = getQueryParam(raw_target, "mac");
+    if (req_mac.empty()) {
+        extractJsonString(body, "mac", req_mac);
+    }
+
+    auto resolvePrimaryMac = [&]() -> std::string {
+        if (!req_mac.empty() && req_mac != "auto" && req_mac != "DEFAULT") {
+            return req_mac;
+        }
+        if (cfr_controller_ && !cfr_controller_->getTargetMac().empty()) {
+            return cfr_controller_->getTargetMac();
+        }
+        auto ctx = findDeviceContext("");
+        if (ctx) return ctx->mac_upper;
+        if (prober_) {
+            ProberStatus pstat = prober_->getStatus(false);
+            if (!pstat.clients.empty()) return pstat.clients[0].mac;
+        }
+        return "DEFAULT";
+    };
+
     if (method == "POST") {
         if (path == "/api/distance/calibrate") {
             float distance_m = 1.0f;
@@ -1495,42 +2107,37 @@ void WebServer::handleDistanceApi(int client_fd, const std::string &method,
                 }
             }
 
-            std::string mac;
-            size_t mpos = body.find("\"mac\"");
-            if (mpos != std::string::npos) {
-                size_t q1 = body.find('\"', mpos + 5);
-                if (q1 != std::string::npos) {
-                    size_t q2 = body.find('\"', q1 + 1);
-                    if (q2 != std::string::npos) {
-                        mac = body.substr(q1 + 1, q2 - q1 - 1);
-                    }
-                }
-            }
-            if (mac.empty() || mac == "auto" || mac == "DEFAULT") {
-                if (cfr_controller_ && !cfr_controller_->getTargetMac().empty()) {
-                    mac = cfr_controller_->getTargetMac();
-                } else if (!last_target_mac_.empty()) {
-                    mac = last_target_mac_;
-                } else if (prober_) {
-                    ProberStatus pstat = prober_->getStatus(false);
-                    if (!pstat.clients.empty()) {
-                        mac = pstat.clients[0].mac;
-                    }
-                }
-            }
-            if (mac.empty() || mac == "auto") {
-                mac = "DEFAULT";
+            std::string mac = resolvePrimaryMac();
+            auto ctx = findDeviceContext(mac);
+            bool ok = false;
+            std::string band_name;
+            float applied_a1m = -40.0f;
+            float applied_n = 1.75f;
+            std::string applied_env = "los";
+
+            if (ctx) {
+                std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                ok = ctx->distance_estimator.calibrate(mac, distance_m, custom_n);
+                band_name = ctx->distance_estimator.getBandName();
+                applied_a1m = ctx->distance_estimator.getEffectiveA1m();
+                applied_n = ctx->distance_estimator.getPathLossExponent();
+                applied_env = ctx->distance_estimator.getEnvModeString();
+            } else {
+                ok = fallback_distance_estimator_.calibrate(mac, distance_m, custom_n);
+                band_name = fallback_distance_estimator_.getBandName();
+                applied_a1m = fallback_distance_estimator_.getEffectiveA1m();
+                applied_n = fallback_distance_estimator_.getPathLossExponent();
+                applied_env = fallback_distance_estimator_.getEnvModeString();
             }
 
-            bool ok = distance_estimator_.calibrate(mac, distance_m, custom_n);
             if (ok) {
                 std::ostringstream resp;
                 resp << "{\"status\":\"ok\",\"mac\":\"" << mac
                      << "\",\"distance_m\":" << distance_m
-                     << ",\"band\":\"" << distance_estimator_.getBandName() << "\""
-                     << ",\"applied_a_1m\":" << distance_estimator_.getEffectiveA1m()
-                     << ",\"applied_n\":" << distance_estimator_.getPathLossExponent()
-                     << ",\"applied_env\":\"" << distance_estimator_.getEnvModeString() << "\""
+                     << ",\"band\":\"" << band_name << "\""
+                     << ",\"applied_a_1m\":" << applied_a1m
+                     << ",\"applied_n\":" << applied_n
+                     << ",\"applied_env\":\"" << applied_env << "\""
                      << "}";
                 sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", resp.str()));
             } else {
@@ -1540,14 +2147,7 @@ void WebServer::handleDistanceApi(int client_fd, const std::string &method,
             return;
         } else if (path == "/api/distance/set_env") {
             std::string env = "los";
-            size_t epos = body.find("\"env\"");
-            if (epos != std::string::npos) {
-                size_t q1 = body.find('\"', epos + 5);
-                if (q1 != std::string::npos) {
-                    size_t q2 = body.find('\"', q1 + 1);
-                    if (q2 != std::string::npos) env = body.substr(q1 + 1, q2 - q1 - 1);
-                }
-            }
+            extractJsonString(body, "env", env);
             float custom_n = 0.0f;
             size_t npos = body.find("\"n\"");
             if (npos != std::string::npos) {
@@ -1556,10 +2156,39 @@ void WebServer::handleDistanceApi(int client_fd, const std::string &method,
                     try { custom_n = std::stof(body.substr(colon + 1)); } catch (...) {}
                 }
             }
-            distance_estimator_.setEnvModeString(env, custom_n);
+
+            std::string applied_env = env;
+            float applied_n = 1.75f;
+            if (!req_mac.empty() && req_mac != "auto") {
+                auto ctx = findDeviceContext(req_mac);
+                if (ctx) {
+                    std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                    ctx->distance_estimator.setEnvModeString(env, custom_n);
+                    applied_env = ctx->distance_estimator.getEnvModeString();
+                    applied_n = ctx->distance_estimator.getPathLossExponent();
+                }
+            } else {
+                fallback_distance_estimator_.setEnvModeString(env, custom_n);
+                applied_env = fallback_distance_estimator_.getEnvModeString();
+                applied_n = fallback_distance_estimator_.getPathLossExponent();
+                std::vector<std::shared_ptr<DeviceContext>> list;
+                {
+                    std::lock_guard<std::mutex> lock(devices_mutex_);
+                    for (const auto &k : device_order_) {
+                        auto it = devices_.find(k);
+                        if (it != devices_.end() && it->second) list.push_back(it->second);
+                    }
+                }
+                for (auto &ctx : list) {
+                    std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                    ctx->distance_estimator.setEnvModeString(env, custom_n);
+                    applied_env = ctx->distance_estimator.getEnvModeString();
+                    applied_n = ctx->distance_estimator.getPathLossExponent();
+                }
+            }
             std::ostringstream resp;
-            resp << "{\"status\":\"ok\",\"env\":\"" << distance_estimator_.getEnvModeString()
-                 << "\",\"applied_n\":" << distance_estimator_.getPathLossExponent() << "}";
+            resp << "{\"status\":\"ok\",\"env\":\"" << applied_env
+                 << "\",\"applied_n\":" << applied_n << "}";
             sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", resp.str()));
             return;
         } else if (path == "/api/distance/set_n") {
@@ -1571,37 +2200,57 @@ void WebServer::handleDistanceApi(int client_fd, const std::string &method,
                     try { custom_n = std::stof(body.substr(colon + 1)); } catch (...) {}
                 }
             }
-            distance_estimator_.setPathLossExponent(custom_n);
+            float applied_n = custom_n;
+            if (!req_mac.empty() && req_mac != "auto") {
+                auto ctx = findDeviceContext(req_mac);
+                if (ctx) {
+                    std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                    ctx->distance_estimator.setPathLossExponent(custom_n);
+                    applied_n = ctx->distance_estimator.getPathLossExponent();
+                }
+            } else {
+                fallback_distance_estimator_.setPathLossExponent(custom_n);
+                applied_n = fallback_distance_estimator_.getPathLossExponent();
+                std::vector<std::shared_ptr<DeviceContext>> list;
+                {
+                    std::lock_guard<std::mutex> lock(devices_mutex_);
+                    for (const auto &k : device_order_) {
+                        auto it = devices_.find(k);
+                        if (it != devices_.end() && it->second) list.push_back(it->second);
+                    }
+                }
+                for (auto &ctx : list) {
+                    std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                    ctx->distance_estimator.setPathLossExponent(custom_n);
+                    applied_n = ctx->distance_estimator.getPathLossExponent();
+                }
+            }
             std::ostringstream resp;
-            resp << "{\"status\":\"ok\",\"applied_n\":" << distance_estimator_.getPathLossExponent() << "}";
+            resp << "{\"status\":\"ok\",\"applied_n\":" << applied_n << "}";
             sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", resp.str()));
             return;
         } else if (path == "/api/distance/reset_cal") {
-            std::string mac;
-            size_t mpos = body.find("\"mac\"");
-            if (mpos != std::string::npos) {
-                size_t q1 = body.find('\"', mpos + 5);
-                if (q1 != std::string::npos) {
-                    size_t q2 = body.find('\"', q1 + 1);
-                    if (q2 != std::string::npos) {
-                        mac = body.substr(q1 + 1, q2 - q1 - 1);
-                    }
-                }
+            std::string mac = resolvePrimaryMac();
+            auto ctx = findDeviceContext(mac);
+            if (ctx) {
+                std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                ctx->distance_estimator.resetCalibration(mac);
+            } else {
+                fallback_distance_estimator_.resetCalibration(mac);
             }
-            if (mac.empty() || mac == "auto") {
-                if (cfr_controller_ && !cfr_controller_->getTargetMac().empty()) {
-                    mac = cfr_controller_->getTargetMac();
-                } else if (!last_target_mac_.empty()) {
-                    mac = last_target_mac_;
-                }
-            }
-            distance_estimator_.resetCalibration(mac);
             sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", "{\"status\":\"ok\",\"message\":\"Calibration reset\"}"));
             return;
         }
     } else if (method == "GET") {
         if (path == "/api/distance/calibrations") {
-            auto list = distance_estimator_.getAllCalibrations();
+            auto ctx = findDeviceContext(req_mac);
+            std::vector<DeviceCalibration> list;
+            if (ctx) {
+                std::lock_guard<std::mutex> lock(ctx->state_mutex);
+                list = ctx->distance_estimator.getAllCalibrations();
+            } else {
+                list = fallback_distance_estimator_.getAllCalibrations();
+            }
             std::ostringstream resp;
             resp << "{\"calibrations\":[";
             for (size_t i = 0; i < list.size(); ++i) {
@@ -1698,7 +2347,252 @@ void WebServer::handleIngestClient(int client_fd) {
     }
 }
 
-void WebServer::handleEventStream(int client_fd) {
+std::string WebServer::buildAllDopplerJson(bool compact, const std::string &client_sig) const {
+    std::string mode;
+    std::vector<std::shared_ptr<DeviceContext>> list;
+    {
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        mode = capture_mode_;
+        for (const auto &k : device_order_) {
+            auto it = devices_.find(k);
+            if (it != devices_.end() && it->second) list.push_back(it->second);
+        }
+    }
+
+    std::string sig = mode;
+    for (const auto &ctx : list) {
+        std::lock_guard<std::mutex> slock(ctx->state_mutex);
+        sig += '-';
+        for (char ch : ctx->mac_key) {
+            if (std::isalnum(static_cast<unsigned char>(ch))) sig += ch;
+        }
+        sig += '_';
+        sig += std::to_string(ctx->motion_detector.getDopplerVersion());
+    }
+    if (!client_sig.empty() && client_sig == sig) {
+        return "{\"unchanged\":true,\"sig\":\"" + escapeJsonString(sig) + "\"}";
+    }
+
+    std::string out;
+    out.reserve(list.size() * (compact ? 16384 : 36864) + 256);
+    out += "{\"capture_mode\":\"";
+    out += mode;
+    out += "\",\"sig\":\"";
+    out += escapeJsonString(sig);
+    out += "\",\"devices\":{";
+    bool first = true;
+    for (const auto &ctx : list) {
+        std::string snap;
+        std::string mac_key;
+        {
+            std::lock_guard<std::mutex> slock(ctx->state_mutex);
+            mac_key = ctx->mac_key;
+            snap = ctx->motion_detector.getDopplerSnapshotJson(compact);
+        }
+        if (!first) out += ',';
+        first = false;
+        out += '"';
+        out += escapeJsonString(mac_key);
+        out += "\":";
+        out += snap;
+    }
+    out += "}}";
+    return out;
+}
+
+std::string WebServer::buildMultiSummaryJson() const {
+    std::string mode;
+    std::vector<std::shared_ptr<DeviceContext>> list;
+    uint64_t total_reassigned = 0;
+    {
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        mode = capture_mode_;
+        total_reassigned = reassigned_frames_total_;
+        for (const auto &k : device_order_) {
+            auto it = devices_.find(k);
+            if (it != devices_.end() && it->second) list.push_back(it->second);
+        }
+    }
+
+    std::vector<TargetProbeStats> probe_stats;
+    if (prober_) {
+        probe_stats = prober_->getStatus(false).target_stats;
+    }
+
+    const uint64_t now_ns = steadyNowNs();
+    struct TxSnap {
+        std::string mac_upper;
+        std::string mac_key;
+        std::string ip;
+        std::string hostname;
+        double fps = 0.0;
+        uint64_t valid_frames = 0;
+        bool has_data = false;
+        bool motion_calibrated = false;
+        size_t cal_frames = 0;
+        std::string presence_status = "calibrating";
+        std::string macro_activity = "none";
+        float motion_score = 0.0f;
+        float doppler_energy_db = 0.0f;
+        float doppler_hz = 0.0f;
+        float doppler_vel = 0.0f;
+        float doppler_acc = 0.0f;
+        float doppler_rms = 0.0f;
+        bool wave_detected = false;
+        float wave_conf = 0.0f;
+        float distance_m = 0.0f;
+        std::string distance_zone = "unknown";
+        float stability_score = 0.0f;
+        std::string stability_status = "calibrating";
+        int rssi_db = 0;
+        uint64_t probe_sent = 0;
+        uint64_t probe_replies = 0;
+        double probe_rtt = 0.0;
+        double delta_energy = 0.0;
+        bool live = false;
+    };
+
+    std::vector<TxSnap> snaps;
+    snaps.reserve(list.size());
+
+    bool any_moving = false;
+    bool any_waving = false;
+    bool any_calibrated = false;
+    float max_energy_db = 0.0f;
+    float max_motion_score = 0.0f;
+    float dom_doppler_hz = 0.0f;
+    std::string dom_mac;
+    std::string dom_name;
+    size_t live_count = 0;
+    double sum_delta = 0.0;
+
+    for (const auto &ctx : list) {
+        TxSnap s;
+        {
+            std::lock_guard<std::mutex> slock(ctx->state_mutex);
+            s.mac_upper = ctx->mac_upper;
+            s.mac_key = ctx->mac_key;
+            s.ip = ctx->ip;
+            s.hostname = ctx->hostname;
+            s.valid_frames = ctx->valid_frames;
+            s.has_data = ctx->has_frame;
+            const bool recent = ctx->has_frame && ctx->last_frame_mono_ns > 0 &&
+                                (now_ns > ctx->last_frame_mono_ns) &&
+                                ((now_ns - ctx->last_frame_mono_ns) < 3500000000ULL);
+            s.fps = recent ? ctx->fps_ema : 0.0;
+            s.live = recent;
+            if (ctx->has_frame) {
+                const auto &f = ctx->latest_frame;
+                s.motion_calibrated = f.motion_calibrated;
+                s.cal_frames = f.motion_calibration_frames;
+                s.presence_status = f.presence_status;
+                s.macro_activity = f.macro_activity;
+                s.motion_score = std::isfinite(f.motion_score) ? f.motion_score : 0.0f;
+                s.doppler_energy_db = std::isfinite(f.doppler_energy_db) ? f.doppler_energy_db : 0.0f;
+                s.doppler_hz = std::isfinite(f.doppler_hz) ? f.doppler_hz : 0.0f;
+                s.doppler_vel = std::isfinite(f.doppler_velocity_mps) ? f.doppler_velocity_mps : 0.0f;
+                s.doppler_acc = std::isfinite(f.doppler_accel_mps2) ? f.doppler_accel_mps2 : 0.0f;
+                s.doppler_rms = std::isfinite(f.doppler_rms_db) ? f.doppler_rms_db : 0.0f;
+                s.wave_detected = f.wave_detected;
+                s.wave_conf = std::isfinite(f.wave_confidence) ? f.wave_confidence : 0.0f;
+                s.distance_m = std::isfinite(f.estimated_distance_m) ? f.estimated_distance_m : 0.0f;
+                s.distance_zone = f.distance_zone;
+                s.stability_score = std::isfinite(f.link_stability_score) ? f.link_stability_score : 0.0f;
+                s.stability_status = f.link_status_text;
+                s.rssi_db = static_cast<int>(f.rssi_comb_db);
+            }
+        }
+
+        for (const auto &ps : probe_stats) {
+            if ((!s.ip.empty() && ps.ip == s.ip) || equalsIgnoreCase(ps.mac, s.mac_upper)) {
+                s.probe_sent = ps.packets_sent;
+                s.probe_replies = ps.replies;
+                s.probe_rtt = ps.avg_rtt_ms;
+                break;
+            }
+        }
+
+        if (s.live) ++live_count;
+        if (s.motion_calibrated) any_calibrated = true;
+        if (s.presence_status == "human_moving") any_moving = true;
+        if (s.wave_detected || s.macro_activity == "waving") any_waving = true;
+        if (s.doppler_energy_db > max_energy_db && s.doppler_energy_db >= 0.25f) {
+            max_energy_db = s.doppler_energy_db;
+            dom_doppler_hz = s.doppler_hz;
+            dom_mac = s.mac_upper;
+            dom_name = s.hostname.empty() ? s.mac_upper : s.hostname;
+        }
+        if (s.motion_score > max_motion_score) max_motion_score = s.motion_score;
+        s.delta_energy = std::max(0.05, static_cast<double>(s.doppler_energy_db));
+        sum_delta += s.delta_energy;
+        snaps.push_back(std::move(s));
+    }
+
+    const std::string fused_presence = any_moving ? "human_moving" : (any_calibrated ? "empty_room" : "calibrating");
+    const std::string fused_activity = any_waving ? "waving" : (any_moving ? "moving" : "none");
+
+    std::ostringstream ss;
+    ss << std::fixed << std::setprecision(2)
+       << "{\"capture_mode\":\"" << mode << "\""
+       << ",\"devices\":[";
+    for (size_t i = 0; i < snaps.size(); ++i) {
+        if (i > 0) ss << ",";
+        const auto &s = snaps[i];
+        ss << "{\"tx_index\":" << (i + 1)
+           << ",\"mac\":\"" << escapeJsonString(s.mac_upper) << "\""
+           << ",\"mac_key\":\"" << escapeJsonString(s.mac_key) << "\""
+           << ",\"ip\":\"" << escapeJsonString(s.ip) << "\""
+           << ",\"hostname\":\"" << escapeJsonString(s.hostname) << "\""
+           << ",\"live\":" << (s.live ? "true" : "false")
+           << ",\"has_data\":" << (s.has_data ? "true" : "false")
+           << ",\"fps\":" << s.fps
+           << ",\"frames_valid\":" << s.valid_frames
+           << ",\"probe_sent\":" << s.probe_sent
+           << ",\"probe_replies\":" << s.probe_replies
+           << ",\"probe_rtt_ms\":" << s.probe_rtt
+           << ",\"motion_calibrated\":" << (s.motion_calibrated ? "true" : "false")
+           << ",\"motion_calibration_frames\":" << s.cal_frames
+           << ",\"presence_status\":\"" << escapeJsonString(s.presence_status) << "\""
+           << ",\"macro_activity\":\"" << escapeJsonString(s.macro_activity) << "\""
+           << ",\"motion_score\":" << s.motion_score
+           << ",\"doppler_energy_db\":" << s.doppler_energy_db
+           << ",\"doppler_hz\":" << s.doppler_hz
+           << ",\"doppler_velocity_mps\":" << s.doppler_vel
+           << ",\"doppler_accel_mps2\":" << s.doppler_acc
+           << ",\"doppler_rms_db\":" << s.doppler_rms
+           << ",\"wave_detected\":" << (s.wave_detected ? "true" : "false")
+           << ",\"wave_confidence\":" << s.wave_conf
+           << ",\"estimated_distance_m\":" << s.distance_m
+           << ",\"distance_zone\":\"" << escapeJsonString(s.distance_zone) << "\""
+           << ",\"link_stability_score\":" << s.stability_score
+           << ",\"link_status_text\":\"" << escapeJsonString(s.stability_status) << "\""
+           << ",\"rssi_comb_db\":" << s.rssi_db << "}";
+    }
+    ss << "],\"fusion\":{"
+       << "\"presence_status\":\"" << fused_presence << "\""
+       << ",\"macro_activity\":\"" << fused_activity << "\""
+       << ",\"energy_db\":" << max_energy_db
+       << ",\"motion_score\":" << max_motion_score
+       << ",\"doppler_hz\":" << dom_doppler_hz
+       << ",\"dominant_mac\":\"" << escapeJsonString(dom_mac) << "\""
+       << ",\"dominant_name\":\"" << escapeJsonString(dom_name) << "\""
+       << ",\"live_tx_count\":" << live_count
+       << ",\"total_tx_count\":" << snaps.size()
+       << ",\"reassigned_frames\":" << total_reassigned
+       << ",\"shares\":[";
+    for (size_t i = 0; i < snaps.size(); ++i) {
+        if (i > 0) ss << ",";
+        const double pct = (sum_delta > 0.0) ? (100.0 * snaps[i].delta_energy / sum_delta) : 0.0;
+        ss << "{\"tx_index\":" << (i + 1)
+           << ",\"mac\":\"" << escapeJsonString(snaps[i].mac_upper) << "\""
+           << ",\"mac_key\":\"" << escapeJsonString(snaps[i].mac_key) << "\""
+           << ",\"pct\":" << pct << "}";
+    }
+    ss << "]}}";
+    return ss.str();
+}
+
+void WebServer::handleEventStream(int client_fd, const std::string &raw_target) {
     // Thiết lập timeout gửi và tắt Nagle's algorithm để phản hồi tức thì, tránh ứ đọng Send-Q khi Wi-Fi lag
     struct timeval snd_tv;
     snd_tv.tv_sec = 2;
@@ -1715,80 +2609,119 @@ void WebServer::handleEventStream(int client_fd) {
     if (!sendAll(client_fd, headers))
         return;
 
-    std::cout << "[Web] SSE client stream connected (fd=" << client_fd << ")\n";
+    const std::string req_mac = normalizeMacLowerStr(getQueryParam(raw_target, "mac"));
+    std::cout << "[Web] SSE client stream connected (fd=" << client_fd
+              << ", focus=" << (req_mac.empty() ? "auto" : req_mac) << ")\n";
 
-    constexpr int64_t kPaceMs = 20; // ~50 FPS (20ms) - nhịp mượt mà, triệt tiêu nghẽn socket TCP và quá tải JSON parse
-    uint64_t last_sequence = 0;
-    auto last_send_time = std::chrono::steady_clock::now();
+    constexpr int64_t kPaceMs = 20;        // ~50 FPS cho focus stream
+    constexpr int64_t kMultiPaceMs = 200;  // ~5 Hz cho multi_summary đồng thời N TX
+    uint64_t last_global_seq = 0;
+    uint64_t last_focus_seq = 0;
+    uint64_t last_multi_seq = 0;
+    auto last_send_time = std::chrono::steady_clock::time_point{};
+    auto last_multi_time = std::chrono::steady_clock::time_point{};
     auto last_keepalive_time = std::chrono::steady_clock::now();
 
     while (is_running_) {
-        // Kiểm tra nhanh xem client có đóng kết nối (reload/đóng tab) hay không
         if (isSocketClosed(client_fd)) {
             break;
         }
 
-        CSIData frame;
-        uint64_t current_sequence = 0;
-        bool has_frame = false;
+        uint64_t cur_global_seq = 0;
         {
-            std::unique_lock<std::mutex> lock(data_mutex_);
-            // Chờ khung dữ liệu mới trong lát cắt ngắn (200ms) để phát hiện ngắt kết nối tức thì khi refresh
-            data_changed_.wait_for(
-                lock, std::chrono::milliseconds(200), [this, last_sequence] {
-                    return !is_running_ || sequence_ != last_sequence;
+            std::unique_lock<std::mutex> lock(sse_mutex_);
+            sse_cv_.wait_for(
+                lock, std::chrono::milliseconds(150), [this, last_global_seq] {
+                    return !is_running_ || global_sequence_ != last_global_seq;
                 });
-            if (!is_running_)
-                break;
-            has_frame = has_frame_;
-            current_sequence = sequence_;
-            if (has_frame)
-                frame = latest_frame_;
+            if (!is_running_) break;
+            cur_global_seq = global_sequence_;
         }
 
-        // Kiểm tra lại sau khi thức dậy từ wait_for
         if (isSocketClosed(client_fd)) {
             break;
         }
 
-        if (has_frame && current_sequence != last_sequence) {
-            const auto now = std::chrono::steady_clock::now();
-            const auto elapsed_ms =
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_send_time).count();
+        const auto now = std::chrono::steady_clock::now();
+        bool sent_anything = false;
+        bool pending_focus = false;
+        bool pending_multi = false;
+        int64_t wait_ms = 150;
 
-            if (elapsed_ms < kPaceMs) {
-                std::this_thread::sleep_for(
-                    std::chrono::milliseconds(std::max<int64_t>(1, kPaceMs - elapsed_ms)));
-                // Lấy frame mới nhất sau khi ngủ nhịp bù
-                {
-                    std::lock_guard<std::mutex> lock(data_mutex_);
-                    if (!is_running_)
-                        break;
-                    has_frame = has_frame_;
-                    current_sequence = sequence_;
-                    if (has_frame)
-                        frame = latest_frame_;
+        // 1. Gửi event: csi cho TX focus (hoặc TX đầu tiên ở single mode)
+        auto focus_ctx = findDeviceContext(req_mac);
+        if (focus_ctx) {
+            CSIData frame;
+            uint64_t fseq = 0;
+            bool fhas = false;
+            {
+                std::lock_guard<std::mutex> lock(focus_ctx->state_mutex);
+                fhas = focus_ctx->has_frame;
+                fseq = focus_ctx->sequence;
+                if (fhas) frame = focus_ctx->latest_frame;
+            }
+            if (fhas && fseq != last_focus_seq) {
+                const int64_t elapsed_ms =
+                    (last_send_time == std::chrono::steady_clock::time_point{})
+                        ? kPaceMs
+                        : std::chrono::duration_cast<std::chrono::milliseconds>(now - last_send_time).count();
+                if (elapsed_ms >= kPaceMs) {
+                    last_send_time = now;
+                    last_focus_seq = fseq;
+                    last_keepalive_time = now;
+                    const std::string event =
+                        "id: " + std::to_string(cur_global_seq) +
+                        "\nevent: csi\ndata: " +
+                        frame.toJson(false, false) + "\n\n";
+                    if (!sendAll(client_fd, event)) break;
+                    sent_anything = true;
+                } else {
+                    pending_focus = true;
+                    wait_ms = std::min<int64_t>(wait_ms, std::max<int64_t>(1, kPaceMs - elapsed_ms));
                 }
             }
+        }
 
-            last_send_time = std::chrono::steady_clock::now();
-            last_sequence = current_sequence;
-            last_keepalive_time = last_send_time;
-            const std::string event =
-                "id: " + std::to_string(current_sequence) +
-                "\n"
-                "event: csi\n"
-                "data: " +
-                frame.toJson(false, false) + "\n\n";
-            if (!sendAll(client_fd, event))
-                break;
-        } else {
-            const auto now = std::chrono::steady_clock::now();
-            if (std::chrono::duration_cast<std::chrono::seconds>(now - last_keepalive_time).count() >= 10) {
-                if (!sendAll(client_fd, ": keep-alive\n\n"))
-                    break;
+        // 2. Ở chế độ multi (hoặc offline replay >= 2 TX): đẩy đồng thời multi_summary (~5 Hz)
+        bool is_multi_active = false;
+        const bool cfr_live = (cfr_controller_ && cfr_controller_->isCapturingLive());
+        {
+            std::lock_guard<std::mutex> lock(devices_mutex_);
+            is_multi_active = (capture_mode_ == "multi") || (!cfr_live && device_order_.size() > 1);
+        }
+        if (is_multi_active && cur_global_seq != last_multi_seq) {
+            const int64_t multi_elapsed =
+                (last_multi_time == std::chrono::steady_clock::time_point{})
+                    ? kMultiPaceMs
+                    : std::chrono::duration_cast<std::chrono::milliseconds>(now - last_multi_time).count();
+            if (multi_elapsed >= kMultiPaceMs) {
+                last_multi_time = now;
+                last_multi_seq = cur_global_seq;
                 last_keepalive_time = now;
+                const std::string mevent =
+                    "event: multi_summary\ndata: " +
+                    buildMultiSummaryJson() + "\n\n";
+                if (!sendAll(client_fd, mevent)) break;
+                sent_anything = true;
+            } else {
+                pending_multi = true;
+                wait_ms = std::min<int64_t>(wait_ms, std::max<int64_t>(1, kMultiPaceMs - multi_elapsed));
             }
+        }
+
+        last_global_seq = cur_global_seq;
+
+        if (pending_focus || pending_multi) {
+            // Ngủ đúng phần thời gian còn lại tới mốc pace tiếp theo để tránh 100% CPU busy-spin
+            std::unique_lock<std::mutex> lock(sse_mutex_);
+            sse_cv_.wait_for(lock, std::chrono::milliseconds(wait_ms), [this] {
+                return !is_running_;
+            });
+        } else if (!sent_anything &&
+                   std::chrono::duration_cast<std::chrono::seconds>(now - last_keepalive_time).count() >= 10) {
+            if (!sendAll(client_fd, ": keep-alive\n\n"))
+                break;
+            last_keepalive_time = now;
         }
     }
 
