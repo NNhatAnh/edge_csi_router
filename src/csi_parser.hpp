@@ -127,6 +127,9 @@ class CSIParser {
         uint64_t tsf_duplicates = 0;
         uint64_t tsf_resets = 0;
         uint64_t frame_sync_drops = 0;
+        uint64_t frames_wmi_paired = 0;   // peer taken from the record's WMI event
+        uint64_t frames_relabelled = 0;   // ...and it differed from the record's metadata peer
+        uint64_t frames_unpaired = 0;     // no WMI event seen yet: metadata peer kept
     };
 
     void setPolicy(const Policy &policy);
@@ -148,6 +151,15 @@ class CSIParser {
     Policy policy_{};
     Stats stats_{};
     std::unordered_map<std::string, PeerParserState> peer_states_;
+    CSIData held_{};
+    bool has_held_ = false;
+    std::string last_wmi_mac_;
+    uint64_t last_wmi_ns_ = 0;
+    bool has_last_wmi_ = false;
+    void assignPeer(const std::string &mac);
+    void pairWmiRecord(const uint8_t *record, size_t size, std::vector<CSIData> &frames);
+    void releaseHeld(std::vector<CSIData> &frames);
+    void finalizeFrame(CSIData &&frame, std::vector<CSIData> &frames);
     bool decodeRecord(const uint8_t *record, size_t size, CSIData &frame);
 };
 

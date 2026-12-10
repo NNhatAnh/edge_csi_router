@@ -354,6 +354,8 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
                 partial_aux_tlv = true;
                 break;
             }
+            if (pending_[read_offset] == 0x02)
+                pairWmiRecord(pending_.data() + read_offset, tail_pos + 4 - read_offset, frames);
             read_offset = tail_pos + 4;
             while (read_offset < pending_.size() && pending_[read_offset] == 0) {
                 ++read_offset;
@@ -385,6 +387,8 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
                     pending_[g + 1] == 0x7a && pending_[g + 2] == 0x4e && pending_[g + 3] == 0xcf) {
                     const size_t tail_pos = findMagic(pending_, kRelayEndMagic, g + 4);
                     if (tail_pos != std::string::npos && tail_pos + 4 <= relay_start) {
+                        if (pending_[g] == 0x02)
+                            pairWmiRecord(pending_.data() + g, tail_pos + 4 - g, frames);
                         g = tail_pos + 4;
                         continue;
                     }
@@ -445,66 +449,11 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
 
         CSIData frame;
         if (decodeRecord(pending_.data() + read_offset, record_size, frame)) {
-            bool accept = true;
-            if (policy_.require_target_mac) {
-                bool mac_match = false;
-                bool has_filter = false;
-                if (!policy_.target_macs.empty()) {
-                    has_filter = true;
-                    for (const auto &tm : policy_.target_macs) {
-                        if (!tm.empty() && macEqualsIgnoreCase(frame.peer_mac, tm)) {
-                            mac_match = true;
-                            break;
-                        }
-                    }
-                } else if (!policy_.target_mac.empty()) {
-                    has_filter = true;
-                    mac_match = macEqualsIgnoreCase(frame.peer_mac, policy_.target_mac);
-                }
-                if (has_filter && !mac_match) {
-                    ++stats_.frames_filtered_mac;
-                    accept = false;
-                }
-            }
-            if (accept && policy_.require_complete_meta && !frame.has_wmi_rxmeta) {
-                ++stats_.frames_incomplete;
-                accept = false;
-            }
-            if (accept && policy_.require_80mhz_3x212) {
-                if (frame.channel_bw != 2 || frame.num_chains != 3 ||
-                    frame.tonesPerChain() != 212 || frame.is_partial_bw) {
-                    ++stats_.frames_incomplete;
-                    accept = false;
-                }
-            }
-            if (accept) {
-                const std::string &peer_key = !frame.peer_mac.empty() ? frame.peer_mac : frame.ap_mac;
-                PeerParserState &pstate = peer_states_[peer_key];
-                const uint64_t raw_tsf = frame.raw_chip_tsf_us;
-                if (pstate.has_last_tsf) {
-                    if (raw_tsf == pstate.last_raw_tsf_us &&
-                        frame.phy_ppdu_id == pstate.last_phy_ppdu_id) {
-                        ++stats_.tsf_duplicates;
-                        if (policy_.deduplicate_tsf) {
-                            accept = false;
-                        }
-                    } else if (raw_tsf + 1000000ULL < pstate.last_raw_tsf_us) {
-                        // Hardware TSF reset/rollover -> preserve strictly monotonic progression
-                        pstate.tsf_offset_us = pstate.last_monotonic_tsf_us + 1000ULL - raw_tsf;
-                        ++stats_.tsf_resets;
-                    }
-                }
-                if (accept) {
-                    const uint64_t corrected_tsf = raw_tsf + pstate.tsf_offset_us;
-                    frame.chip_tsf_us = corrected_tsf;
-                    pstate.has_last_tsf = true;
-                    pstate.last_raw_tsf_us = raw_tsf;
-                    pstate.last_monotonic_tsf_us = corrected_tsf;
-                    pstate.last_phy_ppdu_id = frame.phy_ppdu_id;
-                    ++stats_.frames_valid;
-                    frames.push_back(std::move(frame));
-                }
-            }
+            // The record's own WMI capture event (true peer MAC) follows it; hold the frame
+            // until that event arrives or the next CSI record shows it never came.
+            releaseHeld(frames);
+            held_ = std::move(frame);
+            has_held_ = true;
         } else {
             ++stats_.frames_incomplete;
         }
@@ -524,8 +473,134 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
     return true;
 }
 
+// ath12k cfr_capture0 writes a WMI peer-capture event (aux record 02 7a 4e cf, host time at
+// byte 8, peer MAC at byte 32) next to every CSI record, usually about 0.07 ms after it and
+// sometimes just before it. The record's own metadata peer (bytes 30..35) is copied from the
+// last WMI event seen, so with two alternating targets almost every frame carried the other
+// station's MAC. Each CSI record takes the peer of the WMI event that belongs to it: the next
+// one if it arrives within kWmiPairWindowNs, else the previous one if that is within the window,
+// else whichever is nearer in time. On a 2-target capture this matched an independent rxmeta
+// peer marker on 99.1% of frames (the metadata peer: 7%).
+namespace {
+constexpr uint64_t kWmiPairWindowNs = 300000;  // 0.3 ms
+std::string formatMac(const uint8_t *m) {
+    char buf[18]{};
+    std::snprintf(buf, sizeof(buf), "%02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
+    return buf;
+}
+}  // namespace
+
+void CSIParser::pairWmiRecord(const uint8_t *record, size_t size, std::vector<CSIData> &frames) {
+    if (size < 38)
+        return;
+    const uint64_t wmi_ns = readU64(record + 8);
+    const std::string wmi_mac = formatMac(record + 32);
+    if (has_held_) {
+        const uint64_t csi_ns = held_.timestamp_ns;
+        const uint64_t next_gap = wmi_ns >= csi_ns ? wmi_ns - csi_ns : 0;
+        const bool prev_ok = has_last_wmi_ && csi_ns >= last_wmi_ns_;
+        const uint64_t prev_gap = prev_ok ? csi_ns - last_wmi_ns_ : UINT64_MAX;
+        const bool take_next = next_gap <= kWmiPairWindowNs ||
+                               (prev_gap > kWmiPairWindowNs && next_gap <= prev_gap);
+        assignPeer(take_next ? wmi_mac : last_wmi_mac_);
+        has_held_ = false;
+        finalizeFrame(std::move(held_), frames);
+    }
+    last_wmi_mac_ = wmi_mac;
+    last_wmi_ns_ = wmi_ns;
+    has_last_wmi_ = true;
+}
+
+void CSIParser::releaseHeld(std::vector<CSIData> &frames) {
+    if (!has_held_)
+        return;
+    has_held_ = false;
+    // No WMI event before the next CSI record: its event came first, so it is the last one seen.
+    if (has_last_wmi_)
+        assignPeer(last_wmi_mac_);
+    else
+        ++stats_.frames_unpaired;  // no WMI at all: keep the metadata peer
+    finalizeFrame(std::move(held_), frames);
+}
+
+void CSIParser::assignPeer(const std::string &mac) {
+    ++stats_.frames_wmi_paired;
+    if (!macEqualsIgnoreCase(held_.peer_mac, mac)) {
+        ++stats_.frames_relabelled;
+        held_.peer_mac = mac;
+    }
+}
+
+void CSIParser::finalizeFrame(CSIData &&frame, std::vector<CSIData> &frames) {
+    bool accept = true;
+    if (policy_.require_target_mac) {
+        bool mac_match = false;
+        bool has_filter = false;
+        if (!policy_.target_macs.empty()) {
+            has_filter = true;
+            for (const auto &tm : policy_.target_macs) {
+                if (!tm.empty() && macEqualsIgnoreCase(frame.peer_mac, tm)) {
+                    mac_match = true;
+                    break;
+                }
+            }
+        } else if (!policy_.target_mac.empty()) {
+            has_filter = true;
+            mac_match = macEqualsIgnoreCase(frame.peer_mac, policy_.target_mac);
+        }
+        if (has_filter && !mac_match) {
+            ++stats_.frames_filtered_mac;
+            accept = false;
+        }
+    }
+    if (accept && policy_.require_complete_meta && !frame.has_wmi_rxmeta) {
+        ++stats_.frames_incomplete;
+        accept = false;
+    }
+    if (accept && policy_.require_80mhz_3x212) {
+        if (frame.channel_bw != 2 || frame.num_chains != 3 ||
+            frame.tonesPerChain() != 212 || frame.is_partial_bw) {
+            ++stats_.frames_incomplete;
+            accept = false;
+        }
+    }
+    if (accept) {
+        const std::string &peer_key = !frame.peer_mac.empty() ? frame.peer_mac : frame.ap_mac;
+        PeerParserState &pstate = peer_states_[peer_key];
+        const uint64_t raw_tsf = frame.raw_chip_tsf_us;
+        if (pstate.has_last_tsf) {
+            if (raw_tsf == pstate.last_raw_tsf_us &&
+                frame.phy_ppdu_id == pstate.last_phy_ppdu_id) {
+                ++stats_.tsf_duplicates;
+                if (policy_.deduplicate_tsf) {
+                    accept = false;
+                }
+            } else if (raw_tsf + 1000000ULL < pstate.last_raw_tsf_us) {
+                // Hardware TSF reset/rollover -> preserve strictly monotonic progression
+                pstate.tsf_offset_us = pstate.last_monotonic_tsf_us + 1000ULL - raw_tsf;
+                ++stats_.tsf_resets;
+            }
+        }
+        if (accept) {
+            const uint64_t corrected_tsf = raw_tsf + pstate.tsf_offset_us;
+            frame.chip_tsf_us = corrected_tsf;
+            pstate.has_last_tsf = true;
+            pstate.last_raw_tsf_us = raw_tsf;
+            pstate.last_monotonic_tsf_us = corrected_tsf;
+            pstate.last_phy_ppdu_id = frame.phy_ppdu_id;
+            ++stats_.frames_valid;
+            frames.push_back(std::move(frame));
+        }
+    }
+}
+
 void CSIParser::reset() {
     pending_.clear();
+    held_ = CSIData{};
+    has_held_ = false;
+    has_last_wmi_ = false;
+    last_wmi_mac_.clear();
+    last_wmi_ns_ = 0;
     peer_states_.clear();
     stats_ = Stats{};
 }

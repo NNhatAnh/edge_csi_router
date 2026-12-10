@@ -21,6 +21,11 @@
 namespace {
 constexpr size_t kMaximumClientWorkers = 64;
 
+// Re-routing frames between devices by channel shape compensated for the driver's peer-MAC
+// mislabel. CSIParser now takes the peer from the WMI event after each record, and the shape
+// follows the receiver's AGC state more than the station, so re-routing would move correct frames.
+constexpr bool kShapeReassign = false;
+
 bool extractChannelShape(const CSIData &frame, std::array<float, 208> &out) {
     if (frame.is_partial_bw || frame.chains.size() < 2 || frame.tonesPerChain() != 212) {
         return false;
@@ -382,7 +387,10 @@ void appendCfrStatusJson(std::ostringstream &ss,
        << ",\"frames_incomplete\":" << pstats.frames_incomplete
        << ",\"tsf_duplicates\":" << pstats.tsf_duplicates
        << ",\"tsf_resets\":" << pstats.tsf_resets
-       << ",\"frame_sync_drops\":" << pstats.frame_sync_drops << "}"
+       << ",\"frame_sync_drops\":" << pstats.frame_sync_drops
+       << ",\"frames_wmi_paired\":" << pstats.frames_wmi_paired
+       << ",\"frames_relabelled\":" << pstats.frames_relabelled
+       << ",\"frames_unpaired\":" << pstats.frames_unpaired << "}"
        << ",\"available_bandwidths\":[";
     for (size_t b = 0; b < status.available_bandwidths.size(); ++b) {
         if (b > 0) ss << ",";
@@ -774,7 +782,7 @@ void WebServer::publish(const CSIData &frame) {
     const uint64_t pkt_ts_ns = (routed_frame.timestamp_ns > 0) ? routed_frame.timestamp_ns : steadyNowNs();
     {
         std::lock_guard<std::mutex> lock(devices_mutex_);
-        if (has_shape && devices_.size() >= 2 && orig_ctx->raw_shape_hist.size() >= 18) {
+        if (kShapeReassign && has_shape && devices_.size() >= 2 && orig_ctx->raw_shape_hist.size() >= 18) {
             const bool keep_smooth = orig_ctx->has_last_kept_shape &&
                                      (pkt_ts_ns >= orig_ctx->last_kept_ns) &&
                                      ((pkt_ts_ns - orig_ctx->last_kept_ns) <= 120000000ULL) &&
