@@ -33,12 +33,12 @@ struct CaptureConfig {
     std::string iface;
     std::string ip;
     std::vector<CaptureTargetConfig> targets;
-    int period = 10;              // cfr_capture period ms (0 = mọi PPDU khớp)
+    int period = 0;               // cfr_capture period ms (0 = mọi PPDU khớp)
     int bandwidth = 0;            // 0: 20, 1: 40, 2: 80, 3: 160, 4: 320
     int method = 0;
     std::string profile = "demo"; // "demo" | "dataset"
-    int probe_interval_ms = 10;   // 1..2000 ms
-    std::string probe_protocol = "mixed"; // "mixed" | "icmp"
+    int probe_interval_ms = 3;    // 1..2000 ms (mặc định 3 ms dùng chung Người + Ngã)
+    std::string probe_protocol = "icmp"; // "mixed" | "icmp"
     bool record_raw = false;
     bool strict_80mhz = false;
     bool filter_mac = false;

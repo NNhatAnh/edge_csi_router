@@ -2166,14 +2166,15 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
     const padL = 54 * ratio, padR = 54 * ratio, padT = 14 * ratio, padB = 28 * ratio;
     const plotW = Math.max(40, width - padL - padR), plotH = Math.max(40, height - padT - padB);
     const end = Math.max(10, mon?.end_t ?? 0), start = end - 10;
-    const fMin = 2.5, fMax = 45.0;
+    const times = mon?.doppler_t ?? [], cols = mon?.doppler_db ?? [], freqs = mon?.freqs_hz ?? [];
+    const fMin = freqs.length ? Number(freqs[0]) : 2.5;
+    const fMax = freqs.length ? Math.max(45.0, Number(freqs[freqs.length - 1])) : 45.0;
     const x = tv => padL + plotW * (tv - start) / 10;
-    const y = f => padT + plotH * (fMax - Math.max(fMin, Math.min(fMax, f))) / (fMax - fMin);
+    const y = f => padT + plotH * (fMax - Math.max(fMin, Math.min(fMax, f))) / Math.max(1.0, (fMax - fMin));
 
     targetCtx.fillStyle = '#0d1622';
     targetCtx.fillRect(padL, padT, plotW, plotH);
 
-    const times = mon?.doppler_t ?? [], cols = mon?.doppler_db ?? [], freqs = mon?.freqs_hz ?? [];
     if (mon?.ready && times.length && cols.length && freqs.length) {
         targetCtx.save();
         targetCtx.beginPath();
@@ -2250,18 +2251,19 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
         targetCtx.textBaseline = 'middle';
         targetCtx.fillText(
             currentLang === 'vi'
-                ? `Đang hiệu chuẩn 42 sóng Doppler (${calFrames}/160 mẫu nền)...`
-                : `Calibrating 42-tone Doppler (${calFrames}/160 baseline frames)...`,
+                ? `Đang hiệu chuẩn 42 sóng Doppler (${Math.min(100, Math.round((calFrames / 40) * 100))}% nền)...`
+                : `Calibrating 42-tone Doppler (${Math.min(100, Math.round((calFrames / 40) * 100))}% baseline)...`,
             padL + plotW / 2,
             padT + plotH / 2
         );
         targetCtx.restore();
     }
 
-    // Lưới tần số 5..45 Hz
+    // Lưới tần số tự co giãn theo lưới 100 Hz (45 Hz) hoặc 250 Hz (109 Hz)
     targetCtx.font = `${11 * ratio}px "DM Mono", monospace`;
     targetCtx.textBaseline = 'middle';
-    for (const fTick of [5, 15, 25, 35, 45]) {
+    const fTicks = (fMax > 60.0) ? [10, 30, 50, 70, 90, 105] : [5, 15, 25, 35, 45];
+    for (const fTick of fTicks) {
         const gy = y(fTick);
         targetCtx.strokeStyle = 'rgba(255,255,255,0.12)';
         targetCtx.lineWidth = 1 * ratio;
@@ -2331,8 +2333,13 @@ function drawCurrent() {
             const mon = latestDopplerSnapshot || { ready: false, end_t: 10, metrics: {} };
             drawDopplerHeatmap(mon, width, height);
             const m = mon.metrics || {};
+            const fsHz = Number(mon.doppler_fs_hz || 100);
+            const fHi = (Array.isArray(mon.freqs_hz) && mon.freqs_hz.length)
+                ? Number(mon.freqs_hz[mon.freqs_hz.length - 1]).toFixed(0)
+                : (fsHz >= 200 ? '109' : '45');
+            const fftSz = Number(mon.doppler_fft_size || (fsHz >= 200 ? 256 : 128));
             setLegend([
-                { name: `STFT (2.5–45 Hz · f₉₀: ${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz)`, color: '#f97316' },
+                { name: `STFT ${fftSz}-pt @ ${fsHz}Hz (2.5–${fHi} Hz · f₉₀: ${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz)`, color: '#f97316' },
                 { name: `v(t): ${Number(m.velocity_mps || 0).toFixed(2)} m/s · Năng lượng: ${Number(m.energy_db || 0).toFixed(1)} dB`, color: '#ffffff' }
             ]);
             return;
@@ -2538,8 +2545,8 @@ let cfrState = {
     max_multi_targets: MAX_MULTI_TARGETS_DEFAULT,
     targets: [],
     profile: 'demo',
-    probe_interval_ms: 10,
-    probe_protocol: 'mixed',
+    probe_interval_ms: 3,
+    probe_protocol: 'icmp',
     record_raw: false,
     strict_80mhz: false,
     filter_mac: false,
@@ -3026,9 +3033,9 @@ async function startCfrCapture(target = null) {
     }
     const profile = cfrState.profile || 'demo';
     const isDataset = (profile === 'dataset');
-    const cfrPeriod = isDataset ? 0 : (isMultiMode ? (Number(cfrState.probe_interval_ms) || 20) : 10);
-    const probeIntervalMs = Number(cfrState.probe_interval_ms) || (isDataset ? 3 : (isMultiMode ? 20 : 10));
-    const probeProtocol = isDataset ? 'icmp' : 'mixed';
+    const probeIntervalMs = Number(cfrState.probe_interval_ms) || (isDataset ? 3 : (isMultiMode ? 20 : 3));
+    const cfrPeriod = (isDataset || probeIntervalMs < 10) ? 0 : (isMultiMode ? (Number(cfrState.probe_interval_ms) || 20) : 10);
+    const probeProtocol = (isDataset || probeIntervalMs < 10) ? 'icmp' : 'mixed';
     const recordRaw = Boolean(cfrState.record_raw);
     const autoProbe = true;
 
@@ -3046,7 +3053,7 @@ async function startCfrCapture(target = null) {
             probe_protocol: probeProtocol,
             record_raw: recordRaw,
             strict_80mhz: isDataset,
-            filter_mac: isDataset || isMultiMode,
+            filter_mac: isDataset || isMultiMode || (probeIntervalMs < 10),
             auto_probe: autoProbe
         };
         if (isMultiMode && targetsPayload.length > 0) {
@@ -3880,7 +3887,7 @@ document.querySelectorAll('#cfr-capture-mode-chips .cfr-bw-chip').forEach(btn =>
         }
 
         if (nextMode === 'multi') {
-            if (cfrState.profile === 'demo' && Number(cfrState.probe_interval_ms) === 10) {
+            if (cfrState.profile === 'demo' && Number(cfrState.probe_interval_ms) <= 10) {
                 cfrState.probe_interval_ms = 20;
             }
             // Giữ lại thiết bị 5 GHz đang chọn trước đó (nếu còn online) làm TX1
@@ -3904,7 +3911,7 @@ document.querySelectorAll('#cfr-capture-mode-chips .cfr-bw-chip').forEach(btn =>
             }
         } else {
             if (cfrState.profile === 'demo' && Number(cfrState.probe_interval_ms) === 20) {
-                cfrState.probe_interval_ms = 10;
+                cfrState.probe_interval_ms = 3;
             }
             multiSummaryData = null;
             multiDopplerMap = {};
@@ -3943,8 +3950,8 @@ document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
                 cfrElements.bandwidthSelect.dispatchEvent(new Event('change'));
             }
         } else {
-            cfrState.probe_interval_ms = (cfrState.capture_mode === 'multi') ? 20 : 10;
-            cfrState.probe_protocol = 'mixed';
+            cfrState.probe_interval_ms = (cfrState.capture_mode === 'multi') ? 20 : 3;
+            cfrState.probe_protocol = (cfrState.capture_mode === 'multi') ? 'mixed' : 'icmp';
             cfrState.record_raw = false;
         }
         renderCfrUI();
@@ -3952,11 +3959,12 @@ document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
 });
 document.querySelectorAll('#cfr-rate-chips .cfr-bw-chip').forEach(btn => {
     btn.addEventListener('click', () => {
-        const ms = parseInt(btn.dataset.ms, 10) || 10;
+        const ms = parseInt(btn.dataset.ms, 10) || 3;
         cfrState.probe_interval_ms = ms;
+        cfrState.probe_protocol = (cfrState.profile === 'dataset' || ms < 10) ? 'icmp' : 'mixed';
         renderCfrUI();
         if (cfrState.running) {
-            const effPeriod = (cfrState.profile === 'dataset') ? 0 : (cfrState.capture_mode === 'multi' ? ms : 10);
+            const effPeriod = (cfrState.profile === 'dataset' || ms < 10) ? 0 : (cfrState.capture_mode === 'multi' ? ms : 10);
             fetch('/api/cfr', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },

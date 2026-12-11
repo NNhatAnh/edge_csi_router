@@ -627,7 +627,7 @@ void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CS
             ctx->motion_detector.setSharedOrigin(ctx->shared_tsf_origin_us, ctx->shared_host_origin_ns);
         }
         ctx->motion_detector.update(frame);
-        ctx->wave_detector.update(frame);
+        // WaveDetector RF trong daemon đã chuyển sang wake_native; bỏ qua cập nhật rỗng để giảm tải CPU ở 3 ms
         ctx->distance_estimator.setChannelBandwidth(frame.channel_bw);
 
         const std::string cap_iface = !ctx->iface.empty()
@@ -852,7 +852,7 @@ void WebServer::publish(const CSIData &frame) {
 
     {
         std::lock_guard<std::mutex> qlock(ctx->inbox_mutex);
-        constexpr size_t kMaxInboxFrames = 128;
+        constexpr size_t kMaxInboxFrames = 512;
         if (ctx->inbox.size() >= kMaxInboxFrames) {
             ctx->inbox.pop_front();
         }
@@ -1573,11 +1573,11 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         }
         const bool is_multi_mode = (capture_mode == "multi");
 
-        int period = is_dataset ? 0 : (is_multi_mode ? 20 : 10);
+        int period = is_dataset ? 0 : (is_multi_mode ? 20 : 0);
         int bandwidth = is_dataset ? 2 : 0;
         int method_id = 0;
-        int probe_interval_ms = is_dataset ? 3 : (is_multi_mode ? 20 : 10);
-        std::string probe_protocol = is_dataset ? "icmp" : "mixed";
+        int probe_interval_ms = is_dataset ? 3 : (is_multi_mode ? 20 : 3);
+        std::string probe_protocol = is_dataset ? "icmp" : "icmp";
         bool auto_probe = true;
         bool record_raw = is_dataset;
         bool strict_80mhz = is_dataset;
@@ -1585,17 +1585,25 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         int lease_sec = 0;
 
         bool has_bandwidth_param = extractJsonInt(body, "bandwidth", bandwidth);
-        extractJsonInt(body, "period", period);
+        bool has_period_param = extractJsonInt(body, "period", period);
         extractJsonInt(body, "probe_interval_ms", probe_interval_ms);
-        extractJsonString(body, "probe_protocol", probe_protocol);
+        bool has_protocol_param = extractJsonString(body, "probe_protocol", probe_protocol);
         if (!extractJsonInt(body, "method", method_id)) {
             extractJsonInt(body, "method_id", method_id);
         }
         extractJsonBool(body, "auto_probe", auto_probe);
         extractJsonBool(body, "record_raw", record_raw);
         extractJsonBool(body, "strict_80mhz", strict_80mhz);
-        extractJsonBool(body, "filter_mac", filter_mac);
+        bool has_filter_mac_param = extractJsonBool(body, "filter_mac", filter_mac);
         extractJsonInt(body, "lease_sec", lease_sec);
+
+        if (probe_interval_ms < 10) {
+            if (!has_period_param) period = 0;
+            if (!has_protocol_param) probe_protocol = "icmp";
+            if (!has_filter_mac_param) filter_mac = true;
+        } else if (!is_dataset && !has_protocol_param) {
+            probe_protocol = "mixed";
+        }
 
         if (is_multi_mode) {
             if (req_targets.empty() && !mac.empty() && mac != "auto") {

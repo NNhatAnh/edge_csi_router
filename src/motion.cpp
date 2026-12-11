@@ -8,11 +8,13 @@
 #include <sstream>
 
 namespace {
-constexpr double kFs = 100.0;
+constexpr double kFs100 = 100.0;
+constexpr double kFs250 = 250.0;
 constexpr double kHalfLambda = 0.5 * (3.0e8 / 5.22e9); // 0.0287356 m ở 5.22 GHz
-constexpr size_t kNoverlap = 56;
-constexpr size_t kHopSamples = MotionDetector::kStftNperseg - kNoverlap; // 8 -> 0.08 s
-constexpr size_t kWinSamples = 160;                                     // 1.6 s @ 100 Hz
+constexpr size_t kHopSamples100 = 8;                  // 0.08 s @ 100 Hz
+constexpr size_t kHopSamples250 = 20;                 // 0.08 s @ 250 Hz
+constexpr size_t kWinSamples100 = 160;                // 1.6 s @ 100 Hz
+constexpr size_t kWinSamples250 = 400;                // 1.6 s @ 250 Hz
 constexpr double kWinS = 1.6;
 constexpr double kStepS = 0.25;
 constexpr double kLeftCtx = 0.20;
@@ -24,8 +26,14 @@ constexpr size_t kMinPacketsInWin = 32;
 constexpr double kGlitchDropDb = 10.0;
 constexpr double kPi = 3.14159265358979323846;
 
-constexpr size_t kCalTargetPackets = 160; // ~1.8 - 2.5s @ 85 Hz
-constexpr size_t kCalMaxPackets = 260;
+// Hiệu chuẩn & bộ đệm theo thời gian thực để tương thích cả 10 ms (~100 Hz) lẫn 3 ms (~276-333 Hz)
+constexpr double kCalTargetDurationS = 1.6;
+constexpr double kCalMaxDurationS = 2.6;
+constexpr size_t kCalMinPackets = 40;
+constexpr double kPacketBufferMaxAgeS = 5.5;
+constexpr size_t kPacketBufferMaxCount = 2400;
+constexpr double kHighRateThresholdHz = 180.0; // >= 180 Hz (chu kỳ 3-5 ms) -> dùng lưới 250 Hz + 256-pt FFT
+constexpr double kAntiAliasRateHz = 110.0;     // > 110 Hz -> lọc LPF 40 Hz trước khi xuống lưới 100 Hz
 
 // Ngưỡng chuyển nhánh Vĩ mô trên thang năng lượng Doppler 42 sóng (0..35 dB)
 constexpr float kEnterMacroEnergyDb = 6.5f;
@@ -37,28 +45,36 @@ constexpr size_t kMacroExitCols = 6;
 
 const std::array<int, 4> kBlockOrder = {0, 1, 3, 2};
 
-// Butterworth Thông cao bậc 4 (fc = 2.0 Hz @ 100 Hz)
-const std::array<std::array<double, 6>, 2> kSosHp2 = {{
-    {0.9211271874851805, -1.842254374970361, 0.9211271874851805, 1.0, -1.8934156010225003, 0.9084644129492953},
-    {0.9211271874851805, -1.842254374970361, 0.9211271874851805, 1.0, -1.7783134881394351, 0.7924474718329471}
-}};
+// Thiết kế bộ lọc Butterworth bậc 4 (2 tầng SOS) bằng biến đổi song tuyến
+std::vector<std::array<double, 6>> buildButterworthSos4(bool highpass, double fc, double fs) {
+    const double wd = 2.0 * fs * std::tan(kPi * fc / fs);
+    const double K = 2.0 * fs;
+    const std::array<double, 2> angles = {5.0 * kPi / 8.0, 7.0 * kPi / 8.0};
+    std::vector<std::array<double, 6>> sos;
+    sos.reserve(2);
+    for (double ang : angles) {
+        const double re = std::cos(ang);
+        const double a1_s = -2.0 * wd * re;
+        const double a0_s = wd * wd;
+        const double den0 = K * K + a1_s * K + a0_s;
+        if (highpass) {
+            sos.push_back({(K * K) / den0, (-2.0 * K * K) / den0, (K * K) / den0,
+                           1.0, (2.0 * a0_s - 2.0 * K * K) / den0, (K * K - a1_s * K + a0_s) / den0});
+        } else {
+            sos.push_back({a0_s / den0, (2.0 * a0_s) / den0, a0_s / den0,
+                           1.0, (2.0 * a0_s - 2.0 * K * K) / den0, (K * K - a1_s * K + a0_s) / den0});
+        }
+    }
+    return sos;
+}
 
-// Butterworth Thông dải bậc 4 (2.0 - 25.0 Hz @ 100 Hz)
-const std::array<std::array<double, 6>, 4> kSosBp = {{
-    {0.5185973319084708, 0.0, -0.5185973319084708, 1.0, -1.9010770239721422, 0.9166483995980822},
-    {0.5185973319084708, 0.0, -0.5185973319084708, 1.0, -0.022338233168739296, 0.4905112603903249},
-    {0.5185973319084708, 0.0, -0.5185973319084708, 1.0, -1.7581297267256453, 0.775717749070452},
-    {0.5185973319084708, 0.0, -0.5185973319084708, 1.0, -0.12041208909055363, 0.05609974748408158}
-}};
-
-template <size_t NSec>
-std::vector<double> sosfiltfilt(const std::array<std::array<double, 6>, NSec> &sos,
-                                const std::vector<double> &x) {
+std::vector<double> sosfiltfiltVec(const std::vector<std::array<double, 6>> &sos,
+                                   const std::vector<double> &x) {
     const size_t n = x.size();
-    if (n < 6)
+    if (n < 6 || sos.empty())
         return x;
 
-    const size_t pad = std::min(n - 1, static_cast<size_t>(15));
+    const size_t pad = std::min(n - 1, static_cast<size_t>(24));
     std::vector<double> work(n + 2 * pad);
     for (size_t i = 0; i < pad; ++i)
         work[i] = 2.0 * x[0] - x[pad - i];
@@ -68,9 +84,9 @@ std::vector<double> sosfiltfilt(const std::array<std::array<double, 6>, NSec> &s
         work[pad + n + i] = 2.0 * x[n - 1] - x[n - 2 - i];
 
     auto runSos = [&](std::vector<double> &sig) {
-        for (size_t s = 0; s < NSec; ++s) {
-            const double b0 = sos[s][0], b1 = sos[s][1], b2 = sos[s][2];
-            const double a1 = sos[s][4], a2 = sos[s][5];
+        for (const auto &sec : sos) {
+            const double b0 = sec[0], b1 = sec[1], b2 = sec[2];
+            const double a1 = sec[4], a2 = sec[5];
             double z1 = 0.0, z2 = 0.0;
             for (size_t i = 0; i < sig.size(); ++i) {
                 const double xi = sig[i];
@@ -87,6 +103,43 @@ std::vector<double> sosfiltfilt(const std::array<std::array<double, 6>, NSec> &s
     runSos(work);
     std::reverse(work.begin(), work.end());
     return std::vector<double>(work.begin() + pad, work.begin() + pad + n);
+}
+
+// Radix-2 Cooley-Tukey FFT tại chỗ (N là lũy thừa của 2: 128 hoặc 256)
+void fftInPlace(std::vector<double> &re, std::vector<double> &im) {
+    const size_t n = re.size();
+    for (size_t i = 1, j = 0; i < n; ++i) {
+        size_t bit = n >> 1;
+        for (; j & bit; bit >>= 1)
+            j ^= bit;
+        j ^= bit;
+        if (i < j) {
+            std::swap(re[i], re[j]);
+            std::swap(im[i], im[j]);
+        }
+    }
+    for (size_t len = 2; len <= n; len <<= 1) {
+        const double ang = -2.0 * kPi / static_cast<double>(len);
+        const double wlen_r = std::cos(ang);
+        const double wlen_i = std::sin(ang);
+        for (size_t i = 0; i < n; i += len) {
+            double wr = 1.0, wi = 0.0;
+            const size_t half = len >> 1;
+            for (size_t j = 0; j < half; ++j) {
+                const size_t u = i + j;
+                const size_t v = u + half;
+                const double vr = re[v] * wr - im[v] * wi;
+                const double vi = re[v] * wi + im[v] * wr;
+                re[v] = re[u] - vr;
+                im[v] = im[u] - vi;
+                re[u] += vr;
+                im[u] += vi;
+                const double next_wr = wr * wlen_r - wi * wlen_i;
+                wi = wr * wlen_i + wi * wlen_r;
+                wr = next_wr;
+            }
+        }
+    }
 }
 
 bool hasValidCsiSamples(const CSIData &frame) {
@@ -185,7 +238,6 @@ void applySandwichOutlierGuard(const std::vector<std::array<float, 208>> &shapes
         if (shape_ok[mi] && !is_outlier[mi]) ++valid_ok;
         if (is_outlier[mi]) ++masked;
     }
-    // Không bao giờ che vượt quá ngưỡng an toàn để tránh làm rỗng nội suy
     if (masked == 0 || valid_ok < std::max<size_t>(16, M / 3)) return;
 
     for (size_t mi = 0; mi < M; ++mi) {
@@ -226,29 +278,64 @@ void MotionDetector::initBasis() {
     if (basis_ready_)
         return;
 
-    std::array<double, kStftNperseg> hann{};
-    double win_sum = 0.0;
-    for (size_t i = 0; i < kStftNperseg; ++i) {
-        hann[i] = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(kStftNperseg)));
-        win_sum += hann[i];
-    }
-    spec_scale_sq_ = 1.0 / (win_sum * win_sum);
+    sos_hp2_100_ = buildButterworthSos4(true, 2.0, kFs100);
+    auto lp25_100 = buildButterworthSos4(false, 25.0, kFs100);
+    sos_bp_100_ = sos_hp2_100_;
+    sos_bp_100_.insert(sos_bp_100_.end(), lp25_100.begin(), lp25_100.end());
 
-    // 27 Doppler bins: 2.5 <= f <= 45.0 Hz (k = 2..28, df = 100/64 = 1.5625 Hz)
-    size_t bi = 0;
-    for (int k = 0; k <= 32 && bi < kNumDopplerBins; ++k) {
-        const double f = static_cast<double>(k) * (kFs / static_cast<double>(kStftNperseg));
-        if (f >= 2.5 && f <= 45.0) {
-            doppler_freqs_[bi] = f;
-            for (size_t m = 0; m < kStftNperseg; ++m) {
-                const double ang = 2.0 * kPi * static_cast<double>(k * m) / static_cast<double>(kStftNperseg);
-                cos_dft_[bi][m] = hann[m] * std::cos(ang);
-                sin_dft_[bi][m] = hann[m] * std::sin(ang);
-            }
-            ++bi;
+    sos_hp2_250_ = buildButterworthSos4(true, 2.0, kFs250);
+    auto lp25_250 = buildButterworthSos4(false, 25.0, kFs250);
+    sos_bp_250_ = sos_hp2_250_;
+    sos_bp_250_.insert(sos_bp_250_.end(), lp25_250.begin(), lp25_250.end());
+    sos_lp40_250_ = buildButterworthSos4(false, 40.0, kFs250);
+
+    double sum_100 = 0.0;
+    for (size_t i = 0; i < kStftNperseg100; ++i) {
+        hann_100_[i] = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(kStftNperseg100)));
+        sum_100 += hann_100_[i];
+    }
+    spec_scale_sq_100_ = 1.0 / (sum_100 * sum_100);
+
+    double sum_250 = 0.0;
+    for (size_t i = 0; i < kStftNperseg250; ++i) {
+        hann_250_[i] = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(kStftNperseg250)));
+        sum_250 += hann_250_[i];
+    }
+    spec_scale_sq_250_ = 1.0 / (sum_250 * sum_250);
+
+    configureFrequencyAxis(kFs100);
+    basis_ready_ = true;
+}
+
+void MotionDetector::configureFrequencyAxis(double fs_hz) {
+    const double target_fs = (fs_hz >= kHighRateThresholdHz) ? kFs250 : kFs100;
+    const bool changed = (std::abs(target_fs - active_fs_hz_) > 1.0);
+
+    active_fs_hz_ = target_fs;
+    if (target_fs >= 200.0) {
+        active_nfft_ = kStftNfft250; // 256 điểm FFT @ 250 Hz -> df = 0.9765625 Hz
+        active_bins_ = 55;           // 55 băng ghép cặp [3..112]: 3.42 .. 108.89 Hz (step 1.953 Hz)
+        const double df = kFs250 / static_cast<double>(kStftNfft250);
+        for (size_t bi = 0; bi < active_bins_; ++bi) {
+            doppler_freqs_[bi] = (3.5 + 2.0 * static_cast<double>(bi)) * df;
+        }
+    } else {
+        active_nfft_ = kStftNfft100; // 128 điểm FFT @ 100 Hz -> df = 0.78125 Hz
+        active_bins_ = 55;           // 55 bin [3..57]: 2.34 .. 44.53 Hz
+        const double df = kFs100 / static_cast<double>(kStftNfft100);
+        for (size_t bi = 0; bi < active_bins_; ++bi) {
+            doppler_freqs_[bi] = static_cast<double>(3 + bi) * df;
         }
     }
-    basis_ready_ = true;
+
+    if (changed) {
+        trace_cols_.clear();
+        floor_calibrated_ = false;
+        floor_adapt_cols_ = 0;
+        macro_enter_cols_ = 0;
+        macro_quiet_cols_ = 0;
+        ++doppler_version_;
+    }
 }
 
 void MotionDetector::setSharedOrigin(uint64_t tsf_origin_us, uint64_t host_origin_ns) {
@@ -271,18 +358,23 @@ void MotionDetector::reset() {
     next_start_s_ = 0.0;
     has_next_start_ = false;
     last_col_t_s_ = -1.0e18;
+    last_shared_t_s_ = -1.0e18;
 
     packets_.clear();
     cal_packets_.clear();
+    shared_100hz_.clear();
     tones_calibrated_ = false;
     floor_calibrated_ = false;
     quiet_floor_db_ = -38.0;
     flat_pos_in_b23_.fill(0);
+    last_raw_rate_hz_ = 0.0;
+    configureFrequencyAxis(kFs100);
 
     trace_cols_.clear();
     ++doppler_version_;
     macro_enter_cols_ = 0;
     macro_quiet_cols_ = 0;
+    floor_adapt_cols_ = 0;
 
     motion_calibrated_ = false;
     calibration_sample_stable_ = false;
@@ -307,6 +399,34 @@ void MotionDetector::reset() {
     fb_low_streak_ = 0;
 }
 
+size_t MotionDetector::getShared100HzWindow(double span_s, std::vector<SharedFrontendFrame> &out) const {
+    out.clear();
+    if (shared_100hz_.empty())
+        return 0;
+    const double cutoff = shared_100hz_.back().t_sec - span_s - 1.0e-6;
+    for (const auto &f : shared_100hz_) {
+        if (f.t_sec >= cutoff)
+            out.push_back(f);
+    }
+    return out.size();
+}
+
+bool MotionDetector::isMotionGateOpen(float gate_db, double span_s) const {
+    if (trace_cols_.empty())
+        return false;
+    const double cutoff = trace_cols_.back().t - span_s;
+    float peak = 0.0f;
+    for (auto it = trace_cols_.rbegin(); it != trace_cols_.rend(); ++it) {
+        if (it->t < cutoff)
+            break;
+        if (it->energy_db > peak)
+            peak = it->energy_db;
+        if (peak >= gate_db)
+            return true;
+    }
+    return false;
+}
+
 void MotionDetector::syncOutputFlags(CSIData &frame) const {
     frame.motion_window_samples = motion_window_samples_;
     frame.motion_ready = doppler_ready_ || !fb_decorr_win_.empty();
@@ -320,10 +440,13 @@ void MotionDetector::syncOutputFlags(CSIData &frame) const {
     frame.doppler_quiet_floor_db = static_cast<float>(quiet_floor_db_);
     frame.doppler_ready = doppler_ready_;
     frame.motion_calibrated = motion_calibrated_;
+    double cal_dur = 0.0;
+    if (cal_packets_.size() >= 2)
+        cal_dur = cal_packets_.back().t_sec - cal_packets_.front().t_sec;
     frame.motion_calibration_frames =
         motion_calibrated_
             ? 40
-            : std::min<size_t>(40, (cal_packets_.size() * 40) / kCalTargetPackets);
+            : std::min<size_t>(40, static_cast<size_t>((cal_dur / kCalTargetDurationS) * 40.0));
     frame.motion_calibration_stable = motion_calibrated_ || calibration_sample_stable_;
     frame.motion_threshold_high = motion_threshold_high_;
     frame.motion_threshold_low = motion_threshold_low_;
@@ -332,7 +455,10 @@ void MotionDetector::syncOutputFlags(CSIData &frame) const {
 
 void MotionDetector::calibrateTop42Tones() {
     const size_t n = cal_packets_.size();
-    if (n < 40)
+    if (n < kCalMinPackets)
+        return;
+    const double dur_s = cal_packets_.back().t_sec - cal_packets_.front().t_sec;
+    if (dur_s < kCalTargetDurationS)
         return;
 
     struct Cand {
@@ -374,9 +500,9 @@ void MotionDetector::calibrateTop42Tones() {
     std::sort(cands.begin(), cands.end(),
               [](const Cand &a, const Cand &b) { return a.std_db < b.std_db; });
 
-    // Nếu môi trường đang yên tĩnh (med_std <= 0.60 dB) hoặc đã đợi quá kCalMaxPackets -> chốt 42 sóng
+    // Nếu môi trường đang yên tĩnh (med_std <= 0.60 dB) hoặc đã đợi quá kCalMaxDurationS -> chốt 42 sóng
     const double check_std = cands.size() >= kFlatToneCount ? cands[kFlatToneCount / 2].std_db : 0.5;
-    if (check_std <= 0.60 || n >= kCalMaxPackets) {
+    if (check_std <= 0.60 || dur_s >= kCalMaxDurationS || n >= 800) {
         std::vector<int> tones_no_dc;
         tones_no_dc.reserve(208);
         for (int b : kBlockOrder) {
@@ -386,7 +512,6 @@ void MotionDetector::calibrateTop42Tones() {
             }
         }
 
-        // Xây ánh xạ vị trí trong Block 2-3 (312 cột = 3 chains x 104 tones)
         for (size_t f = 0; f < kFlatToneCount; ++f) {
             const Cand &cd = cands[std::min(f, cands.size() - 1)];
             flat_42_[f].chain = cd.chain;
@@ -411,7 +536,6 @@ void MotionDetector::calibrateTop42Tones() {
         tones_calibrated_ = true;
         calibration_sample_stable_ = true;
         if (check_std > 0.60) {
-            // Đã quá thời gian chờ khi người vẫn đi lại -> dùng sàn mặc định -38 dB và mở khóa ngay
             floor_calibrated_ = true;
             quiet_floor_db_ = -38.0;
             motion_calibrated_ = true;
@@ -455,6 +579,14 @@ bool MotionDetector::stepDopplerWindow() {
     if (max_gap > kMaxGapS + 1.0e-9)
         return false;
 
+    const double raw_rate_hz = static_cast<double>(t_in.size()) / kWinS;
+    last_raw_rate_hz_ = raw_rate_hz;
+    const bool high_rate = (raw_rate_hz >= kHighRateThresholdHz);
+    const bool need_anti_alias_40 = (raw_rate_hz > kAntiAliasRateHz);
+    if ((high_rate && active_fs_hz_ < 200.0) || (!high_rate && active_fs_hz_ >= 200.0)) {
+        configureFrequencyAxis(high_rate ? kFs250 : kFs100);
+    }
+
     const size_t M = sel.size();
 
     // Bước 4.2: group_validity (3 chains x 4 blocks, median trượt k = 9, drop = -10 dB)
@@ -490,7 +622,7 @@ bool MotionDetector::stepDopplerWindow() {
         }
     }
 
-    // Sandwich Outlier Guard: lọc xung tráo MAC cô lập 1-2 nhịp để Bước 4.5 nội suy mượt mà
+    // Sandwich Outlier Guard: lọc xung tráo MAC cô lập 1-2 nhịp
     std::vector<std::array<float, 208>> shapes(M);
     std::vector<uint8_t> shape_ok(M, 0);
     for (size_t mi = 0; mi < M; ++mi) {
@@ -502,9 +634,7 @@ bool MotionDetector::stepDopplerWindow() {
     }
     applySandwichOutlierGuard(shapes, shape_ok, valid_3x4);
 
-    // Bước 4.3 & 4.4: Tính trung bình AGC theo từng nhóm trên ĐỦ Block 2-3 (312 cột) trước khi trích 42 sóng
-    // Cụ thể: 6 nhóm (c in {0,1,2}, b in {2,3}) -> chỉ trừ mu trên đúng các cột của 42 sóng thuộc nhóm đó,
-    // nhưng giá trị mu vẫn tính chuẩn trên toàn bộ 52 tone ngoài DC của mỗi (c, b).
+    // Bước 4.3 & 4.4: Tính trung bình AGC theo từng nhóm trên Block 2-3
     std::vector<double> grp_mu(M * 12, 0.0);
     for (size_t mi = 0; mi < M; ++mi) {
         const Packet42 *p = sel[mi];
@@ -525,8 +655,12 @@ bool MotionDetector::stepDopplerWindow() {
         }
     }
 
-    // Bước 4.5 - 4.7 trên 42 sóng phẳng: fill_invalid -> Hampel(7, 3.0) -> nội suy lưới 100 Hz (160 điểm)
-    std::vector<std::vector<double>> a42(kFlatToneCount, std::vector<double>(kWinSamples, 0.0));
+    // Bước 4.5 - 4.7 trên 42 sóng phẳng: fill_invalid -> Hampel(7, 3.0) -> lưới 250 Hz / 100 Hz
+    const size_t n_grid_doppler = high_rate ? kWinSamples250 : kWinSamples100;
+    const double fs_doppler = high_rate ? kFs250 : kFs100;
+    std::vector<std::vector<double>> a_doppler(kFlatToneCount, std::vector<double>(n_grid_doppler, 0.0));
+    std::vector<std::vector<double>> a_shared_100(kFlatToneCount, std::vector<double>(kWinSamples100, 0.0));
+
     for (size_t f = 0; f < kFlatToneCount; ++f) {
         const int c = flat_42_[f].chain;
         const int t = flat_42_[f].tone;
@@ -578,61 +712,145 @@ bool MotionDetector::stepDopplerWindow() {
                 col_hampel[mi] = med;
         }
 
-        // Nội suy tuyến tính lên lưới đều 100 Hz
-        cur = 0;
-        for (size_t gi = 0; gi < kWinSamples; ++gi) {
-            const double tg = start + static_cast<double>(gi) / kFs;
-            while (cur + 1 < M && sel[cur + 1]->t_sec < tg)
-                ++cur;
-            const double t0 = sel[cur]->t_sec;
-            const size_t c1 = std::min(cur + 1, M - 1);
-            const double t1 = sel[c1]->t_sec;
-            const double w = (c1 > cur && t1 > t0) ? std::clamp((tg - t0) / (t1 - t0), 0.0, 1.0) : 0.0;
-            a42[f][gi] = (1.0 - w) * col_hampel[cur] + w * col_hampel[c1];
+        if (need_anti_alias_40) {
+            // Nội suy lên lưới 250 Hz trước khi lọc chống aliasing 40 Hz
+            std::vector<double> grid250(kWinSamples250, 0.0);
+            cur = 0;
+            for (size_t gi = 0; gi < kWinSamples250; ++gi) {
+                const double tg = start + static_cast<double>(gi) / kFs250;
+                while (cur + 1 < M && sel[cur + 1]->t_sec < tg)
+                    ++cur;
+                const double t0 = sel[cur]->t_sec;
+                const size_t c1 = std::min(cur + 1, M - 1);
+                const double t1 = sel[c1]->t_sec;
+                const double w = (c1 > cur && t1 > t0) ? std::clamp((tg - t0) / (t1 - t0), 0.0, 1.0) : 0.0;
+                grid250[gi] = (1.0 - w) * col_hampel[cur] + w * col_hampel[c1];
+            }
+            if (high_rate) {
+                a_doppler[f] = grid250;
+            }
+            // Nhánh chung 100 Hz (cho DeFallNet): lọc thông thấp 40 Hz rồi hạ mẫu 250 Hz -> 100 Hz (tỷ lệ 2.5)
+            const std::vector<double> aa_250 = sosfiltfiltVec(sos_lp40_250_, grid250);
+            for (size_t gi = 0; gi < kWinSamples100; ++gi) {
+                const double pos = static_cast<double>(gi) * 2.5;
+                const size_t i0 = std::min(static_cast<size_t>(pos), kWinSamples250 - 1);
+                const size_t i1 = std::min(i0 + 1, kWinSamples250 - 1);
+                const double w = pos - static_cast<double>(i0);
+                a_shared_100[f][gi] = (1.0 - w) * aa_250[i0] + w * aa_250[i1];
+            }
+            if (!high_rate) {
+                a_doppler[f] = a_shared_100[f];
+            }
+        } else {
+            // Tốc độ gói <= 110 Hz (ví dụ 10 ms): nội suy trực tiếp về lưới 100 Hz, không cần lọc 40 Hz
+            cur = 0;
+            for (size_t gi = 0; gi < kWinSamples100; ++gi) {
+                const double tg = start + static_cast<double>(gi) / kFs100;
+                while (cur + 1 < M && sel[cur + 1]->t_sec < tg)
+                    ++cur;
+                const double t0 = sel[cur]->t_sec;
+                const size_t c1 = std::min(cur + 1, M - 1);
+                const double t1 = sel[c1]->t_sec;
+                const double w = (c1 > cur && t1 > t0) ? std::clamp((tg - t0) / (t1 - t0), 0.0, 1.0) : 0.0;
+                a_shared_100[f][gi] = (1.0 - w) * col_hampel[cur] + w * col_hampel[c1];
+            }
+            a_doppler[f] = a_shared_100[f];
         }
     }
 
-    // Bước 5.1 & 5.2: Butterworth HP 2 Hz + BP 2-25 Hz + STFT (21 khung, mỗi khung 27 bin)
-    constexpr size_t n_frames = (kWinSamples / kHopSamples) + 1; // 21
-    std::vector<double> pb(kNumDopplerBins * n_frames, 0.0);
-    std::vector<double> rms_bp_sq(kWinSamples, 0.0);
+    // Đẩy các mẫu mới sạch ở lưới 100 Hz vào hàng đợi dùng chung cho DeFallNet
+    const double usable_end = end - kUsableMarginS;
+    for (size_t gi = 0; gi < kWinSamples100; ++gi) {
+        const double tg = start + static_cast<double>(gi) / kFs100;
+        if (tg > last_shared_t_s_ + 1.0e-6 && tg <= usable_end + 1.0e-6) {
+            last_shared_t_s_ = tg;
+            SharedFrontendFrame sf;
+            sf.t_sec = tg;
+            for (size_t f = 0; f < kFlatToneCount; ++f)
+                sf.a42[f] = static_cast<float>(a_shared_100[f][gi]);
+            shared_100hz_.push_back(std::move(sf));
+            while (shared_100hz_.size() > kShared100HzCapacity)
+                shared_100hz_.pop_front();
+        }
+    }
+
+    // Bước 5.1 & 5.2: Butterworth HP 2 Hz + BP 2-25 Hz + STFT Radix-2 FFT (256-pt @ 250 Hz hoặc 128-pt @ 100 Hz)
+    const size_t hop_samples = high_rate ? kHopSamples250 : kHopSamples100;
+    const size_t nperseg = high_rate ? kStftNperseg250 : kStftNperseg100;
+    const size_t nfft = active_nfft_;
+    const size_t n_frames = (n_grid_doppler / hop_samples) + 1; // 21 khung @ 0.08 s
+    const size_t k_min = 3;
+    const size_t k_max = high_rate ? 112 : 57; // 2.93..109.4 Hz @ 250 Hz, 2.34..44.5 Hz @ 100 Hz
+    const size_t n_fine_bins = k_max - k_min + 1;
+    const double df_fine = fs_doppler / static_cast<double>(nfft);
+    const double scale_sq = high_rate ? spec_scale_sq_250_ : spec_scale_sq_100_;
+
+    std::vector<uint8_t> eval_frame(n_frames, floor_calibrated_ ? 0 : 1);
+    if (floor_calibrated_) {
+        for (size_t ti = 0; ti < n_frames; ++ti) {
+            const double tj = start + static_cast<double>(ti * hop_samples) / fs_doppler;
+            if (tj > last_col_t_s_ + 1.0e-6 && tj <= usable_end + 1.0e-6)
+                eval_frame[ti] = 1;
+        }
+    }
+
+    std::vector<double> pb_fine(n_fine_bins * n_frames, 0.0);
+    std::vector<double> rms_bp_sq(n_grid_doppler, 0.0);
+    std::vector<double> fft_re(nfft, 0.0);
+    std::vector<double> fft_im(nfft, 0.0);
+
+    const auto &sos_hp = high_rate ? sos_hp2_250_ : sos_hp2_100_;
+    const auto &sos_bp = high_rate ? sos_bp_250_ : sos_bp_100_;
 
     for (size_t f = 0; f < kFlatToneCount; ++f) {
-        const std::vector<double> hp = sosfiltfilt(kSosHp2, a42[f]);
-        const std::vector<double> bp = sosfiltfilt(kSosBp, a42[f]);
-        for (size_t gi = 0; gi < kWinSamples; ++gi)
+        const std::vector<double> hp = sosfiltfiltVec(sos_hp, a_doppler[f]);
+        const std::vector<double> bp = sosfiltfiltVec(sos_bp, a_doppler[f]);
+        for (size_t gi = 0; gi < n_grid_doppler; ++gi)
             rms_bp_sq[gi] += bp[gi] * bp[gi];
 
         for (size_t ti = 0; ti < n_frames; ++ti) {
-            const int center = static_cast<int>(ti * kHopSamples);
-            const int seg_start = center - static_cast<int>(kStftNperseg / 2);
-            for (size_t bi = 0; bi < kNumDopplerBins; ++bi) {
-                double sr = 0.0, si = 0.0;
-                for (size_t m = 0; m < kStftNperseg; ++m) {
-                    const int src = seg_start + static_cast<int>(m);
-                    const double xv = (src >= 0 && src < static_cast<int>(kWinSamples)) ? hp[src] : 0.0;
-                    sr += xv * cos_dft_[bi][m];
-                    si -= xv * sin_dft_[bi][m];
-                }
-                pb[bi * n_frames + ti] += (sr * sr + si * si) * spec_scale_sq_;
+            if (!eval_frame[ti])
+                continue;
+            const int center = static_cast<int>(ti * hop_samples);
+            const int seg_start = center - static_cast<int>(nperseg / 2);
+            std::fill(fft_re.begin(), fft_re.end(), 0.0);
+            std::fill(fft_im.begin(), fft_im.end(), 0.0);
+            for (size_t m = 0; m < nperseg; ++m) {
+                const int src = seg_start + static_cast<int>(m);
+                const double xv = (src >= 0 && src < static_cast<int>(n_grid_doppler)) ? hp[src] : 0.0;
+                const double win = high_rate ? hann_250_[m] : hann_100_[m];
+                fft_re[m] = xv * win;
+            }
+            fftInPlace(fft_re, fft_im);
+            for (size_t ki = 0; ki < n_fine_bins; ++ki) {
+                const size_t k = k_min + ki;
+                pb_fine[ki * n_frames + ti] += (fft_re[k] * fft_re[k] + fft_im[k] * fft_im[k]) * scale_sq;
             }
         }
     }
-    for (double &v : pb)
+    for (double &v : pb_fine)
         v /= static_cast<double>(kFlatToneCount);
 
-    // Tự hiệu chuẩn sàn nhiễu tĩnh trên cửa sổ STFT sạch đầu tiên (kẹp an toàn trong [-38.5, -28.0] dB)
+    // Số bin thuộc dải thấp 2.5..45 Hz dùng để giữ chuẩn thang năng lượng & Quiet Floor nhất quán
+    size_t low_band_count = 0;
+    for (size_t ki = 0; ki < n_fine_bins; ++ki) {
+        if (static_cast<double>(k_min + ki) * df_fine <= 45.5)
+            ++low_band_count;
+    }
+    low_band_count = std::max<size_t>(1, low_band_count);
+
+    // Tự hiệu chuẩn sàn nhiễu tĩnh trên cửa sổ STFT sạch đầu tiên
     if (!floor_calibrated_) {
         std::vector<double> raw_dbs;
         raw_dbs.reserve(n_frames);
         for (size_t ti = 0; ti < n_frames; ++ti) {
-            double tot_p = 0.0;
-            for (size_t bi = 0; bi < kNumDopplerBins; ++bi)
-                tot_p += pb[bi * n_frames + ti];
-            raw_dbs.push_back(10.0 * std::log10(tot_p / static_cast<double>(kNumDopplerBins) + 1.0e-12));
+            double low_p = 0.0;
+            for (size_t ki = 0; ki < low_band_count; ++ki)
+                low_p += pb_fine[ki * n_frames + ti];
+            raw_dbs.push_back(10.0 * std::log10(low_p / static_cast<double>(low_band_count) + 1.0e-12));
         }
         const double med_raw = medianVal(std::move(raw_dbs));
-        quiet_floor_db_ = std::clamp(med_raw, -38.5, -28.0);
+        quiet_floor_db_ = std::clamp(med_raw, -45.0, -24.0);
         floor_calibrated_ = true;
         motion_calibrated_ = true;
     }
@@ -641,53 +859,78 @@ bool MotionDetector::stepDopplerWindow() {
     std::vector<double> v_raw(n_frames, 0.0);
     std::vector<double> f90_gated(n_frames, 0.0);
     std::vector<double> e_db(n_frames, 0.0);
-    std::vector<std::array<float, kNumDopplerBins>> spec_cols(n_frames);
+    std::vector<double> raw_low_db(n_frames, -38.0);
+    std::vector<std::array<float, kMaxDopplerBins>> spec_cols(n_frames);
 
     for (size_t ti = 0; ti < n_frames; ++ti) {
+        if (!eval_frame[ti])
+            continue;
         double tot_p = 0.0;
-        for (size_t bi = 0; bi < kNumDopplerBins; ++bi) {
-            const double pv = pb[bi * n_frames + ti];
+        double low_p = 0.0;
+        for (size_t ki = 0; ki < n_fine_bins; ++ki) {
+            const double pv = pb_fine[ki * n_frames + ti];
             tot_p += pv;
-            const double cell_db = std::clamp(10.0 * std::log10(pv + 1.0e-12) - quiet_floor_db_, 0.0, 35.0);
-            spec_cols[ti][bi] = static_cast<float>(cell_db);
+            if (ki < low_band_count)
+                low_p += pv;
         }
-        const double mean_p = tot_p / static_cast<double>(kNumDopplerBins);
-        e_db[ti] = std::clamp(10.0 * std::log10(mean_p + 1.0e-12) - quiet_floor_db_, 0.0, 35.0);
+        if (high_rate) {
+            for (size_t bi = 0; bi < active_bins_; ++bi) {
+                const size_t ki0 = 2 * bi;
+                const size_t ki1 = std::min(ki0 + 1, n_fine_bins - 1);
+                const double pv = 0.5 * (pb_fine[ki0 * n_frames + ti] + pb_fine[ki1 * n_frames + ti]);
+                const double cell_db = std::clamp(10.0 * std::log10(pv + 1.0e-12) - quiet_floor_db_, 0.0, 35.0);
+                spec_cols[ti][bi] = static_cast<float>(cell_db);
+            }
+        } else {
+            for (size_t bi = 0; bi < active_bins_; ++bi) {
+                const double pv = pb_fine[bi * n_frames + ti];
+                const double cell_db = std::clamp(10.0 * std::log10(pv + 1.0e-12) - quiet_floor_db_, 0.0, 35.0);
+                spec_cols[ti][bi] = static_cast<float>(cell_db);
+            }
+        }
+
+        const double mean_low = low_p / static_cast<double>(low_band_count);
+        const double mean_full = tot_p / static_cast<double>(n_fine_bins);
+        raw_low_db[ti] = 10.0 * std::log10(mean_low + 1.0e-12);
+        const double raw_eff = std::max(mean_low, mean_full);
+        e_db[ti] = std::clamp(10.0 * std::log10(raw_eff + 1.0e-12) - quiet_floor_db_, 0.0, 35.0);
 
         const double e_lin = std::max(0.0, e_db[ti] - 2.0);
         const double gate = (e_lin * e_lin) / (e_lin * e_lin + 16.0);
         const double safe_tot = std::max(tot_p, 1.0e-12);
         double csum = 0.0;
-        double f90_raw = doppler_freqs_.back();
+        double f90_raw = static_cast<double>(k_max) * df_fine;
         bool found90 = false;
         double f_cent = 0.0;
-        for (size_t bi = 0; bi < kNumDopplerBins; ++bi) {
-            const double pv = pb[bi * n_frames + ti];
+        for (size_t ki = 0; ki < n_fine_bins; ++ki) {
+            const double pv = pb_fine[ki * n_frames + ti];
+            const double fk = static_cast<double>(k_min + ki) * df_fine;
             csum += pv;
             if (!found90 && csum >= 0.90 * safe_tot) {
-                f90_raw = doppler_freqs_[bi];
+                f90_raw = fk;
                 found90 = true;
             }
-            f_cent += doppler_freqs_[bi] * pv;
+            f_cent += fk * pv;
         }
         f_cent /= safe_tot;
         f90_gated[ti] = f90_raw * gate;
         v_raw[ti] = std::clamp(kHalfLambda * (0.65 * f_cent + 0.35 * f90_raw) * gate, 0.0, 4.5);
     }
 
-    // Savitzky-Golay (5, 2): [-3, 12, 17, 12, -3]/35
+    // Savitzky-Golay (5, 2) làm mượt vận tốc
     std::vector<double> v_smooth = v_raw;
     for (size_t ti = 2; ti + 2 < n_frames; ++ti) {
-        v_smooth[ti] = std::clamp((-3.0 * v_raw[ti - 2] + 12.0 * v_raw[ti - 1] + 17.0 * v_raw[ti] +
-                                   12.0 * v_raw[ti + 1] - 3.0 * v_raw[ti + 2]) / 35.0,
-                                  0.0, 4.5);
+        if (eval_frame[ti - 2] && eval_frame[ti - 1] && eval_frame[ti] && eval_frame[ti + 1] && eval_frame[ti + 2]) {
+            v_smooth[ti] = std::clamp((-3.0 * v_raw[ti - 2] + 12.0 * v_raw[ti - 1] + 17.0 * v_raw[ti] +
+                                       12.0 * v_raw[ti + 1] - 3.0 * v_raw[ti + 2]) / 35.0,
+                                      0.0, 4.5);
+        }
     }
 
     // Bước 6: Cắt bỏ 0.12 s mép zero-pad và nối cột mới sạch vào trace_cols_
     bool pushed = false;
-    const double usable_end = end - kUsableMarginS;
     for (size_t ti = 0; ti < n_frames; ++ti) {
-        const double tj = start + static_cast<double>(ti * kHopSamples) / kFs;
+        const double tj = start + static_cast<double>(ti * hop_samples) / fs_doppler;
         if (tj > last_col_t_s_ + 1.0e-6 && tj <= usable_end + 1.0e-6) {
             last_col_t_s_ = tj;
             DopplerCol col;
@@ -696,24 +939,26 @@ bool MotionDetector::stepDopplerWindow() {
             col.f90_hz = static_cast<float>(f90_gated[ti]);
             col.energy_db = static_cast<float>(e_db[ti]);
             col.velocity_mps = static_cast<float>(v_smooth[ti]);
-            const size_t gi = std::min(ti * kHopSamples, kWinSamples - 1);
+            const size_t gi = std::min(ti * hop_samples, n_grid_doppler - 1);
             col.rms_db = static_cast<float>(std::sqrt(rms_bp_sq[gi] / static_cast<double>(kFlatToneCount)));
             trace_cols_.push_back(std::move(col));
             while (trace_cols_.size() > kTraceCapacity)
                 trace_cols_.pop_front();
             pushed = true;
 
+            const auto &bk_cur = trace_cols_.back();
             // Cập nhật trạng thái chuyển nhánh Vĩ mô trên từng cột sạch 0.08 s
             const bool is_active =
-                (col.energy_db >= kEnterMacroEnergyDb) ||
-                (col.energy_db >= kEnterMacroSoftDb && col.f90_hz >= kEnterMacroSoftF90);
+                (bk_cur.energy_db >= kEnterMacroEnergyDb) ||
+                (bk_cur.energy_db >= kEnterMacroSoftDb && bk_cur.f90_hz >= kEnterMacroSoftF90);
             if (is_active) {
                 macro_quiet_cols_ = 0;
+                floor_adapt_cols_ = 0;
                 if (++macro_enter_cols_ >= kMacroEnterCols) {
                     presence_detected_ = true;
                     macro_enter_cols_ = kMacroEnterCols;
                 }
-            } else if (col.energy_db <= kExitMacroEnergyDb) {
+            } else if (bk_cur.energy_db <= kExitMacroEnergyDb) {
                 macro_enter_cols_ = 0;
                 if (++macro_quiet_cols_ >= kMacroExitCols) {
                     presence_detected_ = false;
@@ -721,6 +966,15 @@ bool MotionDetector::stepDopplerWindow() {
                 }
             } else {
                 macro_enter_cols_ = 0;
+            }
+
+            // Adaptive Quiet Floor (Leaky Baseline): khi phòng yên tĩnh kéo dài >= 2.0 s, tự bám nền chậm
+            if (!presence_detected_ && bk_cur.energy_db <= 2.2f) {
+                if (++floor_adapt_cols_ >= 25) {
+                    quiet_floor_db_ = std::clamp(0.985 * quiet_floor_db_ + 0.015 * raw_low_db[ti], -45.0, -24.0);
+                }
+            } else {
+                floor_adapt_cols_ = 0;
             }
         }
     }
@@ -868,7 +1122,7 @@ void MotionDetector::update(CSIData &frame) {
         return;
     }
 
-    // Lọc bỏ gói khuyết subband hoặc khung IQ toàn 0 (giữ cả gói AGC 0/64 có CSI hợp lệ)
+    // Lọc bỏ gói khuyết subband hoặc khung IQ toàn 0
     if (frame.is_partial_bw || !hasValidCsiSamples(frame)) {
         syncOutputFlags(frame);
         return;
@@ -907,14 +1161,13 @@ void MotionDetector::update(CSIData &frame) {
             syncOutputFlags(frame);
             return;
         }
-        // Xử lý quấn vòng / reset TSF: bám theo đồng hồ đơn điệu chung của phiên thu
-        double host_t = latest_t_s_ + 0.011;
+        double host_t = latest_t_s_ + 0.004;
         if (has_shared_origin_ && host_ns > shared_host_origin_ns_) {
             host_t = static_cast<double>(host_ns - shared_host_origin_ns_) * 1.0e-9;
         } else if (last_host_ns_ > 0 && host_ns > last_host_ns_) {
             host_t = latest_t_s_ + static_cast<double>(host_ns - last_host_ns_) * 1.0e-9;
         }
-        time_shift_s_ = std::max(latest_t_s_ + 0.005, host_t);
+        time_shift_s_ = std::max(latest_t_s_ + 0.003, host_t);
         tsf_origin_us_ = tsf;
     }
     const double t_sec = time_shift_s_ + static_cast<double>(tsf - tsf_origin_us_) * 1.0e-6;
@@ -944,14 +1197,16 @@ void MotionDetector::update(CSIData &frame) {
     }
 
     packets_.push_back(pkt);
-    while (packets_.size() > 600 || (!packets_.empty() && (t_sec - packets_.front().t_sec > 4.0))) {
+    while (packets_.size() > kPacketBufferMaxCount ||
+           (!packets_.empty() && (t_sec - packets_.front().t_sec > kPacketBufferMaxAgeS))) {
         packets_.pop_front();
     }
     motion_window_samples_ = packets_.size();
 
     if (!tones_calibrated_) {
         cal_packets_.push_back(pkt);
-        if (cal_packets_.size() >= kCalTargetPackets) {
+        if (cal_packets_.size() >= kCalMinPackets &&
+            (cal_packets_.back().t_sec - cal_packets_.front().t_sec >= kCalTargetDurationS)) {
             calibrateTop42Tones();
         }
         if (!tones_calibrated_) {
@@ -960,7 +1215,6 @@ void MotionDetector::update(CSIData &frame) {
         }
     }
 
-    // Thực thi cửa sổ trượt Doppler 1,6 s / 0,25 s
     while (stepDopplerWindow()) {
     }
 
@@ -981,11 +1235,18 @@ std::string MotionDetector::getDopplerSnapshotJson(bool compact) const {
             slice.push_back(&col);
     }
 
+    const bool gate_open = isMotionGateOpen(4.5f, 5.0);
+
     oss << "{\"span_s\":10.0,\"end_t\":" << end_t
         << ",\"ready\":" << (doppler_ready_ ? "true" : "false")
         << ",\"quiet_floor_db\":" << quiet_floor_db_
+        << ",\"doppler_fs_hz\":" << active_fs_hz_
+        << ",\"doppler_fft_size\":" << active_nfft_
+        << ",\"raw_rate_hz\":" << last_raw_rate_hz_
+        << ",\"motion_gate_open\":" << (gate_open ? "true" : "false")
+        << ",\"shared_100hz_samples\":" << shared_100hz_.size()
         << ",\"freqs_hz\":[";
-    for (size_t i = 0; i < kNumDopplerBins; ++i) {
+    for (size_t i = 0; i < active_bins_; ++i) {
         if (i) oss << ',';
         oss << doppler_freqs_[i];
     }
@@ -999,7 +1260,7 @@ std::string MotionDetector::getDopplerSnapshotJson(bool compact) const {
     for (size_t j = 0; j < slice.size(); ++j) {
         if (j) oss << ',';
         oss << '[';
-        for (size_t i = 0; i < kNumDopplerBins; ++i) {
+        for (size_t i = 0; i < active_bins_; ++i) {
             if (i) oss << ',';
             oss << safeVal(slice[j]->db[i]);
         }

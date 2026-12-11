@@ -10,10 +10,19 @@
 
 class MotionDetector {
   public:
-    static constexpr size_t kNumDopplerBins = 27;   // 3.125 .. 43.75 Hz
+    static constexpr size_t kMaxDopplerBins = 56;
     static constexpr size_t kFlatToneCount = 42;
-    static constexpr size_t kStftNperseg = 64;
+    static constexpr size_t kStftNperseg100 = 64;   // 0.64 s @ 100 Hz
+    static constexpr size_t kStftNperseg250 = 160;  // 0.64 s @ 250 Hz
+    static constexpr size_t kStftNfft100 = 128;     // 0.78125 Hz/bin
+    static constexpr size_t kStftNfft250 = 256;     // 0.9765625 Hz/bin
     static constexpr size_t kTraceCapacity = 220;   // ~17.6 s @ 0.08 s/col
+    static constexpr size_t kShared100HzCapacity = 600; // 6.0 s @ 100 Hz (cho DeFallNet 5 s)
+
+    struct SharedFrontendFrame {
+        double t_sec = 0.0;
+        std::array<float, kFlatToneCount> a42{};
+    };
 
     MotionDetector();
     void update(CSIData &frame);
@@ -21,6 +30,12 @@ class MotionDetector {
     void setSharedOrigin(uint64_t tsf_origin_us, uint64_t host_origin_ns);
     std::string getDopplerSnapshotJson(bool compact = false) const;
     uint64_t getDopplerVersion() const { return doppler_version_; }
+
+    // Đầu ra tiền xử lý dùng chung 100 Hz (đã lọc chống aliasing 40 Hz khi packet_rate > 110 Hz)
+    size_t getShared100HzWindow(double span_s, std::vector<SharedFrontendFrame> &out) const;
+    bool isMotionGateOpen(float gate_db = 4.5f, double span_s = 5.0) const;
+    double getActiveFsHz() const { return active_fs_hz_; }
+    double getRawPacketRateHz() const { return last_raw_rate_hz_; }
 
   private:
     struct Packet42 {
@@ -37,7 +52,7 @@ class MotionDetector {
 
     struct DopplerCol {
         double t = 0.0;
-        std::array<float, kNumDopplerBins> db{};
+        std::array<float, kMaxDopplerBins> db{};
         float f90_hz = 0.0f;
         float energy_db = 0.0f;
         float rms_db = 0.0f;
@@ -45,12 +60,24 @@ class MotionDetector {
         float accel_mps2 = 0.0f;
     };
 
-    // Precomputed STFT DFT basis & B23 mapping
+    // Precomputed filter SOS & Hann/FFT basis
     bool basis_ready_ = false;
-    std::array<double, kNumDopplerBins> doppler_freqs_{};
-    std::array<std::array<double, kStftNperseg>, kNumDopplerBins> cos_dft_{};
-    std::array<std::array<double, kStftNperseg>, kNumDopplerBins> sin_dft_{};
-    double spec_scale_sq_ = 1.0;
+    std::vector<std::array<double, 6>> sos_hp2_100_;
+    std::vector<std::array<double, 6>> sos_bp_100_;
+    std::vector<std::array<double, 6>> sos_hp2_250_;
+    std::vector<std::array<double, 6>> sos_bp_250_;
+    std::vector<std::array<double, 6>> sos_lp40_250_;
+    std::array<double, kStftNperseg100> hann_100_{};
+    std::array<double, kStftNperseg250> hann_250_{};
+    double spec_scale_sq_100_ = 1.0;
+    double spec_scale_sq_250_ = 1.0;
+
+    // Active STFT frequency axis (55 bins @ 250 Hz: 2.93..109.4 Hz, or 55 bins @ 100 Hz: 2.34..44.5 Hz)
+    double active_fs_hz_ = 100.0;
+    size_t active_nfft_ = kStftNfft100;
+    size_t active_bins_ = 55;
+    double last_raw_rate_hz_ = 0.0;
+    std::array<double, kMaxDopplerBins> doppler_freqs_{};
 
     // Timestamp unwrapping
     bool has_shared_origin_ = false;
@@ -65,6 +92,7 @@ class MotionDetector {
     double next_start_s_ = 0.0;
     bool has_next_start_ = false;
     double last_col_t_s_ = -1.0e18;
+    double last_shared_t_s_ = -1.0e18;
 
     // Packet buffer & calibration for 42 adaptive flat tones
     std::deque<Packet42> packets_;
@@ -75,11 +103,15 @@ class MotionDetector {
     std::array<ToneCoord, kFlatToneCount> flat_42_{};
     std::array<int, 42> flat_pos_in_b23_{};
 
+    // Shared 100 Hz frontend stream (cho DeFallNet / các bài toán chung luồng)
+    std::deque<SharedFrontendFrame> shared_100hz_;
+
     // Rolling 17.6s trace buffer (for 10s heatmap + line plot + 10s peak KPIs)
     std::deque<DopplerCol> trace_cols_;
     uint64_t doppler_version_ = 0;
     size_t macro_enter_cols_ = 0;
     size_t macro_quiet_cols_ = 0;
+    size_t floor_adapt_cols_ = 0;
 
     // Output states
     bool motion_calibrated_ = false;
@@ -107,6 +139,7 @@ class MotionDetector {
     size_t fb_low_streak_ = 0;
 
     void initBasis();
+    void configureFrequencyAxis(double fs_hz);
     void calibrateTop42Tones();
     bool stepDopplerWindow();
     void updateAccelTrace();

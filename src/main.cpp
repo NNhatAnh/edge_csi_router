@@ -226,7 +226,7 @@ void followDirectRelay(const Options &options, WebServer &server, CFRController 
                 pol.require_target_mac = cstat.filter_mac;
                 pol.require_80mhz_3x212 = cstat.strict_80mhz;
                 pol.require_complete_meta = (cstat.profile == "dataset");
-                pol.deduplicate_tsf = (cstat.profile == "dataset");
+                pol.deduplicate_tsf = (cstat.profile == "dataset" || cstat.probe_interval_ms < 10);
                 parser.setPolicy(pol);
             }
         }
