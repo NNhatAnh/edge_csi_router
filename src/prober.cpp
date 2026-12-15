@@ -1254,11 +1254,11 @@ void ActiveProber::run() {
             step_ms = std::min(step_ms, 5);
             warmup_counter_.fetch_sub(1);
         }
-        // Khi >= 2 TX: chia xen kẽ pha theo slot_ms = step_ms / N để tránh dồn burst cùng 1 tick
-        const int slot_ms = (num_targets > 1)
-            ? std::max(1, step_ms / static_cast<int>(num_targets))
-            : step_ms;
-        const uint64_t step_ns = static_cast<uint64_t>(slot_ms) * 1000000ULL;
+        // Khi >= 2 TX: chia xen kẽ theo nanosecond (sàn an toàn 1.5 ms/slot) để tránh chia nguyên ms làm tăng gấp bội tần số ping
+        const uint64_t step_ns = (num_targets > 1)
+            ? std::max<uint64_t>(1500000ULL,
+                                 (static_cast<uint64_t>(step_ms) * 1000000ULL) / num_targets)
+            : (static_cast<uint64_t>(step_ms) * 1000000ULL);
 
         if (!have_schedule || cur_gen != last_gen) {
             last_gen = cur_gen;

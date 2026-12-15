@@ -21,7 +21,11 @@
 namespace {
 constexpr size_t kMaximumClientWorkers = 64;
 
-bool extractChannelShape(const CSIData &frame, std::array<float, 208> &out) {
+// Định tuyến lại theo shape chỉ là workaround trước khi có WMI peer pairing trong CSIParser.
+// Shape bám theo AGC máy thu nhiều hơn trạm nên giữ tắt để tránh đẩy nhầm frame đã gắn đúng MAC.
+constexpr bool kShapeReassign = false;
+
+[[maybe_unused]] bool extractChannelShape(const CSIData &frame, std::array<float, 208> &out) {
     if (frame.is_partial_bw || frame.chains.size() < 2 || frame.tonesPerChain() != 212) {
         return false;
     }
@@ -52,7 +56,7 @@ bool extractChannelShape(const CSIData &frame, std::array<float, 208> &out) {
     return true;
 }
 
-float dotShape(const std::array<float, 208> &a, const std::array<float, 208> &b) {
+[[maybe_unused]] float dotShape(const std::array<float, 208> &a, const std::array<float, 208> &b) {
     double s = 0.0;
     for (size_t i = 0; i < 208; ++i) {
         s += static_cast<double>(a[i]) * static_cast<double>(b[i]);
@@ -60,7 +64,7 @@ float dotShape(const std::array<float, 208> &a, const std::array<float, 208> &b)
     return static_cast<float>(s);
 }
 
-void computeShapeQuantiles(const std::array<float, 208> &shape,
+[[maybe_unused]] void computeShapeQuantiles(const std::array<float, 208> &shape,
                            const std::deque<std::array<float, 208>> &hist,
                            float &out_q75, float &out_q70, float &out_med) {
     if (hist.empty()) {
@@ -382,7 +386,17 @@ void appendCfrStatusJson(std::ostringstream &ss,
        << ",\"frames_incomplete\":" << pstats.frames_incomplete
        << ",\"tsf_duplicates\":" << pstats.tsf_duplicates
        << ",\"tsf_resets\":" << pstats.tsf_resets
-       << ",\"frame_sync_drops\":" << pstats.frame_sync_drops << "}"
+       << ",\"tsf_out_of_order\":" << pstats.tsf_out_of_order
+       << ",\"frame_sync_drops\":" << pstats.frame_sync_drops
+       << ",\"frames_zero_rxmeta\":" << pstats.frames_zero_rxmeta
+       << ",\"frames_partial_bw\":" << pstats.frames_partial_bw
+       << ",\"frames_partial_bw_mask\":" << pstats.frames_partial_bw_mask
+       << ",\"frames_partial_bw_amp\":" << pstats.frames_partial_bw_amp
+       << ",\"frames_partial_bw_dup\":" << pstats.frames_partial_bw_dup
+       << ",\"frames_partial_bw_b23_rescued\":" << pstats.frames_partial_bw_b23_rescued
+       << ",\"frames_wmi_paired\":" << pstats.frames_wmi_paired
+       << ",\"frames_relabelled\":" << pstats.frames_relabelled
+       << ",\"frames_unpaired\":" << pstats.frames_unpaired << "}"
        << ",\"available_bandwidths\":[";
     for (size_t b = 0; b < status.available_bandwidths.size(); ++b) {
         if (b > 0) ss << ",";
@@ -767,14 +781,18 @@ void WebServer::publish(const CSIData &frame) {
     }
     if (!ctx) return;
 
-    // Định tuyến đa thiết bị không rơi gói dựa trên rolling raw-buffer (chỉ lưu theo raw_mac gốc)
+    // Định tuyến lại theo shape chỉ chạy khi bật kShapeReassign (đã thay bằng WMI pairing trong CSIParser)
     std::array<float, DeviceContext::kShapeDim> shape{};
-    const bool has_shape = extractChannelShape(routed_frame, shape);
+    bool has_shape = false;
+    if constexpr (kShapeReassign) {
+        has_shape = extractChannelShape(routed_frame, shape);
+    }
     const std::shared_ptr<DeviceContext> orig_ctx = ctx;
     const uint64_t pkt_ts_ns = (routed_frame.timestamp_ns > 0) ? routed_frame.timestamp_ns : steadyNowNs();
     {
         std::lock_guard<std::mutex> lock(devices_mutex_);
-        if (has_shape && devices_.size() >= 2 && orig_ctx->raw_shape_hist.size() >= 18) {
+        if constexpr (kShapeReassign) {
+            if (has_shape && devices_.size() >= 2 && orig_ctx->raw_shape_hist.size() >= 18) {
             const bool keep_smooth = orig_ctx->has_last_kept_shape &&
                                      (pkt_ts_ns >= orig_ctx->last_kept_ns) &&
                                      ((pkt_ts_ns - orig_ctx->last_kept_ns) <= 120000000ULL) &&
@@ -813,16 +831,17 @@ void WebServer::publish(const CSIData &frame) {
                 }
             }
         }
-        if (has_shape) {
-            if (ctx == orig_ctx) {
-                orig_ctx->last_kept_shape = shape;
-                orig_ctx->has_last_kept_shape = true;
-                orig_ctx->last_kept_ns = pkt_ts_ns;
+            if (has_shape) {
+                if (ctx == orig_ctx) {
+                    orig_ctx->last_kept_shape = shape;
+                    orig_ctx->has_last_kept_shape = true;
+                    orig_ctx->last_kept_ns = pkt_ts_ns;
+                }
+                if (orig_ctx->raw_shape_hist.size() >= DeviceContext::kRawShapeHistLen) {
+                    orig_ctx->raw_shape_hist.pop_front();
+                }
+                orig_ctx->raw_shape_hist.push_back(shape);
             }
-            if (orig_ctx->raw_shape_hist.size() >= DeviceContext::kRawShapeHistLen) {
-                orig_ctx->raw_shape_hist.pop_front();
-            }
-            orig_ctx->raw_shape_hist.push_back(shape);
         }
         orig_ctx->last_raw_frame_ns = pkt_ts_ns;
 
@@ -1612,14 +1631,14 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             if (req_targets.empty()) {
                 sendAll(client_fd,
                         httpResponse("400 Bad Request", "application/json; charset=utf-8",
-                                     "{\"error\":\"Chế độ đa thiết bị cần chọn 1–2 thiết bị trên băng tần 5 GHz.\"}"));
+                                     "{\"error\":\"Chế độ đa thiết bị cần chọn 1–2 thiết bị cùng băng tần (2.4 GHz hoặc 5 GHz).\"}"));
                 return;
             }
             if (req_targets.size() > CFRController::kMaxMultiTargets) {
                 sendAll(client_fd,
                         httpResponse("400 Bad Request", "application/json; charset=utf-8",
                                      "{\"error\":\"Chế độ đa thiết bị hiện hỗ trợ tối đa " +
-                                     std::to_string(CFRController::kMaxMultiTargets) + " thiết bị 5 GHz.\"}"));
+                                     std::to_string(CFRController::kMaxMultiTargets) + " thiết bị cùng băng tần.\"}"));
                 return;
             }
         }
@@ -1680,8 +1699,10 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             req_targets.push_back({mac, ip, bandwidth});
         }
 
-        // Bổ sung IP/hostname/bandwidth còn thiếu cho từng target & xác nhận kết nối/5GHz
+        // Bổ sung IP/hostname/bandwidth còn thiếu cho từng target & xác nhận cùng băng tần khi chạy multi
         std::vector<std::string> hostnames(req_targets.size());
+        std::string expected_multi_iface;
+        std::string expected_multi_band;
         for (size_t i = 0; i < req_targets.size(); ++i) {
             auto &t = req_targets[i];
             if (t.bandwidth < 0) t.bandwidth = bandwidth;
@@ -1693,13 +1714,25 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
                         t.ip = c.ip;
                     }
                     hostnames[i] = c.hostname;
-                    if (is_multi_mode && c.band == "2.4GHz") {
-                        sendAll(client_fd,
-                                httpResponse("400 Bad Request", "application/json; charset=utf-8",
-                                             "{\"error\":\"Thiết bị " + t.mac + " đang ở 2.4 GHz. Chế độ đa thiết bị chỉ thu trên 5 GHz.\"}"));
-                        return;
-                    }
-                    if (iface.empty() && !c.iface.empty()) {
+                    if (is_multi_mode) {
+                        if (expected_multi_iface.empty() && !c.iface.empty()) {
+                            expected_multi_iface = c.iface;
+                            expected_multi_band = c.band;
+                        } else if (!expected_multi_iface.empty() && !c.iface.empty() &&
+                                   c.iface != expected_multi_iface) {
+                            sendAll(client_fd,
+                                    httpResponse("400 Bad Request", "application/json; charset=utf-8",
+                                                 "{\"error\":\"Thiết bị " + t.mac + " đang ở " +
+                                                 (c.band.empty() ? c.iface : c.band) +
+                                                 ", khác băng tần với thiết bị đầu (" +
+                                                 (expected_multi_band.empty() ? expected_multi_iface : expected_multi_band) +
+                                                 "). Chế độ đa thiết bị yêu cầu các TX cùng băng tần.\"}"));
+                            return;
+                        }
+                        if (!c.iface.empty()) {
+                            iface = expected_multi_iface;
+                        }
+                    } else if (iface.empty() && !c.iface.empty()) {
                         iface = c.iface;
                     }
                     if (!has_bandwidth_param && c.max_bandwidth > 0) {

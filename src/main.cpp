@@ -179,6 +179,11 @@ bool replayFile(const std::string &path, WebServer &server) {
             server.publish(frames[i]);
         }
     }
+    parser.flush(frames);
+    server.updateParserStats(parser.getStats());
+    for (const CSIData &frame : frames) {
+        server.publish(frame);
+    }
     return true;
 }
 
@@ -234,7 +239,15 @@ void followDirectRelay(const Options &options, WebServer &server, CFRController 
         const ssize_t n = cfr_controller.readRelay(buffer.data(), buffer.size(), 50);
         if (n > 0) {
             publishBytes(parser, server, buffer.data(), static_cast<size_t>(n));
-        } else if (n < 0) {
+        } else if (n == 0) {
+            std::vector<CSIData> flushed;
+            parser.flush(flushed);
+            if (!flushed.empty()) {
+                server.updateParserStats(parser.getStats());
+                for (const CSIData &frame : flushed)
+                    server.publish(frame);
+            }
+        } else {
             std::cerr << "[Relay] cfr_capture0 read error — stopping capture safely\n";
             cfr_controller.stopCapture("Lỗi đọc trực tiếp cfr_capture0");
             was_running = false;

@@ -4586,7 +4586,10 @@ iframe {
 }
 
 .wifi-card-panel.card-locked-single {
-    opacity: 0.62;
+    opacity: 0.48;
+    filter: grayscale(0.75);
+    pointer-events: none;
+    user-select: none;
 }
 
 .card-multi-note {

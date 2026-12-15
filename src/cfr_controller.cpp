@@ -588,7 +588,7 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     std::string req_mode = (cfg.capture_mode == "multi" || req_targets.size() > 1) ? "multi" : "single";
     if (req_mode == "multi" && req_targets.size() > kMaxMultiTargets) {
         last_error_ = "Chế độ đa thiết bị hiện hỗ trợ tối đa " +
-                      std::to_string(kMaxMultiTargets) + " thiết bị 5 GHz cùng lúc.";
+                      std::to_string(kMaxMultiTargets) + " thiết bị cùng băng tần.";
         return false;
     }
 
@@ -596,43 +596,33 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     const std::string primary_mac_lower = toLower(req_targets.front().mac);
 
     if (chosen_iface.empty()) {
-        if (req_mode == "multi") {
-            if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.0-0", ec)) {
-                chosen_iface = "phy00.0-0";
-            } else if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.2-0", ec)) {
-                chosen_iface = "phy00.2-0";
-            }
-        } else {
-            const std::string base = "/sys/kernel/debug/ieee80211/phy00";
-            if (fs::is_directory(base, ec)) {
-                for (const auto &entry : fs::directory_iterator(base, ec)) {
-                    const std::string dirname = entry.path().filename().string();
-                    if (dirname.find("netdev:") == 0) {
-                        std::string test_path = entry.path().string() +
+        const std::string base = "/sys/kernel/debug/ieee80211/phy00";
+        if (fs::is_directory(base, ec)) {
+            for (const auto &entry : fs::directory_iterator(base, ec)) {
+                const std::string dirname = entry.path().filename().string();
+                if (dirname.find("netdev:") == 0) {
+                    const std::string p_link0 = entry.path().string() +
                                                 "/stations/" + primary_mac_lower +
                                                 "/link-0/cfr_capture";
-                        if (fs::exists(test_path, ec)) {
-                            chosen_iface = dirname.substr(7);
-                            break;
-                        }
+                    const std::string p_plain = entry.path().string() +
+                                                "/stations/" + primary_mac_lower +
+                                                "/cfr_capture";
+                    if (fs::exists(p_link0, ec) || fs::exists(p_plain, ec)) {
+                        chosen_iface = dirname.substr(7);
+                        break;
                     }
                 }
             }
-            if (chosen_iface.empty()) {
-                if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.2-0", ec)) {
-                    chosen_iface = "phy00.2-0";
-                } else if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.0-0", ec)) {
-                    chosen_iface = "phy00.0-0";
-                } else {
-                    chosen_iface = "phy00.1-0";
-                }
+        }
+        if (chosen_iface.empty()) {
+            if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.2-0", ec)) {
+                chosen_iface = "phy00.2-0";
+            } else if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.0-0", ec)) {
+                chosen_iface = "phy00.0-0";
+            } else {
+                chosen_iface = "phy00.1-0";
             }
         }
-    }
-
-    if (req_mode == "multi" && chosen_iface.find(".1-") != std::string::npos) {
-        last_error_ = "Chế độ đa thiết bị chỉ hỗ trợ trên băng tần 5 GHz (phy00.0-0).";
-        return false;
     }
 
     capture_mode_ = req_mode;
@@ -662,7 +652,7 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
             }
         }
         if (req_mode == "multi" && !fs::exists(p1, ec)) {
-            last_error_ = "Thiết bị " + rt.mac + " không kết nối trên card 5 GHz (" + iface_ + ").";
+            last_error_ = "Thiết bị " + rt.mac + " không kết nối cùng băng tần (" + iface_ + ").";
             return false;
         }
         st.sta_cfr_path = p1;
@@ -1012,7 +1002,14 @@ void CFRController::finalizeSessionMetadata(const std::string &stimulus_json,
                  << ",\"frames_incomplete\":" << parser_stats.frames_incomplete
                  << ",\"tsf_duplicates\":" << parser_stats.tsf_duplicates
                  << ",\"tsf_resets\":" << parser_stats.tsf_resets
+                 << ",\"tsf_out_of_order\":" << parser_stats.tsf_out_of_order
                  << ",\"frame_sync_drops\":" << parser_stats.frame_sync_drops
+                 << ",\"frames_zero_rxmeta\":" << parser_stats.frames_zero_rxmeta
+                 << ",\"frames_partial_bw\":" << parser_stats.frames_partial_bw
+                 << ",\"frames_partial_bw_mask\":" << parser_stats.frames_partial_bw_mask
+                 << ",\"frames_partial_bw_amp\":" << parser_stats.frames_partial_bw_amp
+                 << ",\"frames_partial_bw_dup\":" << parser_stats.frames_partial_bw_dup
+                 << ",\"frames_partial_bw_b23_rescued\":" << parser_stats.frames_partial_bw_b23_rescued
                  << "}\n";
     }
 }

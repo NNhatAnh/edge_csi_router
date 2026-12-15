@@ -6,7 +6,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#000000">
     <title>VNPT | AI Gateway - Edge CSI</title>
-    <link rel="stylesheet" href="/style.css?v=2.4.1">
+    <link rel="stylesheet" href="/style.css?v=2.4.2">
 </head>
 
 <body>
@@ -142,7 +142,7 @@
                         <span class="cfr-bw-title">Số luồng TX:</span>
                         <div class="cfr-bw-chips" id="cfr-capture-mode-chips" role="radiogroup" aria-label="Chế độ số lượng thiết bị">
                             <button type="button" class="cfr-bw-chip active" data-capture-mode="single" title="Thu &amp; xử lý 1 thiết bị (hỗ trợ 5 GHz &amp; 2.4 GHz)">Thu 1 thiết bị</button>
-                            <button type="button" class="cfr-bw-chip" data-capture-mode="multi" title="Thu &amp; XLTH đồng thời nhiều thiết bị trên 5 GHz (hiện hỗ trợ tối đa 2 TX)">Đa thiết bị (5 GHz · max 2)</button>
+                            <button type="button" class="cfr-bw-chip" data-capture-mode="multi" title="Thu &amp; XLTH đồng thời tối đa 2 thiết bị cùng băng tần (2.4 GHz hoặc 5 GHz)">Đa thiết bị (max 2)</button>
                         </div>
                     </div>
                     <div class="cfr-unified-group">
@@ -485,7 +485,7 @@
                         <div class="chart-empty" id="fusion-chart-empty">
                             <span class="empty-pulse"></span>
                             <strong>Đang chờ tín hiệu từ các TX</strong>
-                            <small>Chọn tối đa 2 thiết bị trên card 5 GHz rồi nhấn Bắt đầu thu CSI</small>
+                            <small>Chọn tối đa 2 thiết bị cùng băng tần (2.4 GHz hoặc 5 GHz) rồi nhấn Bắt đầu thu CSI</small>
                         </div>
                     </div>
                     <div class="chart-legend" id="fusion-chart-legend"></div>
@@ -556,7 +556,7 @@
         </main>
     </div>
     <script src="/qrcode.min.js"></script>
-    <script src="/script.js?v=2.8.2"></script>
+    <script src="/script.js?v=2.8.3"></script>
 </body>
 
 </html>

@@ -524,7 +524,13 @@ let lastFrameAt = 0;
 let renderRequested = false;
 let lastDomUpdateAt = 0;
 
-let selectedMultiTargets = []; // [{ mac, ip, iface, hostname, bandwidth }]
+let selectedMultiTargets = []; // [{ mac, ip, iface, band, hostname, bandwidth }]
+function inferBandFromClientOrIface(band, iface) {
+    if (band === '2.4GHz' || band === '5GHz' || band === '6GHz') return band;
+    if (iface && iface.includes('.1-')) return '2.4GHz';
+    if (iface && (iface.includes('.0-') || iface.includes('.2-'))) return '5GHz';
+    return '';
+}
 let focusedMultiMac = '';
 let multiSummaryData = null;
 let multiDopplerMap = {};
@@ -2760,7 +2766,7 @@ function renderCfrUI() {
         } else if (cfrState.capture_mode === 'multi') {
             cfrElements.targetDisplay.textContent = selectedMultiTargets.length > 0
                 ? selectedMultiTargets.map((t, i) => `TX${i + 1}:${t.hostname || t.mac}`).join(' · ')
-                : `Chưa chọn thiết bị (5 GHz · max ${cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT})`;
+                : `Chưa chọn thiết bị (2.4 GHz / 5 GHz · max ${cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT})`;
         } else {
             if (currentProberConfig.target_ip && currentProberConfig.target_ip !== 'auto') {
                 const matched = Array.isArray(currentProberConfig.clients) ? currentProberConfig.clients.find(c => c.ip === currentProberConfig.target_ip) : null;
@@ -2797,7 +2803,7 @@ function renderCfrUI() {
         btn.disabled = cfrState.running;
         btn.title = cfrState.running
             ? (currentLang === 'vi' ? 'Dừng phiên thu hiện tại trước khi đổi sang Thu 1 / Đa thiết bị' : 'Stop capture before switching Single / Multi mode')
-            : (btn.dataset.captureMode === 'multi' ? 'Thu & XLTH đồng thời nhiều thiết bị trên 5 GHz' : 'Thu & xử lý 1 thiết bị');
+            : (btn.dataset.captureMode === 'multi' ? 'Thu & XLTH đồng thời nhiều thiết bị cùng băng tần (2.4 GHz hoặc 5 GHz)' : 'Thu & xử lý 1 thiết bị');
     });
     document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
         btn.classList.remove('unsupported');
@@ -2867,13 +2873,18 @@ async function fetchCfrStatus() {
         if (Array.isArray(data.targets)) {
             cfrState.targets = data.targets;
             if (cfrState.running && cfrState.capture_mode === 'multi' && data.targets.length > 0) {
-                selectedMultiTargets = data.targets.map(t => ({
-                    mac: t.mac,
-                    ip: t.ip || '',
-                    iface: data.iface || 'phy00.0-0',
-                    bandwidth: Number(t.bandwidth) || 0,
-                    hostname: (currentProberConfig.clients || []).find(c => c.mac && c.mac.toUpperCase() === t.mac.toUpperCase())?.hostname || ''
-                }));
+                selectedMultiTargets = data.targets.map(t => {
+                    const matchedCli = (currentProberConfig.clients || []).find(c => c.mac && c.mac.toUpperCase() === t.mac.toUpperCase());
+                    const resolvedIface = matchedCli?.iface || data.iface || '';
+                    return {
+                        mac: t.mac,
+                        ip: t.ip || '',
+                        iface: resolvedIface,
+                        band: inferBandFromClientOrIface(matchedCli?.band || '', resolvedIface),
+                        bandwidth: Number(t.bandwidth) || 0,
+                        hostname: matchedCli?.hostname || ''
+                    };
+                });
                 if (!focusedMultiMac || !selectedMultiTargets.some(s => s.mac.toUpperCase() === focusedMultiMac.toUpperCase())) {
                     focusedMultiMac = selectedMultiTargets[0].mac;
                 }
@@ -2960,7 +2971,7 @@ async function startCfrCapture(target = null) {
         const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
         if (!selectedMultiTargets || selectedMultiTargets.length === 0) {
             if (cfrElements.errorBanner) {
-                cfrElements.errorBanner.textContent = `Vui lòng chọn 1–${maxT} thiết bị trên băng tần 5 GHz ở danh sách bên dưới.`;
+                cfrElements.errorBanner.textContent = `Vui lòng chọn 1–${maxT} thiết bị cùng băng tần (2.4 GHz hoặc 5 GHz) ở danh sách bên dưới.`;
                 cfrElements.errorBanner.hidden = false;
             }
             if (proberElements.selectionBadge) {
@@ -2972,7 +2983,7 @@ async function startCfrCapture(target = null) {
             if (cfrElements.startBtn) cfrElements.startBtn.disabled = false;
             return;
         }
-        const defaultBw = cfrElements.bandwidthSelect ? (parseInt(cfrElements.bandwidthSelect.value, 10) || 2) : 2;
+        const defaultBw = cfrElements.bandwidthSelect ? (parseInt(cfrElements.bandwidthSelect.value, 10) || 0) : 0;
         targetsPayload = selectedMultiTargets.slice(0, maxT).map(t => ({
             mac: t.mac,
             ip: t.ip || '',
@@ -2980,7 +2991,7 @@ async function startCfrCapture(target = null) {
         }));
         mac = targetsPayload[0].mac;
         ip = targetsPayload[0].ip;
-        iface = selectedMultiTargets[0].iface || 'phy00.0-0';
+        iface = selectedMultiTargets[0].iface || '';
         focusedMultiMac = mac;
     } else {
         if (target && target.mac) {
@@ -3194,13 +3205,14 @@ function renderProberUI(data, isFullRender = true) {
         const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
         if (proberElements.selectionBadge) {
             if (selectedMultiTargets.length === 0) {
-                proberElements.selectionBadge.textContent = `Đa thiết bị (5 GHz): Chưa chọn (0/${maxT})`;
+                proberElements.selectionBadge.textContent = `Đa thiết bị (2.4 GHz / 5 GHz): Chưa chọn (0/${maxT})`;
                 proberElements.selectionBadge.classList.remove('selected');
             } else {
+                const activeBand = inferBandFromClientOrIface(selectedMultiTargets[0].band, selectedMultiTargets[0].iface) || 'Wi-Fi';
                 proberElements.selectionBadge.classList.add('selected');
                 proberElements.selectionBadge.replaceChildren();
                 const prefix = document.createElement('span');
-                prefix.textContent = `Đã chọn ${selectedMultiTargets.length}/${maxT} TX 5 GHz:`;
+                prefix.textContent = `Đã chọn ${selectedMultiTargets.length}/${maxT} TX (${activeBand}):`;
                 proberElements.selectionBadge.appendChild(prefix);
                 selectedMultiTargets.forEach((t, idx) => {
                     const pill = document.createElement('span');
@@ -3269,7 +3281,7 @@ function renderProberUI(data, isFullRender = true) {
     if (Array.isArray(data.clients)) {
         if (cfrState.capture_mode === 'multi' && selectedMultiTargets.length > 0) {
             const fmac = focusedMultiMac || selectedMultiTargets[0].mac;
-            activeClient = data.clients.find(c => c.mac && c.mac.toUpperCase() === fmac.toUpperCase()) || data.clients.find(c => c.band === '5GHz');
+            activeClient = data.clients.find(c => c.mac && c.mac.toUpperCase() === fmac.toUpperCase()) || data.clients[0];
         } else if (activeSingleIp) {
             activeClient = data.clients.find(c => c.ip === activeSingleIp || (c.mac && c.mac.toUpperCase() === activeSingleIp.toUpperCase()));
         }
@@ -3409,15 +3421,19 @@ function renderCardsTables(cards, clients, currentTargetIp) {
         }
 
         const isMultiMode = (cfrState.capture_mode === 'multi');
-        const is5GhzCard = (card.band === '5GHz') || (card.iface && card.iface.includes('.0-'));
-        const isLockedInMulti = isMultiMode && !is5GhzCard;
+        let lockedBand = '';
+        if (isMultiMode && selectedMultiTargets.length > 0) {
+            lockedBand = inferBandFromClientOrIface(selectedMultiTargets[0].band, selectedMultiTargets[0].iface);
+        }
+        const cardBand = inferBandFromClientOrIface(card.band, card.iface);
+        const isLockedInMulti = isMultiMode && Boolean(lockedBand) && Boolean(cardBand) && (cardBand !== lockedBand);
         if (isLockedInMulti) {
             panel.classList.add('card-locked-single');
         }
         if (isLockedInMulti) {
             const lockNote = document.createElement('span');
             lockNote.className = 'card-multi-note';
-            lockNote.textContent = 'Chỉ dùng ở chế độ Thu 1 thiết bị';
+            lockNote.textContent = `Đã khóa (đang chọn ${lockedBand})`;
             right.appendChild(lockNote);
         }
 
@@ -3495,20 +3511,23 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                         } else {
                             if (selectedMultiTargets.length >= maxT) {
                                 if (cfrElements.errorBanner) {
-                                    cfrElements.errorBanner.textContent = `Chế độ đa thiết bị hiện hỗ trợ chọn tối đa ${maxT} thiết bị trên 5 GHz. Bỏ chọn 1 thiết bị trước khi thêm.`;
+                                    const activeBand = inferBandFromClientOrIface(selectedMultiTargets[0]?.band, selectedMultiTargets[0]?.iface) || 'băng tần đã chọn';
+                                    cfrElements.errorBanner.textContent = `Chế độ đa thiết bị hiện hỗ trợ chọn tối đa ${maxT} thiết bị trên ${activeBand}. Bỏ chọn 1 thiết bị trước khi thêm.`;
                                     cfrElements.errorBanner.hidden = false;
                                 }
                                 input.checked = false;
                                 return;
                             }
-                            let maxBw = 2;
+                            const cliBand = inferBandFromClientOrIface(c.band, c.iface);
+                            let maxBw = (cliBand === '2.4GHz') ? 0 : 2;
                             if (c.supported_bandwidths && c.supported_bandwidths.length > 0) {
                                 maxBw = c.supported_bandwidths[c.supported_bandwidths.length - 1];
                             }
                             selectedMultiTargets.push({
                                 mac: c.mac,
                                 ip: c.ip || '',
-                                iface: c.iface || 'phy00.0-0',
+                                iface: c.iface || '',
+                                band: cliBand,
                                 hostname: c.hostname || '',
                                 bandwidth: maxBw
                             });
@@ -3529,7 +3548,7 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                             currentProberConfig.target_ip = '';
                         }
                         updateMultiTxWorkspaceDOM(multiSummaryData);
-                        renderProberUI(currentProberConfig, false);
+                        renderProberUI(currentProberConfig, true);
                         renderCfrUI();
                         saveProberConfig();
                         return;
@@ -3711,10 +3730,12 @@ function pruneDisconnectedTargets(data) {
         selectedMultiTargets.forEach(t => {
             const live = clients.find(c => c.mac && t.mac && c.mac.toUpperCase() === t.mac.toUpperCase());
             if (live) {
+                const resolvedIface = live.iface || t.iface || '';
                 kept.push({
                     mac: live.mac,
                     ip: live.ip || t.ip || '',
-                    iface: live.iface || t.iface || 'phy00.0-0',
+                    iface: resolvedIface,
+                    band: inferBandFromClientOrIface(live.band || t.band, resolvedIface),
                     hostname: live.hostname || t.hostname || '',
                     bandwidth: t.bandwidth
                 });
@@ -3890,19 +3911,21 @@ document.querySelectorAll('#cfr-capture-mode-chips .cfr-bw-chip').forEach(btn =>
             if (cfrState.profile === 'demo' && Number(cfrState.probe_interval_ms) <= 10) {
                 cfrState.probe_interval_ms = 20;
             }
-            // Giữ lại thiết bị 5 GHz đang chọn trước đó (nếu còn online) làm TX1
+            // Giữ lại thiết bị đang chọn trước đó (2.4 GHz hoặc 5 GHz, nếu còn online) làm TX1
             if (selectedMultiTargets.length === 0 && currentProberConfig && Array.isArray(currentProberConfig.clients) && currentProberConfig.target_ip) {
                 const matched = currentProberConfig.clients.find(c =>
-                    (c.ip === currentProberConfig.target_ip || (c.mac && c.mac.toUpperCase() === currentProberConfig.target_ip.toUpperCase())) &&
-                    ((c.band === '5GHz') || (c.iface && c.iface.includes('.0-')))
+                    (c.ip === currentProberConfig.target_ip || (c.mac && c.mac.toUpperCase() === currentProberConfig.target_ip.toUpperCase()))
                 );
                 if (matched) {
+                    const matchedBand = inferBandFromClientOrIface(matched.band, matched.iface);
                     const maxBw = (matched.supported_bandwidths && matched.supported_bandwidths.length)
-                        ? matched.supported_bandwidths[matched.supported_bandwidths.length - 1] : 2;
+                        ? matched.supported_bandwidths[matched.supported_bandwidths.length - 1]
+                        : (matchedBand === '2.4GHz' ? 0 : 2);
                     selectedMultiTargets = [{
                         mac: matched.mac,
                         ip: matched.ip || '',
-                        iface: matched.iface || 'phy00.0-0',
+                        iface: matched.iface || '',
+                        band: matchedBand,
                         hostname: matched.hostname || '',
                         bandwidth: maxBw
                     }];
@@ -4528,7 +4551,7 @@ function drawMultiTxCanvases() {
         if (mon && mon.ready && Array.isArray(mon.energy_db) && mon.energy_db.length >= 2) {
             vals = mon.energy_db.map(pt => Number(pt[1]) || 0);
         } else if (Array.isArray(multiMotionHistory[mk]) && multiMotionHistory[mk].length > 0) {
-            vals = multiMotionHistory[mk].map(pt => Number(pt.db) || 0);
+            vals = multiMotionHistory[mk].map(pt => (Number(pt.db) > 0 ? Number(pt.db) : (Number(pt.score) || 0) * 25.0));
         }
         for (let i = 0; i < vals.length; ++i) {
             if (vals[i] > sharedPeakDb) sharedPeakDb = vals[i];

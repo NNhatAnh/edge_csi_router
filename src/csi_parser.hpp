@@ -23,8 +23,18 @@ struct CSIData {
     uint8_t nss = 0;
     uint8_t channel_bw = 0;
     uint8_t packet_bw = 0;
+    enum PartialBwReason : uint8_t {
+        kPartialNone = 0,
+        kPartialMask = 1 << 0,
+        kPartialAmp = 1 << 1,
+        kPartialDup = 1 << 2
+    };
+
     uint16_t subband_mask = 0;
     bool is_partial_bw = false;
+    bool doppler_b23_usable = true;
+    uint8_t partial_bw_reasons = kPartialNone;
+    bool has_zero_rxmeta = false;
     bool has_wmi_rxmeta = false;
     uint16_t amplitude_gain_ratio[5]{};
     std::string peer_mac;
@@ -126,12 +136,23 @@ class CSIParser {
         uint64_t frames_incomplete = 0;
         uint64_t tsf_duplicates = 0;
         uint64_t tsf_resets = 0;
+        uint64_t tsf_out_of_order = 0;
         uint64_t frame_sync_drops = 0;
+        uint64_t frames_zero_rxmeta = 0;
+        uint64_t frames_partial_bw = 0;
+        uint64_t frames_partial_bw_mask = 0;
+        uint64_t frames_partial_bw_amp = 0;
+        uint64_t frames_partial_bw_dup = 0;
+        uint64_t frames_partial_bw_b23_rescued = 0;
+        uint64_t frames_wmi_paired = 0;   // peer taken from the record's WMI event
+        uint64_t frames_relabelled = 0;   // ...and it differed from the record's metadata peer
+        uint64_t frames_unpaired = 0;     // no WMI event seen yet: metadata peer kept
     };
 
     void setPolicy(const Policy &policy);
     Stats getStats() const { return stats_; }
     bool feed(const uint8_t *data, size_t size, std::vector<CSIData> &frames);
+    void flush(std::vector<CSIData> &frames);
     void reset();
 
   private:
@@ -148,6 +169,15 @@ class CSIParser {
     Policy policy_{};
     Stats stats_{};
     std::unordered_map<std::string, PeerParserState> peer_states_;
+    CSIData held_{};
+    bool has_held_ = false;
+    std::string last_wmi_mac_;
+    uint64_t last_wmi_ns_ = 0;
+    bool has_last_wmi_ = false;
+    void assignPeer(const std::string &mac);
+    void pairWmiRecord(const uint8_t *record, size_t size, std::vector<CSIData> &frames);
+    void releaseHeld(std::vector<CSIData> &frames);
+    void finalizeFrame(CSIData &&frame, std::vector<CSIData> &frames);
     bool decodeRecord(const uint8_t *record, size_t size, CSIData &frame);
 };
 

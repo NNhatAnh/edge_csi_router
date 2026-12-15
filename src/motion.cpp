@@ -1122,14 +1122,16 @@ void MotionDetector::update(CSIData &frame) {
         return;
     }
 
-    // Lọc bỏ gói khuyết subband hoặc khung IQ toàn 0
-    if (frame.is_partial_bw || !hasValidCsiSamples(frame)) {
+    // Phương án 2: Với 80 MHz 3x212 chỉ cần Block 2-3 (t=106..211) sạch; nhánh fallback giữ lọc is_partial_bw
+    const bool is_doppler_80mhz = (frame.chains.size() >= 3 && frame.tonesPerChain() == 212);
+    const bool subband_blocked = is_doppler_80mhz ? !frame.doppler_b23_usable : frame.is_partial_bw;
+    if (subband_blocked || !hasValidCsiSamples(frame)) {
         syncOutputFlags(frame);
         return;
     }
 
     // Nếu không phải 80 MHz / 3 chains / 212 tone -> fallback mượt
-    if (frame.chains.size() < 3 || frame.tonesPerChain() != 212) {
+    if (!is_doppler_80mhz) {
         updateFallback(frame);
         return;
     }
@@ -1157,7 +1159,9 @@ void MotionDetector::update(CSIData &frame) {
             time_shift_s_ = 0.0;
         }
     } else if (tsf <= last_tsf_us_) {
-        if (tsf == last_tsf_us_) {
+        const uint64_t back_gap = last_tsf_us_ - tsf;
+        if (tsf == last_tsf_us_ || back_gap <= 1000000ULL) {
+            // Bỏ qua gói trùng hoặc trễ ngoài thứ tự (<= 1s) để không làm nhảy trục thời gian
             syncOutputFlags(frame);
             return;
         }
