@@ -102,26 +102,8 @@ CFRController::CFRController() {
         fs::remove_all(kSpoolLockDir, ec);
     }
 
-    // Chỉ dọn thanh ghi mồ côi khi không có tiến trình thu nào đang giữ khóa hợp lệ (Driver First)
-    const std::string ieee80211_dir = "/sys/kernel/debug/ieee80211";
-    if (fs::is_directory(ieee80211_dir, ec)) {
-        for (const auto &phy_entry : fs::directory_iterator(ieee80211_dir, ec)) {
-            if (!phy_entry.is_directory(ec)) continue;
-            for (const auto &dev_entry : fs::directory_iterator(phy_entry.path(), ec)) {
-                if (!dev_entry.is_directory(ec)) continue;
-                std::string stas_dir = dev_entry.path().string() + "/stations";
-                if (!fs::is_directory(stas_dir, ec)) continue;
-                for (const auto &sta_entry : fs::directory_iterator(stas_dir, ec)) {
-                    if (!sta_entry.is_directory(ec)) continue;
-                    std::string cpath1 = sta_entry.path().string() + "/link-0/cfr_capture";
-                    std::string cpath2 = sta_entry.path().string() + "/cfr_capture";
-                    if (fs::exists(cpath1, ec)) writeSysfs(cpath1, "0 0 0 0");
-                    if (fs::exists(cpath2, ec)) writeSysfs(cpath2, "0 0 0 0");
-                }
-            }
-        }
-    }
-
+    // Chỉ dọn thanh ghi mồ côi khi có enable_cfr đang bật ('1'), tuân thủ thứ tự Driver First (tránh -EINVAL giả)
+    std::vector<std::string> enabled_hw_paths;
     const std::string ath12k_dir = "/sys/kernel/debug/ath12k";
     if (fs::is_directory(ath12k_dir, ec)) {
         for (const auto &pci_entry : fs::directory_iterator(ath12k_dir, ec)) {
@@ -133,8 +115,9 @@ CFRController::CFRController() {
                             std::string mac_name = mac_entry.path().filename().string();
                             if (mac_name.rfind("mac", 0) == 0) {
                                 std::string enable_path = mac_entry.path().string() + "/enable_cfr";
-                                if (fs::exists(enable_path, ec)) {
-                                    writeSysfs(enable_path, "0");
+                                char ch = '0';
+                                if (fs::exists(enable_path, ec) && readSysfsFirstChar(enable_path, ch) && ch == '1') {
+                                    enabled_hw_paths.push_back(enable_path);
                                 }
                             }
                         }
@@ -144,9 +127,34 @@ CFRController::CFRController() {
         }
     }
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    if (!enabled_hw_paths.empty()) {
+        const std::string ieee80211_dir = "/sys/kernel/debug/ieee80211";
+        if (fs::is_directory(ieee80211_dir, ec)) {
+            for (const auto &phy_entry : fs::directory_iterator(ieee80211_dir, ec)) {
+                if (!phy_entry.is_directory(ec)) continue;
+                for (const auto &dev_entry : fs::directory_iterator(phy_entry.path(), ec)) {
+                    if (!dev_entry.is_directory(ec)) continue;
+                    std::string stas_dir = dev_entry.path().string() + "/stations";
+                    if (!fs::is_directory(stas_dir, ec)) continue;
+                    for (const auto &sta_entry : fs::directory_iterator(stas_dir, ec)) {
+                        if (!sta_entry.is_directory(ec)) continue;
+                        std::string cpath1 = sta_entry.path().string() + "/link-0/cfr_capture";
+                        std::string cpath2 = sta_entry.path().string() + "/cfr_capture";
+                        if (fs::exists(cpath1, ec)) writeSysfs(cpath1, "0 0 0 0");
+                        if (fs::exists(cpath2, ec)) writeSysfs(cpath2, "0 0 0 0");
+                    }
+                }
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        for (const auto &enable_path : enabled_hw_paths) {
+            writeSysfs(enable_path, "0");
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+    }
+
     DriverAuditLogger::instance().log("STARTUP", "CLEANUP_DONE", "all",
-        "Hardware registers reset cleanly without killing other tools");
+        "Hardware registers checked and cleaned cleanly without killing other tools");
 }
 
 CFRController::~CFRController() { stopCapture(); }
@@ -735,16 +743,19 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     if (!fs::exists(enable_cfr_path, ec)) {
         enable_cfr_path = pci_path_ + "/" + mac_dev_ + "/enable_cfr";
     }
-    if (fs::exists(enable_cfr_path, ec)) {
-        writeSysfs(enable_cfr_path, "0");
-    }
-
-    for (const auto &t : targets_) {
-        if (!t.sta_cfr_path.empty() && fs::exists(t.sta_cfr_path, ec)) {
-            writeSysfs(t.sta_cfr_path, "0 0 0 0");
+    char en_ch = '0';
+    const bool was_enabled = fs::exists(enable_cfr_path, ec) &&
+                             readSysfsFirstChar(enable_cfr_path, en_ch) && en_ch == '1';
+    if (was_enabled) {
+        for (const auto &t : targets_) {
+            if (!t.sta_cfr_path.empty() && fs::exists(t.sta_cfr_path, ec)) {
+                writeSysfs(t.sta_cfr_path, "0 0 0 0");
+            }
         }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        writeSysfs(enable_cfr_path, "0");
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
-    std::this_thread::sleep_for(std::chrono::milliseconds(25));
 
     // Mở TRỰC TIẾP cfr_capture0 (O_RDONLY | O_NONBLOCK) & xả sạch byte tồn đọng trước khi bật enable_cfr
     const std::string relay_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/cfr_capture0";

@@ -2237,11 +2237,13 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
         const f90Pts = (mon.doppler_f90 ?? []).filter(([, v]) => Number.isFinite(v));
         if (f90Pts.length >= 2) {
             targetCtx.beginPath();
+            let prevT = null;
             f90Pts.forEach(([pt, pv], idx) => {
                 const px = x(pt);
                 const py = y(Math.max(fMin, pv));
-                if (idx === 0) targetCtx.moveTo(px, py);
+                if (idx === 0 || (prevT !== null && (pt - prevT) > 0.25)) targetCtx.moveTo(px, py);
                 else targetCtx.lineTo(px, py);
+                prevT = pt;
             });
             targetCtx.strokeStyle = 'rgba(255,255,255,0.92)';
             targetCtx.lineWidth = 2 * ratio;

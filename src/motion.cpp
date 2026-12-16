@@ -21,15 +21,25 @@ constexpr double kLeftCtx = 0.20;
 constexpr double kLookahead = 0.05;
 constexpr double kUsableMarginS = 0.12;
 constexpr double kMaxGapS = 0.45;
+constexpr double kWindowBridgeMaxGapS = 0.95;
 constexpr double kSegmentBreakS = 1.0;
-constexpr size_t kMinPacketsInWin = 32;
+constexpr size_t kMinPacketsInWin = 16;
 constexpr double kGlitchDropDb = 10.0;
 constexpr double kPi = 3.14159265358979323846;
 
 // Hiệu chuẩn & bộ đệm theo thời gian thực để tương thích cả 10 ms (~100 Hz) lẫn 3 ms (~276-333 Hz)
 constexpr double kCalTargetDurationS = 1.6;
 constexpr double kCalMaxDurationS = 2.6;
-constexpr size_t kCalMinPackets = 40;
+constexpr size_t kCalMinPackets = 20;
+constexpr size_t kMinColSupportPackets = 3;
+constexpr double kColSupportHalfSpanS = 0.40;
+
+thread_local bool g_flush_tail_mode = false;
+struct FlushTailScope {
+    bool prev;
+    explicit FlushTailScope(bool enabled) : prev(g_flush_tail_mode) { g_flush_tail_mode = enabled; }
+    ~FlushTailScope() { g_flush_tail_mode = prev; }
+};
 constexpr double kPacketBufferMaxAgeS = 5.5;
 constexpr size_t kPacketBufferMaxCount = 2400;
 constexpr double kHighRateThresholdHz = 180.0; // >= 180 Hz (chu kỳ 3-5 ms) -> dùng lưới 250 Hz + 256-pt FFT
@@ -668,15 +678,26 @@ bool MotionDetector::stepDopplerWindow() {
     if (!has_next_start_)
         return false;
 
-    if (latest_t_s_ - (next_start_s_ + kWinS + kLookahead) > kStepS) {
-        const double skips = std::floor((latest_t_s_ - kLookahead - kWinS - next_start_s_) / kStepS);
-        if (skips > 0.0)
-            next_start_s_ += skips * kStepS;
+    const bool flush_tail = g_flush_tail_mode;
+
+    // Chỉ dịch next_start_s_ khi thực sự trôi ra khỏi bộ đệm cũ hoặc tụt quá 3.5 s,
+    // tránh pre-skip mù cắt hụt các cửa sổ hợp lệ ngay trước khoảng trống.
+    if (!packets_.empty()) {
+        const double min_valid_start = packets_.front().t_sec - kLeftCtx;
+        const double max_backlog_start = latest_t_s_ - 3.5;
+        const double floor_start = std::max(min_valid_start, max_backlog_start);
+        if (next_start_s_ < floor_start - 1.0e-9) {
+            const double skips = std::ceil((floor_start - next_start_s_) / kStepS);
+            if (skips > 0.0)
+                next_start_s_ += skips * kStepS;
+        }
     }
 
     const double start = next_start_s_;
     const double end = start + kWinS;
-    if (latest_t_s_ < end + kLookahead)
+    if (!flush_tail && latest_t_s_ < end + kLookahead)
+        return false;
+    if (flush_tail && start >= latest_t_s_ - 1.0e-6)
         return false;
 
     std::vector<const Packet42 *> sel;
@@ -694,10 +715,11 @@ bool MotionDetector::stepDopplerWindow() {
     if (t_in.size() < kMinPacketsInWin)
         return false;
 
-    double max_gap = std::max(t_in.front() - start, end - t_in.back());
+    double inner_gap = 0.0;
     for (size_t i = 1; i < t_in.size(); ++i)
-        max_gap = std::max(max_gap, t_in[i] - t_in[i - 1]);
-    if (max_gap > kMaxGapS + 1.0e-9)
+        inner_gap = std::max(inner_gap, t_in[i] - t_in[i - 1]);
+    const double max_gap = std::max({inner_gap, t_in.front() - start, end - t_in.back()});
+    if ((flush_tail ? inner_gap : max_gap) > kWindowBridgeMaxGapS + 1.0e-9)
         return false;
 
     const double raw_rate_hz = static_cast<double>(t_in.size()) / kWinS;
@@ -711,7 +733,7 @@ bool MotionDetector::stepDopplerWindow() {
     const double inst_span_s = (t_in.size() >= 2 && t_in.back() > t_in.front()) ? (t_in.back() - t_in.front()) : kWinS;
     const double inst_rate_hz = (t_in.size() >= 2) ? (static_cast<double>(t_in.size() - 1) / std::max(0.25, inst_span_s)) : raw_rate_hz;
     const double axis_cap_hz = high_rate ? 109.5 : 45.0;
-    max_frequency_hz_ = std::clamp(0.45 * inst_rate_hz, 8.0, axis_cap_hz);
+    max_frequency_hz_ = std::clamp(0.45 * inst_rate_hz, 4.0, axis_cap_hz);
 
     const size_t M = sel.size();
     const int block_width = narrowband_ ? static_cast<int>(input_tones_) : 53;
@@ -933,10 +955,26 @@ bool MotionDetector::stepDopplerWindow() {
     }
 
     // Đẩy các mẫu mới sạch ở lưới 100 Hz vào hàng đợi dùng chung cho DeFallNet
+    auto isTimeSupported = [&](double tq, size_t min_near_pkts) -> bool {
+        if (flush_tail && tq > latest_t_s_ + 1.0e-6)
+            return false;
+        double min_dt = 1.0e9;
+        size_t near_cnt = 0;
+        for (const auto *sp : sel) {
+            const double adt = std::abs(sp->t_sec - tq);
+            if (adt < min_dt)
+                min_dt = adt;
+            if (adt <= kColSupportHalfSpanS + 1.0e-9)
+                ++near_cnt;
+        }
+        return (min_dt <= 0.5 * kMaxGapS + 1.0e-9) && (near_cnt >= min_near_pkts);
+    };
+
     const double usable_end = end - kUsableMarginS;
+    const double col_end = flush_tail ? std::min(usable_end, latest_t_s_) : usable_end;
     for (size_t gi = 0; gi < kWinSamples100; ++gi) {
         const double tg = start + static_cast<double>(gi) / kFs100;
-        if (tg > last_shared_t_s_ + 1.0e-6 && tg <= usable_end + 1.0e-6) {
+        if (tg > last_shared_t_s_ + 1.0e-6 && tg <= col_end + 1.0e-6 && isTimeSupported(tg, 1)) {
             last_shared_t_s_ = tg;
             SharedFrontendFrame sf;
             sf.t_sec = tg;
@@ -959,13 +997,13 @@ bool MotionDetector::stepDopplerWindow() {
     const double df_fine = fs_doppler / static_cast<double>(nfft);
     const double scale_sq = high_rate ? spec_scale_sq_250_ : spec_scale_sq_100_;
 
-    std::vector<uint8_t> eval_frame(n_frames, floor_calibrated_ ? 0 : 1);
-    if (floor_calibrated_) {
-        for (size_t ti = 0; ti < n_frames; ++ti) {
-            const double tj = start + static_cast<double>(ti * hop_samples) / fs_doppler;
-            if (tj > last_col_t_s_ + 1.0e-6 && tj <= usable_end + 1.0e-6)
-                eval_frame[ti] = 1;
-        }
+    std::vector<uint8_t> eval_frame(n_frames, 0);
+    for (size_t ti = 0; ti < n_frames; ++ti) {
+        const double tj = start + static_cast<double>(ti * hop_samples) / fs_doppler;
+        if (!isTimeSupported(tj, kMinColSupportPackets))
+            continue;
+        if (!floor_calibrated_ || (tj > last_col_t_s_ + 1.0e-6 && tj <= col_end + 1.0e-6))
+            eval_frame[ti] = 1;
     }
 
     std::vector<double> pb_fine(n_fine_bins * n_frames, 0.0);
@@ -1019,11 +1057,13 @@ bool MotionDetector::stepDopplerWindow() {
     low_band_count = std::max<size_t>(1, low_band_count);
     full_active_count = std::max<size_t>(1, full_active_count);
 
-    // Tự hiệu chuẩn sàn nhiễu tĩnh trên cửa sổ STFT sạch đầu tiên
+    // Tự hiệu chuẩn sàn nhiễu tĩnh trên cửa sổ STFT sạch đầu tiên (chỉ dùng cột hợp lệ)
     if (!floor_calibrated_) {
         std::vector<double> raw_dbs;
         raw_dbs.reserve(n_frames);
         for (size_t ti = 0; ti < n_frames; ++ti) {
+            if (!eval_frame[ti])
+                continue;
             double low_p = 0.0;
             size_t cnt_l = 0;
             for (size_t ki = 0; ki < n_fine_bins; ++ki) {
@@ -1034,10 +1074,12 @@ bool MotionDetector::stepDopplerWindow() {
             }
             raw_dbs.push_back(10.0 * std::log10(low_p / static_cast<double>(std::max<size_t>(1, cnt_l)) + 1.0e-12));
         }
-        const double med_raw = medianVal(std::move(raw_dbs));
-        quiet_floor_db_ = std::clamp(med_raw, -45.0, -24.0);
-        floor_calibrated_ = true;
-        motion_calibrated_ = true;
+        if (raw_dbs.size() >= 5) {
+            const double med_raw = medianVal(std::move(raw_dbs));
+            quiet_floor_db_ = std::clamp(med_raw, -45.0, -24.0);
+            floor_calibrated_ = true;
+            motion_calibrated_ = true;
+        }
     }
 
     // Bước 5.3 & 5.4: spec_db, energy_db, gate, f90, v(t), rms_db
@@ -1125,9 +1167,12 @@ bool MotionDetector::stepDopplerWindow() {
 
     // Bước 6: Cắt bỏ 0.12 s mép zero-pad và nối cột mới sạch vào trace_cols_
     bool pushed = false;
-    for (size_t ti = 0; ti < n_frames; ++ti) {
-        const double tj = start + static_cast<double>(ti * hop_samples) / fs_doppler;
-        if (tj > last_col_t_s_ + 1.0e-6 && tj <= usable_end + 1.0e-6) {
+    if (floor_calibrated_) {
+        for (size_t ti = 0; ti < n_frames; ++ti) {
+            if (!eval_frame[ti])
+                continue;
+            const double tj = start + static_cast<double>(ti * hop_samples) / fs_doppler;
+            if (tj > last_col_t_s_ + 1.0e-6 && tj <= col_end + 1.0e-6) {
             last_col_t_s_ = tj;
             DopplerCol col;
             col.t = tj;
@@ -1174,6 +1219,7 @@ bool MotionDetector::stepDopplerWindow() {
             }
         }
     }
+    }
 
     if (pushed && !trace_cols_.empty()) {
         updateAccelTrace();
@@ -1203,6 +1249,8 @@ void MotionDetector::updateAccelTrace() {
     std::vector<double> vvs = vv;
     if (n >= 5) {
         for (size_t i = 2; i + 2 < n; ++i) {
+            if (trace_cols_[i + 2].t - trace_cols_[i - 2].t > 0.45)
+                continue;
             vvs[i] = (-3.0 * vv[i - 2] + 12.0 * vv[i - 1] + 17.0 * vv[i] +
                       12.0 * vv[i + 1] - 3.0 * vv[i + 2]) /
                      35.0;
@@ -1212,15 +1260,17 @@ void MotionDetector::updateAccelTrace() {
     for (size_t i = 0; i < n; ++i) {
         double dv = 0.0;
         double dt = 0.08;
-        if (i == 0) {
-            dv = vvs[1] - vvs[0];
-            dt = trace_cols_[1].t - trace_cols_[0].t;
-        } else if (i + 1 == n) {
-            dv = vvs[n - 1] - vvs[n - 2];
-            dt = trace_cols_[n - 1].t - trace_cols_[n - 2].t;
-        } else {
+        const bool left_ok = (i > 0) && ((trace_cols_[i].t - trace_cols_[i - 1].t) <= 0.25);
+        const bool right_ok = (i + 1 < n) && ((trace_cols_[i + 1].t - trace_cols_[i].t) <= 0.25);
+        if (left_ok && right_ok) {
             dv = vvs[i + 1] - vvs[i - 1];
             dt = trace_cols_[i + 1].t - trace_cols_[i - 1].t;
+        } else if (right_ok) {
+            dv = vvs[i + 1] - vvs[i];
+            dt = trace_cols_[i + 1].t - trace_cols_[i].t;
+        } else if (left_ok) {
+            dv = vvs[i] - vvs[i - 1];
+            dt = trace_cols_[i].t - trace_cols_[i - 1].t;
         }
         if (std::abs(dt) < 1.0e-3)
             dt = 0.08;
@@ -1407,6 +1457,11 @@ void MotionDetector::update(CSIData &frame) {
     last_host_ns_ = host_ns;
 
     if (has_next_start_ && (t_sec - latest_t_s_ > kSegmentBreakS)) {
+        {
+            FlushTailScope flush_guard(true);
+            while (stepDopplerWindow()) {
+            }
+        }
         packets_.clear();
         next_start_s_ = t_sec;
     }
