@@ -21,6 +21,7 @@ struct CSIData {
     uint16_t phy_ppdu_id = 0;
     uint8_t num_chains = 0;
     uint8_t nss = 0;
+    float csi_frequency_mhz = 0.0f;
     uint8_t channel_bw = 0;
     uint8_t packet_bw = 0;
     enum PartialBwReason : uint8_t {

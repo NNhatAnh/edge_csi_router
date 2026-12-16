@@ -37,6 +37,9 @@ class WebServer {
     void stopAndResetDeviceContexts();
     void configureReplayDevices(const std::vector<std::string> &macs);
 
+    static bool readHttpRequest(int client_fd, std::string &full_request,
+                                std::string &body_out, int &http_error_status);
+
   private:
     struct RawSubscriber {
         std::mutex mutex;
@@ -74,6 +77,7 @@ class WebServer {
         uint64_t last_frame_mono_ns = 0;
         uint64_t valid_frames = 0;
         uint64_t reassigned_in_frames = 0;
+        float capture_frequency_mhz = 0.0f;
         std::string last_capture_iface;
         bool target_profile_synced = false;
 

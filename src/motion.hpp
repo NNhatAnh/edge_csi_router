@@ -41,6 +41,8 @@ class MotionDetector {
     struct Packet42 {
         double t_sec = 0.0;
         std::array<std::array<float, 212>, 3> amp{};
+        std::array<uint8_t, 3> agc{};
+        bool has_rxmeta = false;
     };
 
     struct ToneCoord {
@@ -71,6 +73,18 @@ class MotionDetector {
     std::array<double, kStftNperseg250> hann_250_{};
     double spec_scale_sq_100_ = 1.0;
     double spec_scale_sq_250_ = 1.0;
+
+    // Active input geometry & carrier settings
+    size_t input_chains_ = 0;
+    size_t input_tones_ = 0;
+    bool narrowband_ = false;
+    double half_lambda_ = 0.5 * (3.0e8 / 5.22e9);
+    double max_frequency_hz_ = 45.0;
+    size_t active_tones_ = kFlatToneCount;
+    std::array<uint8_t, 3> last_valid_agc_{};
+    bool usableTone(int tone) const {
+        return narrowband_ ? (tone != 26 && tone != 53) : (tone % 53 != 26);
+    }
 
     // Active STFT frequency axis (55 bins @ 250 Hz: 2.93..109.4 Hz, or 55 bins @ 100 Hz: 2.34..44.5 Hz)
     double active_fs_hz_ = 100.0;

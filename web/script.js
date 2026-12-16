@@ -2174,7 +2174,11 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
     const end = Math.max(10, mon?.end_t ?? 0), start = end - 10;
     const times = mon?.doppler_t ?? [], cols = mon?.doppler_db ?? [], freqs = mon?.freqs_hz ?? [];
     const fMin = freqs.length ? Number(freqs[0]) : 2.5;
-    const fMax = freqs.length ? Math.max(45.0, Number(freqs[freqs.length - 1])) : 45.0;
+    const rawTopFreq = freqs.length ? Number(freqs[freqs.length - 1]) : 45.0;
+    const backendCap = Number(mon?.max_frequency_hz);
+    const fMax = (Number.isFinite(backendCap) && backendCap > 0)
+        ? Math.max(8.0, Math.min(rawTopFreq, backendCap))
+        : (freqs.length ? Math.max(45.0, rawTopFreq) : 45.0);
     const x = tv => padL + plotW * (tv - start) / 10;
     const y = f => padT + plotH * (fMax - Math.max(fMin, Math.min(fMax, f))) / Math.max(1.0, (fMax - fMin));
 
@@ -2189,7 +2193,7 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
 
         // Vẽ toàn bộ ma trận heatmap lên offscreen buffer 200xN rồi blit 1 lần bằng drawImage
         const texW = 200;
-        const texH = freqs.length;
+        const texH = Math.max(1, freqs.filter(f => Number(f) <= fMax + 0.05).length);
         if (!heatmapOffscreenCanvas || heatmapOffscreenCanvas.width !== texW || heatmapOffscreenCanvas.height !== texH) {
             heatmapOffscreenCanvas = document.createElement('canvas');
             heatmapOffscreenCanvas.width = texW;
@@ -2265,10 +2269,12 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
         targetCtx.restore();
     }
 
-    // Lưới tần số tự co giãn theo lưới 100 Hz (45 Hz) hoặc 250 Hz (109 Hz)
+    // Lưới tần số tự co giãn theo cadence / Nyquist thực (20 Hz, 45 Hz hoặc 109 Hz)
     targetCtx.font = `${11 * ratio}px "DM Mono", monospace`;
     targetCtx.textBaseline = 'middle';
-    const fTicks = (fMax > 60.0) ? [10, 30, 50, 70, 90, 105] : [5, 15, 25, 35, 45];
+    const fTicks = (fMax > 60.0)
+        ? [10, 30, 50, 70, 90, 105].filter(f => f <= fMax + 0.5)
+        : [5, 10, 15, 20, 25, 35, 45].filter(f => f <= fMax + 0.5);
     for (const fTick of fTicks) {
         const gy = y(fTick);
         targetCtx.strokeStyle = 'rgba(255,255,255,0.12)';
@@ -2340,9 +2346,11 @@ function drawCurrent() {
             drawDopplerHeatmap(mon, width, height);
             const m = mon.metrics || {};
             const fsHz = Number(mon.doppler_fs_hz || 100);
-            const fHi = (Array.isArray(mon.freqs_hz) && mon.freqs_hz.length)
-                ? Number(mon.freqs_hz[mon.freqs_hz.length - 1]).toFixed(0)
-                : (fsHz >= 200 ? '109' : '45');
+            const rawTop = (Array.isArray(mon.freqs_hz) && mon.freqs_hz.length)
+                ? Number(mon.freqs_hz[mon.freqs_hz.length - 1])
+                : (fsHz >= 200 ? 109 : 45);
+            const effCap = (Number(mon.max_frequency_hz) > 0) ? Math.min(rawTop, Number(mon.max_frequency_hz)) : rawTop;
+            const fHi = effCap.toFixed(0);
             const fftSz = Number(mon.doppler_fft_size || (fsHz >= 200 ? 256 : 128));
             setLegend([
                 { name: `STFT ${fftSz}-pt @ ${fsHz}Hz (2.5–${fHi} Hz · f₉₀: ${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz)`, color: '#f97316' },
@@ -2394,8 +2402,8 @@ function drawCurrent() {
             context.textBaseline = 'middle';
             context.fillText(
                 currentLang === 'vi'
-                    ? `Đang hiệu chuẩn 42 sóng Doppler (${latestFrame.motion_calibration_frames || 0}/160)...`
-                    : `Calibrating 42-tone Doppler (${latestFrame.motion_calibration_frames || 0}/160)...`,
+                    ? `Đang hiệu chuẩn 42 sóng Doppler (${Math.min(40, latestFrame.motion_calibration_frames || 0)}/40)...`
+                    : `Calibrating 42-tone Doppler (${Math.min(40, latestFrame.motion_calibration_frames || 0)}/40)...`,
                 (left + width - right) / 2,
                 top + plotHeight / 2
             );
@@ -2416,7 +2424,7 @@ function drawCurrent() {
         ];
         if (!isCalibrated) {
             legend.push({
-                name: currentLang === 'vi' ? `Đang hiệu chuẩn 42 sóng (${latestFrame.motion_calibration_frames || 0}/160)` : `Calibrating 42 tones (${latestFrame.motion_calibration_frames || 0}/160)`,
+                name: currentLang === 'vi' ? `Đang hiệu chuẩn 42 sóng (${Math.min(40, latestFrame.motion_calibration_frames || 0)}/40)` : `Calibrating 42 tones (${Math.min(40, latestFrame.motion_calibration_frames || 0)}/40)`,
                 color: '#8fa0b7'
             });
         }
@@ -4509,7 +4517,8 @@ function buildFusedDopplerSnapshot(txList) {
             if (bestIdx >= 0 && Array.isArray(mon.doppler_db[bestIdx])) {
                 const srcCol = mon.doppler_db[bestIdx];
                 let colMax = -1e9;
-                for (let fi = 0; fi < freqs.length; ++fi) {
+                const fiLim = Math.min(freqs.length, srcCol.length);
+                for (let fi = 0; fi < fiLim; ++fi) {
                     const v = Number(srcCol[fi] ?? 0);
                     if (v > row[fi]) row[fi] = v;
                     if (v > colMax) colMax = v;
@@ -4524,9 +4533,11 @@ function buildFusedDopplerSnapshot(txList) {
         fusedF90[j] = [tj, bestF90];
     }
 
+    const fusedCap = Math.min(...readyMons.map(m => (Number(m.max_frequency_hz) > 0 ? Number(m.max_frequency_hz) : 45)));
     return {
         ready: true,
         end_t: base.end_t,
+        max_frequency_hz: Number.isFinite(fusedCap) ? fusedCap : 45,
         freqs_hz: freqs,
         doppler_t: times,
         doppler_db: fusedCols,

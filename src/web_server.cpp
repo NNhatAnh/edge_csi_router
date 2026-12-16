@@ -637,13 +637,6 @@ void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CS
     bool need_sync_profile = false;
     {
         std::lock_guard<std::mutex> lock(ctx->state_mutex);
-        if (ctx->has_shared_origin) {
-            ctx->motion_detector.setSharedOrigin(ctx->shared_tsf_origin_us, ctx->shared_host_origin_ns);
-        }
-        ctx->motion_detector.update(frame);
-        // WaveDetector RF trong daemon đã chuyển sang wake_native; bỏ qua cập nhật rỗng để giảm tải CPU ở 3 ms
-        ctx->distance_estimator.setChannelBandwidth(frame.channel_bw);
-
         const std::string cap_iface = !ctx->iface.empty()
             ? ctx->iface
             : (cfr_controller_ ? cfr_controller_->getCaptureIface() : "phy00.0-0");
@@ -653,7 +646,16 @@ void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CS
                 ? CFRController::getFrequencyFromIface(cap_iface)
                 : 5210.0f;
             ctx->distance_estimator.setFrequencyMHz(f_mhz);
+            ctx->capture_frequency_mhz = f_mhz;
         }
+        frame.csi_frequency_mhz = ctx->capture_frequency_mhz;
+
+        if (ctx->has_shared_origin) {
+            ctx->motion_detector.setSharedOrigin(ctx->shared_tsf_origin_us, ctx->shared_host_origin_ns);
+        }
+        ctx->motion_detector.update(frame);
+        // WaveDetector RF trong daemon đã chuyển sang wake_native; bỏ qua cập nhật rỗng để giảm tải CPU ở 3 ms
+        ctx->distance_estimator.setChannelBandwidth(frame.channel_bw);
 
         if (!ctx->target_profile_synced && !ctx->mac_upper.empty()) {
             ctx->target_profile_synced = true;
@@ -1075,14 +1077,130 @@ void WebServer::startClientWorker(int client_fd, bool web_client) {
     }
 }
 
-void WebServer::handleWebClient(int client_fd) {
-    char request[4096]{};
-    const ssize_t bytes_read = recv(client_fd, request, sizeof(request) - 1, 0);
-    if (bytes_read <= 0)
-        return;
+bool WebServer::readHttpRequest(int client_fd, std::string &full_request,
+                                std::string &body_out, int &http_error_status) {
+    full_request.clear();
+    body_out.clear();
+    http_error_status = 0;
 
-    std::istringstream request_stream(
-        std::string(request, static_cast<size_t>(bytes_read)));
+    constexpr size_t kMaxHttpRequestBytes = 65536;
+    struct timeval rcv_tv{};
+    rcv_tv.tv_sec = 2;
+    rcv_tv.tv_usec = 0;
+    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&rcv_tv, sizeof(rcv_tv));
+
+    auto restoreTimeout = [&]() {
+        struct timeval zero_tv{};
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, (const char *)&zero_tv, sizeof(zero_tv));
+    };
+
+    auto parseContentLength = [](const std::string &headers, size_t &out_len) -> bool {
+        std::string lower = headers;
+        std::transform(lower.begin(), lower.end(), lower.begin(),
+                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        const size_t pos = lower.find("\r\ncontent-length:");
+        const size_t alt = (pos != std::string::npos) ? (pos + 17)
+                                                      : (lower.rfind("content-length:", 0) == 0 ? 15 : std::string::npos);
+        if (alt == std::string::npos) return false;
+        size_t i = alt;
+        while (i < lower.size() && (lower[i] == ' ' || lower[i] == '\t')) ++i;
+        if (i >= lower.size() || !std::isdigit(static_cast<unsigned char>(lower[i]))) return false;
+        unsigned long long val = 0;
+        while (i < lower.size() && std::isdigit(static_cast<unsigned char>(lower[i]))) {
+            val = val * 10ULL + static_cast<unsigned long long>(lower[i] - '0');
+            if (val > kMaxHttpRequestBytes) {
+                out_len = kMaxHttpRequestBytes + 1;
+                return true;
+            }
+            ++i;
+        }
+        out_len = static_cast<size_t>(val);
+        return true;
+    };
+
+    char chunk[4096];
+    size_t header_end = std::string::npos;
+    bool has_cl = false;
+    size_t content_length = 0;
+
+    while (true) {
+        if (header_end != std::string::npos && has_cl &&
+            full_request.size() >= header_end + 4 + content_length) {
+            break;
+        }
+        const ssize_t n = recv(client_fd, chunk, sizeof(chunk), 0);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            http_error_status = (errno == EAGAIN || errno == EWOULDBLOCK) ? 408 : 400;
+            restoreTimeout();
+            return false;
+        }
+        if (n == 0) {
+            break;
+        }
+        if (full_request.size() + static_cast<size_t>(n) > kMaxHttpRequestBytes) {
+            http_error_status = 413;
+            restoreTimeout();
+            return false;
+        }
+        full_request.append(chunk, static_cast<size_t>(n));
+
+        if (header_end == std::string::npos) {
+            header_end = full_request.find("\r\n\r\n");
+            if (header_end != std::string::npos) {
+                has_cl = parseContentLength(full_request.substr(0, header_end), content_length);
+                if (has_cl && header_end + 4 + content_length > kMaxHttpRequestBytes) {
+                    http_error_status = 413;
+                    restoreTimeout();
+                    return false;
+                }
+                if (!has_cl || content_length == 0) {
+                    break;
+                }
+            }
+        }
+    }
+
+    restoreTimeout();
+    if (header_end == std::string::npos) {
+        if (full_request.empty()) {
+            http_error_status = 0;
+            return false;
+        }
+        http_error_status = 400;
+        return false;
+    }
+    if (has_cl && full_request.size() < header_end + 4 + content_length) {
+        http_error_status = 400;
+        return false;
+    }
+    if (has_cl) {
+        body_out = full_request.substr(header_end + 4, content_length);
+    } else {
+        body_out = full_request.substr(header_end + 4);
+    }
+    return true;
+}
+
+void WebServer::handleWebClient(int client_fd) {
+    std::string full_request;
+    std::string req_body;
+    int http_err = 0;
+    if (!readHttpRequest(client_fd, full_request, req_body, http_err)) {
+        if (http_err == 413) {
+            sendAll(client_fd, httpResponse("413 Payload Too Large", "text/plain; charset=utf-8",
+                                            "Request body too large"));
+        } else if (http_err == 408) {
+            sendAll(client_fd, httpResponse("408 Request Timeout", "text/plain; charset=utf-8",
+                                            "Request timeout"));
+        } else if (http_err == 400) {
+            sendAll(client_fd, httpResponse("400 Bad Request", "text/plain; charset=utf-8",
+                                            "Bad HTTP request"));
+        }
+        return;
+    }
+
+    std::istringstream request_stream(full_request);
     std::string method;
     std::string path;
     request_stream >> method >> path;
@@ -1116,13 +1234,7 @@ void WebServer::handleWebClient(int client_fd) {
     }
 
     if (path == "/api/prober") {
-        const std::string full_request(request, static_cast<size_t>(bytes_read));
-        std::string body;
-        const size_t header_end = full_request.find("\r\n\r\n");
-        if (header_end != std::string::npos) {
-            body = full_request.substr(header_end + 4);
-        }
-        handleProberApi(client_fd, method, raw_target, body);
+        handleProberApi(client_fd, method, raw_target, req_body);
         return;
     }
 
@@ -1186,35 +1298,17 @@ void WebServer::handleWebClient(int client_fd) {
     }
 
     if (path == "/api/cfr") {
-        const std::string full_request(request, static_cast<size_t>(bytes_read));
-        std::string body;
-        const size_t header_end = full_request.find("\r\n\r\n");
-        if (header_end != std::string::npos) {
-            body = full_request.substr(header_end + 4);
-        }
-        handleCfrApi(client_fd, method, body);
+        handleCfrApi(client_fd, method, req_body);
         return;
     }
 
     if (path.rfind("/api/distance", 0) == 0) {
-        const std::string full_request(request, static_cast<size_t>(bytes_read));
-        std::string body;
-        const size_t header_end = full_request.find("\r\n\r\n");
-        if (header_end != std::string::npos) {
-            body = full_request.substr(header_end + 4);
-        }
-        handleDistanceApi(client_fd, method, raw_target, path, body);
+        handleDistanceApi(client_fd, method, raw_target, path, req_body);
         return;
     }
 
     if (path.rfind("/api/v6", 0) == 0 || path.rfind("/api/gesture", 0) == 0) {
-        const std::string full_request(request, static_cast<size_t>(bytes_read));
-        std::string body;
-        const size_t header_end = full_request.find("\r\n\r\n");
-        if (header_end != std::string::npos) {
-            body = full_request.substr(header_end + 4);
-        }
-        handleV6Api(client_fd, method, path, body);
+        handleV6Api(client_fd, method, path, req_body);
         return;
     }
 
@@ -1274,7 +1368,7 @@ void WebServer::handleWebClient(int client_fd) {
             if (ctx) {
                 std::lock_guard<std::mutex> lock(ctx->state_mutex);
                 if (ctx->has_frame) {
-                    body = ctx->latest_frame.toJson();
+                    body = ctx->latest_frame.toJson(false, true);
                     found = true;
                 }
             }
@@ -2651,6 +2745,8 @@ void WebServer::handleEventStream(int client_fd, const std::string &raw_target) 
         return;
 
     const std::string req_mac = normalizeMacLowerStr(getQueryParam(raw_target, "mac"));
+    const std::string sc_param = getQueryParam(raw_target, "subcarriers");
+    const bool include_subcarriers = (sc_param == "1" || sc_param == "true");
     std::cout << "[Web] SSE client stream connected (fd=" << client_fd
               << ", focus=" << (req_mac.empty() ? "auto" : req_mac) << ")\n";
 
@@ -2713,7 +2809,7 @@ void WebServer::handleEventStream(int client_fd, const std::string &raw_target) 
                     const std::string event =
                         "id: " + std::to_string(cur_global_seq) +
                         "\nevent: csi\ndata: " +
-                        frame.toJson(false, false) + "\n\n";
+                        frame.toJson(false, include_subcarriers) + "\n\n";
                     if (!sendAll(client_fd, event)) break;
                     sent_anything = true;
                 } else {
