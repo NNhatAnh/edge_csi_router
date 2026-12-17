@@ -142,6 +142,8 @@ class WebServer {
     void processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CSIData frame);
     std::string buildMultiSummaryJson() const;
     std::string buildAllDopplerJson(bool compact = false, const std::string &client_sig = "") const;
+    std::string buildShared100HzJson(const std::string &req_mac = "", double since_s = -1.0,
+                                     double span_s = 5.5) const;
 
     void runWebServer();
     void runIngestServer();

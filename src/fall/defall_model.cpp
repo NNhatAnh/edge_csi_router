@@ -176,14 +176,16 @@ bool DeFallModel::load(const std::string &path, std::string &error) {
         const uint32_t version = r.get<uint32_t>();
         const uint32_t n_models = r.get<uint32_t>();
         scalar_dim_ = static_cast<int>(r.get<uint32_t>());
-        if (version != 1 || n_models == 0 || n_models > 8 || scalar_dim_ != kScalarDim)
+        if ((version != 1 && version != 2) || n_models == 0 || n_models > 8 || scalar_dim_ != kScalarDim)
             throw std::runtime_error("unsupported model header");
+        model_version_ = version;
         cfg_.tau = r.get<float>();
         cfg_.refractory_s = r.get<float>();
         cfg_.gate_coh_db = r.get<float>();
         cfg_.stream_break_s = r.get<float>();
         cfg_.rule_m = static_cast<int>(r.get<uint32_t>());
         cfg_.rule_n = static_cast<int>(r.get<uint32_t>());
+        carrier_hz_ = (version == 2) ? static_cast<double>(r.get<float>()) : 5.2e9;
         templates_.resize(n_models);
         for (auto &tm : templates_)
             for (auto &row : tm)

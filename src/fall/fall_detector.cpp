@@ -148,7 +148,33 @@ bool FallDetector::submit(double t, const Amp &amp) {
             ++queue_drops_;
             return false;
         }
-        queue_.push_back(Pending{t, amp});
+        Pending p;
+        p.shared = false;
+        p.t = t;
+        p.amp = amp;
+        queue_.push_back(std::move(p));
+        if (queue_.size() > queue_peak_) {
+            std::lock_guard<std::mutex> sl(s_mutex_);
+            queue_peak_ = std::max(queue_peak_, queue_.size());
+        }
+    }
+    q_cv_.notify_one();
+    return true;
+}
+
+bool FallDetector::submitShared100Hz(double t, const std::array<float, kCols> &row) {
+    {
+        std::lock_guard<std::mutex> lk(q_mutex_);
+        if (queue_.size() >= cfg_.queue_capacity) {
+            std::lock_guard<std::mutex> sl(s_mutex_);
+            ++queue_drops_;
+            return false;
+        }
+        Pending p;
+        p.shared = true;
+        p.t = t;
+        p.row = row;
+        queue_.push_back(std::move(p));
         if (queue_.size() > queue_peak_) {
             std::lock_guard<std::mutex> sl(s_mutex_);
             queue_peak_ = std::max(queue_peak_, queue_.size());
@@ -171,7 +197,10 @@ void FallDetector::run() {
         for (const Pending &p : batch) {
             if (!running_)
                 return;
-            pushSync(p.t, p.amp, false);
+            if (p.shared)
+                pushSyncShared100Hz(p.t, p.row, false);
+            else
+                pushSync(p.t, p.amp, false);
         }
         batch.clear();
     }
@@ -188,6 +217,8 @@ void FallDetector::resetStream() {
     doppler_frames_.clear();
     last_grid_t_ = -1e300;
     pkts_.clear();
+    shared_pkts_.clear();
+    shared_seg_ = 0;
     has_latest_ = has_next_ = false;
     decisions_ = Decisions{};
     rate_times_.clear();
@@ -203,6 +234,7 @@ void FallDetector::newSession(double t) {
 }
 
 void FallDetector::pushSync(double t, const Amp &amp, bool catch_up) {
+    shared_mode_ = false;
     if (has_latest_ && t <= latest_t_) {
         if (latest_t_ - t <= kBackwardsResetS)
             return;  // duplicate / slightly out of order: drop, as the Python decoder does
@@ -228,8 +260,66 @@ void FallDetector::pushSync(double t, const Amp &amp, bool catch_up) {
     drainSync(catch_up);
 }
 
+void FallDetector::pushSyncShared100Hz(double t, const std::array<float, kCols> &row, bool catch_up) {
+    shared_mode_ = true;
+    for (float v : row) {
+        if (!std::isfinite(v))
+            return;
+    }
+    if (has_latest_ && t <= latest_t_) {
+        if (latest_t_ - t <= kBackwardsResetS)
+            return;
+        resetStream();
+    }
+    if (!has_latest_ || t - latest_t_ > kNewSessionGapS)
+        newSession(t);
+    if (has_latest_ && t - latest_t_ > cfg_.max_gap_s) {
+        decisions_.reset();
+        {
+            std::lock_guard<std::mutex> sl(s_mutex_);
+            ++gaps_;
+        }
+        if (t - latest_t_ > cfg_.segment_break_s) {
+            shared_pkts_.clear();
+            next_start_ = segment_start_ = t;
+            has_next_ = true;
+            ++shared_seg_;
+        }
+    }
+    if (!has_next_) {
+        next_start_ = segment_start_ = t;
+        has_next_ = true;
+    }
+    if (cfg_.doppler_gate || cfg_.runtime_gates) {
+        Row rx{};
+        for (int c = 0; c < kCols; ++c)
+            rx[c] = static_cast<double>(row[c]);
+        double db = 0.0;
+        if (doppler_.push(t, rx, shared_seg_, db))
+            doppler_frames_.emplace_back(t, db);
+        while (!doppler_frames_.empty() && doppler_frames_.front().first < t - 30.0)
+            doppler_frames_.pop_front();
+    }
+    shared_pkts_.push_back(SharedRec{t, row});
+    has_latest_ = true;
+    latest_t_ = t;
+    rate_times_.push_back(t);
+    while (rate_times_.front() < t - 2.0)
+        rate_times_.pop_front();
+    const double span = rate_times_.back() - rate_times_.front();
+    {
+        std::lock_guard<std::mutex> sl(s_mutex_);
+        ++packets_;
+        stream_t_ = t;
+        rate_hz_ = span > 0.2 ? static_cast<double>(rate_times_.size() - 1) / span : 0.0;
+    }
+    while (!shared_pkts_.empty() && shared_pkts_.front().t < t - (cfg_.win_s + 3.0))
+        shared_pkts_.pop_front();
+    drainSync(catch_up);
+}
+
 void FallDetector::drainSync(bool catch_up) {
-    while (process(catch_up)) {
+    while (shared_mode_ ? processShared(catch_up) : process(catch_up)) {
     }
 }
 
@@ -343,11 +433,117 @@ bool FallDetector::process(bool catch_up) {
     if (!r.gated) {
         const auto t0 = std::chrono::steady_clock::now();
         WindowFeatures feat;
-        extractWindowFeatures(window_, model_.aux(), feat);
+        extractWindowFeatures(window_, model_.aux(), feat, model_.carrierHz());
         r.prob_raw = model_.infer(feat);
         r.coh_peak = feat.coh_peak;
         r.infer_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-        r.score = (!(mode & Coherence) || r.coh_peak >= model_.config().gate_coh_db) ? r.prob_raw : 0.0f;
+        r.score = (!model_.supportsCoherenceGate() || !(mode & Coherence) ||
+                   r.coh_peak >= model_.config().gate_coh_db)
+            ? r.prob_raw
+            : 0.0f;
+    }
+    applyDecision(r);
+    record(r);
+    return true;
+}
+
+bool FallDetector::processShared(bool catch_up) {
+    if (!has_latest_ || !has_next_)
+        return false;
+    const double available_start = latest_t_ - cfg_.win_s;
+    if (next_start_ > available_start + 1e-9)
+        return false;
+    if (!catch_up && available_start - next_start_ > 1.0) {
+        const long skipped = static_cast<long>((available_start - next_start_) / cfg_.step_s);
+        next_start_ += static_cast<double>(skipped) * cfg_.step_s;
+        decisions_.reset();
+        std::lock_guard<std::mutex> sl(s_mutex_);
+        skipped_backlog_ += static_cast<uint64_t>(skipped);
+    }
+
+    WindowResult r;
+    r.start = next_start_;
+    next_start_ += cfg_.step_s;
+    r.end = r.start + cfg_.win_s;
+
+    int n = 0;
+    double prev = r.start, gap = 0.0;
+    size_t first_idx = shared_pkts_.size(), last_idx = 0;
+    for (size_t i = 0; i < shared_pkts_.size(); ++i) {
+        const double pt = shared_pkts_[i].t;
+        if (pt >= r.start - 0.02 && pt <= r.end + 0.02) {
+            if (first_idx == shared_pkts_.size())
+                first_idx = i;
+            last_idx = i;
+        }
+        if (pt >= r.start - 1e-6 && pt <= r.end + 1e-6) {
+            ++n;
+            gap = std::max(gap, pt - prev);
+            prev = pt;
+        }
+    }
+    gap = n ? std::max(gap, r.end - prev) : 5.0;
+    r.packets = n;
+    r.max_gap_s = gap;
+    const int min_shared_samples = std::max(cfg_.min_packets, 400);
+    if (n < min_shared_samples) {
+        r.reason = "min_packets";
+    } else if (gap > cfg_.max_gap_s + 1e-9) {
+        r.reason = "max_gap";
+    } else if (first_idx >= shared_pkts_.size() || last_idx <= first_idx) {
+        r.reason = "too_few_packets";
+    } else {
+        window_.assign(static_cast<size_t>(kWinSamples * kCols), 0.0f);
+        size_t cur = first_idx;
+        for (int gi = 0; gi < kWinSamples; ++gi) {
+            const double tq = r.start + static_cast<double>(gi) * 0.01;
+            while (cur + 1 <= last_idx && shared_pkts_[cur + 1].t < tq)
+                ++cur;
+            const size_t nxt = (cur + 1 <= last_idx) ? (cur + 1) : cur;
+            const double t0 = shared_pkts_[cur].t;
+            const double t1 = shared_pkts_[nxt].t;
+            const double w = (nxt > cur && t1 > t0) ? std::min(1.0, std::max(0.0, (tq - t0) / (t1 - t0))) : 0.0;
+            float *dst = &window_[static_cast<size_t>(gi * kCols)];
+            for (int c = 0; c < kCols; ++c) {
+                dst[c] = static_cast<float>((1.0 - w) * shared_pkts_[cur].row[c] +
+                                            w * shared_pkts_[nxt].row[c]);
+            }
+        }
+        r.valid = true;
+    }
+
+    if (!r.valid) {
+        record(r);
+        return true;
+    }
+    recordFiltered(r.start);
+    const unsigned mode = gates();
+    if (mode != previous_gates_) {
+        decisions_.reset();
+        previous_gates_ = mode;
+    }
+    if (mode & Doppler) {
+        double peak = -1.0;
+        bool any = false;
+        for (const auto &fr : doppler_frames_)
+            if (fr.first >= r.end - cfg_.win_s && fr.first <= r.end) {
+                peak = any ? std::max(peak, fr.second) : fr.second;
+                any = true;
+            }
+        r.doppler_peak_db = peak;
+        r.gated = !(any && peak >= cfg_.gate_db);
+    }
+    if (!r.gated) {
+        const auto t0 = std::chrono::steady_clock::now();
+        WindowFeatures feat;
+        extractWindowFeatures(window_, model_.aux(), feat, model_.carrierHz());
+        r.prob_raw = model_.infer(feat);
+        r.coh_peak = feat.coh_peak;
+        r.infer_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        r.score = (!model_.supportsCoherenceGate() || !(mode & Coherence) ||
+                   r.coh_peak >= model_.config().gate_coh_db)
+            ? r.prob_raw
+            : 0.0f;
     }
     applyDecision(r);
     record(r);
@@ -448,11 +644,16 @@ std::string FallDetector::snapshotJson(double trace_s) const {
     }
     std::lock_guard<std::mutex> sl(s_mutex_);
     const DecisionConfig &dc = model_.config();
+    const bool is_v11 = (model_.modelVersion() >= 2);
     std::ostringstream o;
     o << "{\"enabled\":" << (model_.loaded() ? "true" : "false") << ",\"running\":" << (running_ ? "true" : "false")
-      << ",\"model\":\"DeFallNet V1.0\",\"tau\":" << num(dc.tau, 2) << ",\"gate_coh_db\":" << num(dc.gate_coh_db, 2)
+      << ",\"model_id\":\"" << (is_v11 ? "v11" : "v10") << "\""
+      << ",\"model\":\"" << (is_v11 ? "DeFallNet V1.1" : "DeFallNet V1.0") << "\""
+      << ",\"carrier_hz\":" << num(model_.carrierHz(), 0)
+      << ",\"coherence_supported\":" << (model_.supportsCoherenceGate() ? "true" : "false")
+      << ",\"tau\":" << num(dc.tau, 2) << ",\"gate_coh_db\":" << num(dc.gate_coh_db, 2)
       << ",\"rule\":\"" << dc.rule_m << "/" << dc.rule_n << "\",\"refractory_s\":" << num(dc.refractory_s, 1)
-      << ",\"coherence_gate\":" << ((gates() & Coherence) ? "true" : "false")
+      << ",\"coherence_gate\":" << ((model_.supportsCoherenceGate() && (gates() & Coherence)) ? "true" : "false")
       << ",\"doppler_gate\":" << ((gates() & Doppler) ? "true" : "false") << ",\"doppler_gate_db\":" << num(cfg_.gate_db, 1);
     if (has_last_) {
         o << ",\"last\":{\"t_end\":" << num(last_.end, 3) << ",\"valid\":" << (last_.valid ? "true" : "false")

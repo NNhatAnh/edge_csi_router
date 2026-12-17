@@ -6,6 +6,7 @@
 #include "fall/defall_features.hpp"
 
 #include <array>
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -31,6 +32,9 @@ class DeFallModel {
     bool load(const std::string &path, std::string &error);
     bool loaded() const { return !models_.empty(); }
     size_t ensembleSize() const { return models_.size(); }
+    uint32_t modelVersion() const { return model_version_; }
+    double carrierHz() const { return carrier_hz_; }
+    bool supportsCoherenceGate() const { return cfg_.gate_coh_db > 0.0f; }
     const DecisionConfig &config() const { return cfg_; }
     const FeatureAux &aux() const { return aux_; }
     const std::array<std::array<float, kSegLen>, 3> &templates(size_t m) const { return templates_[m]; }
@@ -51,6 +55,8 @@ class DeFallModel {
     DecisionConfig cfg_;
     FeatureAux aux_;
     int scalar_dim_ = kScalarDim;
+    uint32_t model_version_ = 1;
+    double carrier_hz_ = 5.2e9;
 };
 
 }  // namespace fall

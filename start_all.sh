@@ -19,7 +19,7 @@ echo "   KHỞI ĐỘNG VNPT EDGE CSI ($PORT), DEFALLNET ($FALL_PORT) & WAKE ($W
 echo "   Thư mục: $DIR"
 echo "=========================================================="
 
-for f in edge_csi_daemon defall_multi_service wake-score-web wake_native capture_wake.sh score.html models/M5R_logistic.txt models/defallnet_v1.bin web/index.html web/fall/index.html web/fall-tab.js; do
+for f in edge_csi_daemon defall_multi_service wake-score-web wake_native capture_wake.sh score.html models/M5R_logistic.txt models/defallnet_v1.bin models/defallnet_v11.bin web/index.html web/fall/index.html web/fall-tab.js; do
     [ -e "$DIR/$f" ] || { echo "[!] Thiếu $DIR/$f" >&2; exit 1; }
 done
 
@@ -77,7 +77,8 @@ echo "[3/5] Khởi động DeFallNet V1.0 trên cổng $FALL_PORT (log: $FALL_LO
     child=
     while :; do
         "$DIR/defall_multi_service" --port "$FALL_PORT" --daemon "127.0.0.1:$PORT" \
-            --model "$DIR/models/defallnet_v1.bin" --web "$DIR/web/fall" --gate 4.5 >>"$FALL_LOG" 2>&1 &
+            --model "$DIR/models/defallnet_v1.bin" --model-v11 "$DIR/models/defallnet_v11.bin" \
+            --default-model v11 --web "$DIR/web/fall" --gate 4.5 >>"$FALL_LOG" 2>&1 &
         child=$!
         wait "$child" || true
         echo "$(date '+%F %T') defall_multi_service thoát, chạy lại sau 2 s" >>"$FALL_LOG"

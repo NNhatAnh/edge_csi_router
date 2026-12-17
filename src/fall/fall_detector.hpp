@@ -76,14 +76,17 @@ class FallDetector {
     ~FallDetector();
     bool init(const std::string &model_path, const FallConfig &cfg, std::string &error);
     bool ready() const { return model_.loaded(); }
+    const DeFallModel &model() const { return model_; }
 
     // Thread mode
     void start();
     void stop();
     bool submit(double t, const Amp &amp);  // non-blocking; false when queue is full (counted)
+    bool submitShared100Hz(double t, const std::array<float, kCols> &row);
 
     // Synchronous mode (replay tool): push one packet and process every ready window.
     void pushSync(double t, const Amp &amp, bool catch_up);
+    void pushSyncShared100Hz(double t, const std::array<float, kCols> &row, bool catch_up);
     void drainSync(bool catch_up);
     void setWindowCallback(std::function<void(const WindowResult &)> cb) { on_window_ = std::move(cb); }
 
@@ -92,8 +95,14 @@ class FallDetector {
 
   private:
     struct Pending {
-        double t;
-        Amp amp;
+        bool shared = false;
+        double t = 0.0;
+        Amp amp{};
+        std::array<float, kCols> row{};
+    };
+    struct SharedRec {
+        double t = 0.0;
+        std::array<float, kCols> row{};
     };
     struct Decisions {
         std::deque<float> history;
@@ -109,6 +118,7 @@ class FallDetector {
     void run();
     void enginePush(double t, const Amp &amp);
     bool process(bool catch_up);
+    bool processShared(bool catch_up);
     void applyDecision(WindowResult &r);
     void record(const WindowResult &r);
 
@@ -130,6 +140,9 @@ class FallDetector {
 
     // engine state (worker thread only)
     std::deque<PacketRec> pkts_;
+    std::deque<SharedRec> shared_pkts_;
+    bool shared_mode_ = false;
+    int shared_seg_ = 0;
     bool has_latest_ = false, has_next_ = false;
     double latest_t_ = 0.0, next_start_ = 0.0, segment_start_ = 0.0;
     Decisions decisions_;
