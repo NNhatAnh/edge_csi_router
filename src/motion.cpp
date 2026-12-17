@@ -435,9 +435,15 @@ void MotionDetector::reset() {
     last_doppler_score_ = 0.0f;
     last_energy_db_ = 0.0f;
     last_f90_hz_ = 0.0f;
+    last_f90_raw_hz_ = 0.0f;
+    last_gate_ = 0.0f;
     last_velocity_mps_ = 0.0f;
     last_accel_mps2_ = 0.0f;
     last_rms_db_ = 0.0f;
+    last_win_packets_ = 0;
+    last_win_max_gap_ms_ = 0.0;
+    rejected_windows_ = 0;
+    gap_skipped_cols_ = 0;
     motion_threshold_high_ = kEnterMacroEnergyDb / 25.0f;
     motion_threshold_low_ = kExitMacroEnergyDb / 25.0f;
 
@@ -712,15 +718,23 @@ bool MotionDetector::stepDopplerWindow() {
     }
     next_start_s_ = start + kStepS;
 
-    if (t_in.size() < kMinPacketsInWin)
-        return false;
-
+    last_win_packets_ = t_in.size();
     double inner_gap = 0.0;
     for (size_t i = 1; i < t_in.size(); ++i)
         inner_gap = std::max(inner_gap, t_in[i] - t_in[i - 1]);
-    const double max_gap = std::max({inner_gap, t_in.front() - start, end - t_in.back()});
-    if ((flush_tail ? inner_gap : max_gap) > kWindowBridgeMaxGapS + 1.0e-9)
+    const double edge_gap = t_in.empty() ? kWinS : std::max(t_in.front() - start, end - t_in.back());
+    const double max_gap = std::max(inner_gap, edge_gap);
+    last_win_max_gap_ms_ = (flush_tail ? inner_gap : max_gap) * 1000.0;
+
+    if (t_in.size() < kMinPacketsInWin) {
+        ++rejected_windows_;
         return false;
+    }
+
+    if ((flush_tail ? inner_gap : max_gap) > kWindowBridgeMaxGapS + 1.0e-9) {
+        ++rejected_windows_;
+        return false;
+    }
 
     const double raw_rate_hz = static_cast<double>(t_in.size()) / kWinS;
     last_raw_rate_hz_ = raw_rate_hz;
@@ -740,28 +754,6 @@ bool MotionDetector::stepDopplerWindow() {
     const int block_count = narrowband_ ? 1 : 4;
     const size_t n_use_chains = std::min<size_t>(input_chains_, 3);
 
-    // Với narrowband 20 MHz: bù riêng bước nhảy phần cứng AGC (~0.85 dB/nấc) thay vì trừ trung bình toàn 52 tone
-    // (để không xóa mất dao động flat-fading của người đi lại ở băng tần 2.4 GHz).
-    std::array<uint8_t, 3> first_agc{0, 0, 0};
-    std::array<bool, 3> use_hw_agc{false, false, false};
-    if (narrowband_) {
-        for (size_t c = 0; c < n_use_chains; ++c) {
-            for (size_t mi = 0; mi < M; ++mi) {
-                if (sel[mi]->agc[c] > 0) {
-                    first_agc[c] = sel[mi]->agc[c];
-                    use_hw_agc[c] = true;
-                    break;
-                }
-            }
-        }
-    }
-
-    auto resolvedAgcDb = [&](size_t mi, size_t c) -> double {
-        uint8_t a = sel[mi]->agc[c];
-        if (a == 0) a = first_agc[c];
-        return 0.85 * static_cast<double>(a);
-    };
-
     // Bước 4.2: group_validity (n_use_chains x block_count, median trượt k = 9, drop = -10 dB)
     std::vector<double> levels(M * 12, 0.0);
     for (size_t mi = 0; mi < M; ++mi) {
@@ -777,11 +769,7 @@ bool MotionDetector::stepDopplerWindow() {
                 }
                 if (!vals.empty()) {
                     std::nth_element(vals.begin(), vals.begin() + vals.size() / 2, vals.end());
-                    double med = vals[vals.size() / 2];
-                    if (narrowband_ && use_hw_agc[c]) {
-                        med -= resolvedAgcDb(mi, c);
-                    }
-                    levels[mi * 12 + c * 4 + b] = med;
+                    levels[mi * 12 + c * 4 + b] = vals[vals.size() / 2];
                 }
             }
         }
@@ -823,7 +811,7 @@ bool MotionDetector::stepDopplerWindow() {
         applySandwichOutlierGuard(shapes, shape_ok, valid_3x4);
     }
 
-    // Bước 4.3 & 4.4: Tính bù mức AGC theo từng nhóm (80 MHz: Block 2-3 mean; 20 MHz: bù bước AGC phần cứng nếu có)
+    // Bước 4.3 & 4.4: Chuẩn hóa từng gói từng nhánh (80 MHz: Block 2-3 mean; 20 MHz: 52-tone mean để triệt AGC/gain drift phi tuyến)
     std::vector<double> grp_mu(M * 12, 0.0);
     for (size_t mi = 0; mi < M; ++mi) {
         const Packet42 *p = sel[mi];
@@ -831,19 +819,15 @@ bool MotionDetector::stepDopplerWindow() {
             for (int b = narrowband_ ? 0 : 2; b < block_count; ++b) {
                 if (!valid_3x4[mi * 12 + c * 4 + b])
                     continue;
-                if (narrowband_ && use_hw_agc[c]) {
-                    grp_mu[mi * 12 + c * 4 + b] = resolvedAgcDb(mi, c);
-                } else {
-                    double sum = 0.0;
-                    int cnt = 0;
-                    for (int t = b * block_width; t < (b + 1) * block_width; ++t) {
-                        if (usableTone(t)) {
-                            sum += 20.0 * std::log10(std::max(static_cast<double>(p->amp[c][t]), 1.0e-12));
-                            ++cnt;
-                        }
+                double sum = 0.0;
+                int cnt = 0;
+                for (int t = b * block_width; t < (b + 1) * block_width; ++t) {
+                    if (usableTone(t)) {
+                        sum += 20.0 * std::log10(std::max(static_cast<double>(p->amp[c][t]), 1.0e-12));
+                        ++cnt;
                     }
-                    grp_mu[mi * 12 + c * 4 + b] = (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
                 }
+                grp_mu[mi * 12 + c * 4 + b] = (cnt > 0) ? (sum / static_cast<double>(cnt)) : 0.0;
             }
         }
     }
@@ -1084,7 +1068,9 @@ bool MotionDetector::stepDopplerWindow() {
 
     // Bước 5.3 & 5.4: spec_db, energy_db, gate, f90, v(t), rms_db
     std::vector<double> v_raw(n_frames, 0.0);
+    std::vector<double> f90_raw_vec(n_frames, 0.0);
     std::vector<double> f90_gated(n_frames, 0.0);
+    std::vector<double> gate_vec(n_frames, 0.0);
     std::vector<double> e_db(n_frames, 0.0);
     std::vector<double> raw_low_db(n_frames, -38.0);
     std::vector<std::array<float, kMaxDopplerBins>> spec_cols(n_frames);
@@ -1151,6 +1137,8 @@ bool MotionDetector::stepDopplerWindow() {
             f_cent += fk * pv;
         }
         f_cent /= safe_tot;
+        f90_raw_vec[ti] = f90_raw;
+        gate_vec[ti] = gate;
         f90_gated[ti] = f90_raw * gate;
         v_raw[ti] = std::clamp(half_lambda_ * (0.65 * f_cent + 0.35 * f90_raw) * gate, 0.0, 4.5);
     }
@@ -1169,15 +1157,20 @@ bool MotionDetector::stepDopplerWindow() {
     bool pushed = false;
     if (floor_calibrated_) {
         for (size_t ti = 0; ti < n_frames; ++ti) {
-            if (!eval_frame[ti])
-                continue;
             const double tj = start + static_cast<double>(ti * hop_samples) / fs_doppler;
-            if (tj > last_col_t_s_ + 1.0e-6 && tj <= col_end + 1.0e-6) {
+            if (tj <= last_col_t_s_ + 1.0e-6 || tj > col_end + 1.0e-6)
+                continue;
+            if (!eval_frame[ti]) {
+                ++gap_skipped_cols_;
+                continue;
+            }
             last_col_t_s_ = tj;
             DopplerCol col;
             col.t = tj;
             col.db = spec_cols[ti];
             col.f90_hz = static_cast<float>(f90_gated[ti]);
+            col.f90_raw_hz = static_cast<float>(f90_raw_vec[ti]);
+            col.gate = static_cast<float>(gate_vec[ti]);
             col.energy_db = static_cast<float>(e_db[ti]);
             col.velocity_mps = static_cast<float>(v_smooth[ti]);
             const size_t gi = std::min(ti * hop_samples, n_grid_doppler - 1);
@@ -1219,7 +1212,6 @@ bool MotionDetector::stepDopplerWindow() {
             }
         }
     }
-    }
 
     if (pushed && !trace_cols_.empty()) {
         updateAccelTrace();
@@ -1228,6 +1220,8 @@ bool MotionDetector::stepDopplerWindow() {
         doppler_ready_ = true;
         last_energy_db_ = bk.energy_db;
         last_f90_hz_ = bk.f90_hz;
+        last_f90_raw_hz_ = bk.f90_raw_hz;
+        last_gate_ = bk.gate;
         last_velocity_mps_ = bk.velocity_mps;
         last_accel_mps2_ = bk.accel_mps2;
         last_rms_db_ = bk.rms_db;
@@ -1542,6 +1536,10 @@ std::string MotionDetector::getDopplerSnapshotJson(bool compact) const {
         << ",\"doppler_fs_hz\":" << active_fs_hz_
         << ",\"doppler_fft_size\":" << active_nfft_
         << ",\"raw_rate_hz\":" << last_raw_rate_hz_
+        << ",\"window_packets\":" << last_win_packets_
+        << ",\"window_max_gap_ms\":" << last_win_max_gap_ms_
+        << ",\"rejected_windows\":" << rejected_windows_
+        << ",\"gap_skipped_cols\":" << gap_skipped_cols_
         << ",\"motion_gate_open\":" << (gate_open ? "true" : "false")
         << ",\"shared_100hz_samples\":" << shared_100hz_.size()
         << ",\"freqs_hz\":[";
@@ -1569,6 +1567,16 @@ std::string MotionDetector::getDopplerSnapshotJson(bool compact) const {
     for (size_t j = 0; j < slice.size(); ++j) {
         if (j) oss << ',';
         oss << '[' << slice[j]->t << ',' << safeVal(slice[j]->f90_hz) << ']';
+    }
+    oss << "],\"doppler_f90_raw\":[";
+    for (size_t j = 0; j < slice.size(); ++j) {
+        if (j) oss << ',';
+        oss << '[' << slice[j]->t << ',' << safeVal(slice[j]->f90_raw_hz) << ']';
+    }
+    oss << "],\"doppler_gate\":[";
+    for (size_t j = 0; j < slice.size(); ++j) {
+        if (j) oss << ',';
+        oss << '[' << slice[j]->t << ',' << safeVal(slice[j]->gate) << ']';
     }
     oss << "],\"energy_db\":[";
     for (size_t j = 0; j < slice.size(); ++j) {
@@ -1607,7 +1615,13 @@ std::string MotionDetector::getDopplerSnapshotJson(bool compact) const {
     oss << std::setprecision(2)
         << "],\"metrics\":{\"t\":" << end_t
         << ",\"doppler_f90_hz\":" << safeVal(last_f90_hz_)
+        << ",\"doppler_f90_raw_hz\":" << safeVal(last_f90_raw_hz_)
+        << ",\"doppler_gate\":" << safeVal(last_gate_)
         << ",\"doppler_f90_peak_hz\":" << safeVal(pk_f90)
+        << ",\"window_packets\":" << last_win_packets_
+        << ",\"window_max_gap_ms\":" << last_win_max_gap_ms_
+        << ",\"rejected_windows\":" << rejected_windows_
+        << ",\"gap_skipped_cols\":" << gap_skipped_cols_
         << ",\"energy_db\":" << safeVal(last_energy_db_)
         << ",\"energy_peak_db\":" << safeVal(pk_e)
         << ",\"velocity_mps\":" << std::setprecision(3) << safeVal(last_velocity_mps_)

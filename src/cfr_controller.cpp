@@ -88,17 +88,15 @@ CFRController::CFRController() {
 
     namespace fs = std::filesystem;
     std::error_code ec;
+    const int owner_pid = getLiveExternalSpoolOwnerPid();
+    if (owner_pid > 0) {
+        DriverAuditLogger::instance().log("STARTUP", "LOCK_HELD_BY_OTHER", "all",
+            "Keeping live external CFR owner pid=" + std::to_string(owner_pid));
+        std::cerr << "[CFR] External CFR reader (PID " << owner_pid
+                  << ") holds /tmp/cfr_spool.lock — skipping hardware reset.\n";
+        return;
+    }
     if (fs::exists(kSpoolLockDir, ec)) {
-        int owner_pid = -1;
-        std::ifstream pid_in(kSpoolLockPid);
-        if (pid_in >> owner_pid && owner_pid > 0 && owner_pid != static_cast<int>(getpid()) &&
-            kill(owner_pid, 0) == 0) {
-            DriverAuditLogger::instance().log("STARTUP", "LOCK_HELD_BY_OTHER", "all",
-                "Keeping live external CFR owner pid=" + std::to_string(owner_pid));
-            std::cerr << "[CFR] External CFR reader (PID " << owner_pid
-                      << ") holds /tmp/cfr_spool.lock — skipping hardware reset.\n";
-            return;
-        }
         fs::remove_all(kSpoolLockDir, ec);
     }
 
@@ -140,8 +138,8 @@ CFRController::CFRController() {
                         if (!sta_entry.is_directory(ec)) continue;
                         std::string cpath1 = sta_entry.path().string() + "/link-0/cfr_capture";
                         std::string cpath2 = sta_entry.path().string() + "/cfr_capture";
-                        if (fs::exists(cpath1, ec)) writeSysfs(cpath1, "0 0 0 0");
-                        if (fs::exists(cpath2, ec)) writeSysfs(cpath2, "0 0 0 0");
+                        if (fs::exists(cpath1, ec)) writeSysfs(cpath1, "0 0 0 0", true);
+                        if (fs::exists(cpath2, ec)) writeSysfs(cpath2, "0 0 0 0", true);
                     }
                 }
             }
@@ -249,8 +247,23 @@ std::string CFRController::getMacDevFromIface(const std::string &iface) {
     return "mac0";
 }
 
+int CFRController::getLiveExternalSpoolOwnerPid() {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!fs::exists(kSpoolLockDir, ec)) return -1;
+    int owner_pid = -1;
+    std::ifstream pid_in(kSpoolLockPid);
+    if (pid_in >> owner_pid && owner_pid > 0 &&
+        owner_pid != static_cast<int>(getpid()) &&
+        kill(owner_pid, 0) == 0) {
+        return owner_pid;
+    }
+    return -1;
+}
+
 bool CFRController::writeSysfs(const std::string &path,
-                               const std::string &value) {
+                               const std::string &value,
+                               bool ignore_einval) {
     int fd = open(path.c_str(), O_WRONLY);
     if (fd < 0) {
         int err = errno;
@@ -264,6 +277,9 @@ bool CFRController::writeSysfs(const std::string &path,
     int err = (written < 0) ? errno : 0;
     close(fd);
     if (written < 0 || static_cast<size_t>(written) < payload.size()) {
+        if (ignore_einval && err == EINVAL) {
+            return true;
+        }
         DriverAuditLogger::instance().logSysfsWrite(path, value, false, err);
         std::cerr << "[CFR] Incomplete write to " << path << ": "
                   << std::strerror(err) << '\n';
@@ -298,11 +314,8 @@ bool CFRController::acquireSpoolLockLocked(std::string &err) {
     std::error_code ec;
     if (mkdir(kSpoolLockDir, 0755) != 0) {
         if (errno == EEXIST) {
-            int owner_pid = -1;
-            std::ifstream pid_in(kSpoolLockPid);
-            if (pid_in >> owner_pid && owner_pid > 0 &&
-                owner_pid != static_cast<int>(getpid()) &&
-                kill(owner_pid, 0) == 0) {
+            const int owner_pid = getLiveExternalSpoolOwnerPid();
+            if (owner_pid > 0) {
                 err = "Nguồn CSI đang bị công cụ khác giữ (/tmp/cfr_spool.lock, PID " +
                       std::to_string(owner_pid) + "). Hãy dừng tiến trình kia trước.";
                 return false;
@@ -338,8 +351,9 @@ bool CFRController::isAnyExternalCfrActiveLocked(std::string &reason) const {
     if (lock_owned_) return false;
     namespace fs = std::filesystem;
     std::error_code ec;
-    if (fs::exists(kSpoolLockDir, ec)) {
-        reason = "Phát hiện khóa /tmp/cfr_spool.lock đang hoạt động.";
+    const int owner_pid = getLiveExternalSpoolOwnerPid();
+    if (owner_pid > 0) {
+        reason = "Phát hiện khóa /tmp/cfr_spool.lock đang hoạt động (PID " + std::to_string(owner_pid) + ").";
         return true;
     }
     std::string enable_cfr_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/enable_cfr";
@@ -749,7 +763,7 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     if (was_enabled) {
         for (const auto &t : targets_) {
             if (!t.sta_cfr_path.empty() && fs::exists(t.sta_cfr_path, ec)) {
-                writeSysfs(t.sta_cfr_path, "0 0 0 0");
+                writeSysfs(t.sta_cfr_path, "0 0 0 0", true);
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
@@ -1137,6 +1151,26 @@ bool CFRController::isTargetConnected() {
 }
 
 bool CFRController::stopCaptureLocked() {
+    const int ext_pid = getLiveExternalSpoolOwnerPid();
+    if (!running_ && !lock_owned_) {
+        if (ext_pid > 0) {
+            DriverAuditLogger::instance().log("CFR", "STOP_SKIPPED_EXTERNAL_LOCK", target_mac_,
+                "pid=" + std::to_string(ext_pid));
+            return true;
+        }
+        if (relay_fd_ >= 0) {
+            close(relay_fd_);
+            relay_fd_ = -1;
+        }
+        if (raw_stream_.is_open()) {
+            raw_stream_.flush();
+            raw_stream_.close();
+        }
+        recording_active_ = false;
+        pid_ = -1;
+        return true;
+    }
+
     DriverAuditLogger::instance().log("CFR", "STOP_BEGIN", target_mac_,
         "iface=" + iface_ + " pid=" + std::to_string(pid_));
 
@@ -1149,12 +1183,12 @@ bool CFRController::stopCaptureLocked() {
     namespace fs = std::filesystem;
     std::error_code ec;
     for (auto &t : targets_) {
-        if (!t.sta_cfr_path.empty() && fs::exists(t.sta_cfr_path, ec)) {
-            writeSysfs(t.sta_cfr_path, "0 0 0 0");
+        if (t.cfr_enabled && !t.sta_cfr_path.empty() && fs::exists(t.sta_cfr_path, ec)) {
+            writeSysfs(t.sta_cfr_path, "0 0 0 0", true);
         }
         t.cfr_enabled = false;
     }
-    if (!target_mac_.empty() && !iface_.empty()) {
+    if (targets_.empty() && !target_mac_.empty() && !iface_.empty()) {
         std::string mac_lower = toLower(target_mac_);
         std::string sta_cfr_path = "/sys/kernel/debug/ieee80211/" + phy_ +
                                    "/netdev:" + iface_ + "/stations/" +
@@ -1165,7 +1199,7 @@ bool CFRController::stopCaptureLocked() {
                            "/cfr_capture";
         }
         if (fs::exists(sta_cfr_path, ec)) {
-            writeSysfs(sta_cfr_path, "0 0 0 0");
+            writeSysfs(sta_cfr_path, "0 0 0 0", true);
         }
     }
 
@@ -1292,8 +1326,11 @@ CFRCaptureStatus CFRController::getStatus() {
     status.session_file = session_file_path_;
 
     status.available_bandwidths = getAvailableBandwidths(iface_, target_mac_);
-    status.center_freq_mhz = getCenterFreqMHz();
-    status.band_name = getBandName();
+    if (cached_iface_for_freq_ != iface_ || cached_center_freq_mhz_ <= 0.0f) {
+        refreshFrequencyCacheLocked(iface_);
+    }
+    status.center_freq_mhz = cached_center_freq_mhz_;
+    status.band_name = cached_band_name_;
 
     return status;
 }

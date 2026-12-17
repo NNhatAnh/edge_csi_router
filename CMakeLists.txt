@@ -42,6 +42,24 @@ target_compile_options(wake-score-web PRIVATE -Wall -O2)
 target_link_libraries(wake-score-web PRIVATE pthread m)
 target_link_options(wake-score-web PRIVATE -static)
 
+set(FALL_SRC
+  src/fall/stream_frontend.cpp
+  src/fall/window_preprocess.cpp
+  src/fall/defall_features.cpp
+  src/fall/defall_model.cpp
+  src/fall/fall_detector.cpp
+  src/fall/alarm_merge.cpp
+)
+add_executable(defall_multi_service
+  tools/defall_multi_service.cpp
+  detector/csi_parser.cpp
+  ${FALL_SRC}
+)
+target_include_directories(defall_multi_service PRIVATE detector src)
+target_compile_options(defall_multi_service PRIVATE -O3 -Wall -Wextra)
+target_link_libraries(defall_multi_service PRIVATE pthread m)
+target_link_options(defall_multi_service PRIVATE -static)
+
 add_custom_command(TARGET wake-score-web POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "$<TARGET_FILE:wake-score-web>" "${CMAKE_SOURCE_DIR}/wake-score-web"
     COMMAND chmod +x "${CMAKE_SOURCE_DIR}/wake-score-web" 2>/dev/null || true
@@ -70,6 +88,7 @@ endif()
 if(UNIX)
     add_custom_command(TARGET edge_csi_daemon POST_BUILD
         COMMAND chmod +x "${CMAKE_BINARY_DIR}/edge_csi_daemon"
+                         "${CMAKE_BINARY_DIR}/defall_multi_service"
                          "${CMAKE_BINARY_DIR}/start_all.sh"
                          "${CMAKE_BINARY_DIR}/stop_all.sh"
                          "${CMAKE_BINARY_DIR}/capture_wake.sh"
@@ -93,11 +112,11 @@ if(NOT KEEP_CMAKE_FILES)
             "${CMAKE_BINARY_DIR}/Makefile"
             "${CMAKE_BINARY_DIR}/cmake_install.cmake"
             "${CMAKE_BINARY_DIR}/compile_commands.json"
-        DEPENDS edge_csi_daemon wake-score-web
+        DEPENDS edge_csi_daemon defall_multi_service wake-score-web
         COMMENT ">>> Da don sach file trung gian CMake: ${CMAKE_BINARY_DIR} chi con file chay"
     )
 endif()
 
 include(GNUInstallDirs)
-install(TARGETS edge_csi_daemon wake-score-web RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
+install(TARGETS edge_csi_daemon defall_multi_service wake-score-web RUNTIME DESTINATION "${CMAKE_INSTALL_BINDIR}")
 install(DIRECTORY web/ DESTINATION "${CMAKE_INSTALL_DATADIR}/edge-csi-router/web")

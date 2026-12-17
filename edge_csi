@@ -93,7 +93,8 @@ start_service() {
 
     # Phan quyen thuc thi cho tat ca script va chuong trinh
     chmod +x "$PROG_DIR/start_all.sh" "$PROG_DIR/stop_all.sh" "$PROG_DIR/capture_wake.sh" \
-             "$PROG_DIR/edge_csi_daemon" "$PROG_DIR/wake-score-web" "$PROG_DIR/wake_native" 2>/dev/null || true
+             "$PROG_DIR/edge_csi_daemon" "$PROG_DIR/defall_multi_service" \
+             "$PROG_DIR/wake-score-web" "$PROG_DIR/wake_native" 2>/dev/null || true
 
     # Cho card Wi-Fi ath12k debugfs san sang (tranh race condition khi router vua cam dien)
     cnt=0
@@ -122,7 +123,7 @@ stop_service() {
     if [ -x "$STOP_SCRIPT" ]; then
         "$STOP_SCRIPT"
     else
-        killall -9 edge_csi_daemon wake-score-web wake_native cfr_test_app 2>/dev/null || true
+        killall -9 edge_csi_daemon defall_multi_service wake-score-web wake_native cfr_test_app 2>/dev/null || true
         echo 0 > /sys/kernel/debug/ieee80211/phy00/ath12k_hw0/enable_cfr 2>/dev/null || true
         rm -f /tmp/cfr_spool.lock /tmp/wake_ready_* /tmp/edge_csi_dump.bin 2>/dev/null || true
     fi
@@ -144,6 +145,12 @@ status() {
         echo "   [!] Cong 5243 (Web Dashboard): DANG TAT"
     fi
 
+    if netstat -tln 2>/dev/null | grep -q ":5245 "; then
+        echo "   [✓] Cong 5245 (DeFallNet V1.0): DANG HOAT DONG"
+    else
+        echo "   [!] Cong 5245 (DeFallNet V1.0): DANG TAT"
+    fi
+
     if netstat -tln 2>/dev/null | grep -q ":8082 "; then
         echo "   [✓] Cong 8082 (Cu chi AI):     DANG HOAT DONG"
     else
@@ -151,6 +158,6 @@ status() {
     fi
 
     echo "--- Cac tien trinh dang chay ---"
-    ps | grep -E "edge_csi_daemon|wake-score-web|wake_native" | grep -v grep || echo "   (Khong co tien trinh nao)"
+    ps | grep -E "edge_csi_daemon|defall_multi_service|wake-score-web|wake_native" | grep -v grep || echo "   (Khong co tien trinh nao)"
     echo "=========================================================="
 }

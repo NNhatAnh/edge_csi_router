@@ -2155,7 +2155,11 @@ function updateDopplerKpiUI(mon) {
     if (!m) return;
     const pkLbl = currentLang === 'vi' ? 'Đỉnh 10s' : '10s peak';
     if (domElements.dkpiF90) domElements.dkpiF90.textContent = `${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz`;
-    if (domElements.dkpiF90Pk) domElements.dkpiF90Pk.textContent = `${pkLbl}: ${Number(m.doppler_f90_peak_hz || 0).toFixed(1)} Hz`;
+    if (domElements.dkpiF90Pk) {
+        const hasRaw = Number.isFinite(Number(m.doppler_f90_raw_hz));
+        const rawSuffix = hasRaw ? ` · Thô: ${Number(m.doppler_f90_raw_hz).toFixed(1)} Hz` : '';
+        domElements.dkpiF90Pk.textContent = `${pkLbl}: ${Number(m.doppler_f90_peak_hz || 0).toFixed(1)} Hz${rawSuffix}`;
+    }
     if (domElements.dkpiEnergy) domElements.dkpiEnergy.textContent = `${Number(m.energy_db || 0).toFixed(1)} dB`;
     if (domElements.dkpiEnergyPk) domElements.dkpiEnergyPk.textContent = `${pkLbl}: ${Number(m.energy_peak_db || 0).toFixed(1)} dB`;
     if (domElements.dkpiVel) domElements.dkpiVel.textContent = `${Number(m.velocity_mps || 0).toFixed(2)} m/s`;
@@ -2182,7 +2186,8 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
     const x = tv => padL + plotW * (tv - start) / 10;
     const y = f => padT + plotH * (fMax - Math.max(fMin, Math.min(fMax, f))) / Math.max(1.0, (fMax - fMin));
 
-    targetCtx.fillStyle = '#0d1622';
+    // Vùng nền thiếu dữ liệu (no_data): tối đậm tách biệt hẳn màu LUT[0] của cột CSI dưới nền
+    targetCtx.fillStyle = '#06090f';
     targetCtx.fillRect(padL, padT, plotW, plotH);
 
     if (mon?.ready && times.length && cols.length && freqs.length) {
@@ -2202,7 +2207,7 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
             heatmapOffscreenImg = heatmapOffscreenCtx.createImageData(texW, texH);
         }
         const px = heatmapOffscreenImg.data;
-        const bgR = 13, bgG = 22, bgB = 34;
+        const bgR = 6, bgG = 9, bgB = 15;
         for (let i = 0; i < px.length; i += 4) {
             px[i] = bgR; px[i + 1] = bgG; px[i + 2] = bgB; px[i + 3] = 255;
         }
@@ -2210,11 +2215,19 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
         const gLut = DOPPLER_RGB_LUT.g;
         const bLut = DOPPLER_RGB_LUT.b;
         const scale = 255 / 30;
+        const energyPts = mon?.energy_db ?? [];
+        const visibleTimes = [];
+        const belowFloorRanges = [];
         for (let j = 0; j < times.length; j++) {
             const tj = times[j];
             if (tj < start - 0.15 || tj > end + 0.1) continue;
             const col = cols[j];
             if (!col) continue;
+            visibleTimes.push(tj);
+            const eVal = Array.isArray(energyPts[j]) ? Number(energyPts[j][1]) : Number(energyPts[j]);
+            if (Number.isFinite(eVal) && eVal <= 2.0) {
+                belowFloorRanges.push(tj);
+            }
             const xStart = Math.max(0, Math.floor(((tj - 0.0425 - start) / 10) * texW));
             const xEnd = Math.min(texW, Math.max(xStart + 1, Math.ceil(((tj + 0.0425 - start) / 10) * texW)));
             for (let fi = 0; fi < texH; fi++) {
@@ -2234,6 +2247,48 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
         targetCtx.drawImage(heatmapOffscreenCanvas, padL, padT, plotW, plotH);
         targetCtx.imageSmoothingEnabled = prevSmooth;
 
+        // Phân biệt rõ: vạch cyan mảnh = CSI sống nhưng dưới gate/nền; vạch cam mảnh = khoảng trống thiếu cột thật (>0.16s)
+        const stripH = Math.max(2, Math.round(2.5 * ratio));
+        if (belowFloorRanges.length > 0) {
+            targetCtx.fillStyle = 'rgba(56, 189, 248, 0.42)';
+            for (const tj of belowFloorRanges) {
+                const x0 = Math.max(padL, x(tj - 0.0425));
+                const x1 = Math.min(padL + plotW, x(tj + 0.0425));
+                if (x1 > x0) targetCtx.fillRect(x0, padT + plotH - stripH, x1 - x0, stripH);
+            }
+        }
+        targetCtx.fillStyle = 'rgba(245, 158, 11, 0.85)';
+        for (let k = 1; k < visibleTimes.length; ++k) {
+            if (visibleTimes[k] - visibleTimes[k - 1] > 0.16) {
+                const gx0 = Math.max(padL, x(visibleTimes[k - 1] + 0.0425));
+                const gx1 = Math.min(padL + plotW, x(visibleTimes[k] - 0.0425));
+                if (gx1 > gx0) {
+                    targetCtx.fillRect(gx0, padT, gx1 - gx0, stripH);
+                    targetCtx.fillRect(gx0, padT + plotH - stripH, gx1 - gx0, stripH);
+                }
+            }
+        }
+
+        // Đường f90 thuần trước gate (mảnh xám-bạc, để thấy phổ vẫn có dao động kể cả khi gate=0)
+        const f90RawPts = (mon.doppler_f90_raw ?? []).filter(([, v]) => Number.isFinite(v));
+        if (f90RawPts.length >= 2) {
+            targetCtx.beginPath();
+            let prevRawT = null;
+            f90RawPts.forEach(([pt, pv], idx) => {
+                const px = x(pt);
+                const py = y(Math.max(fMin, pv));
+                if (idx === 0 || (prevRawT !== null && (pt - prevRawT) > 0.25)) targetCtx.moveTo(px, py);
+                else targetCtx.lineTo(px, py);
+                prevRawT = pt;
+            });
+            targetCtx.strokeStyle = 'rgba(148, 163, 184, 0.55)';
+            targetCtx.lineWidth = 1.25 * ratio;
+            targetCtx.setLineDash([2 * ratio, 3 * ratio]);
+            targetCtx.stroke();
+            targetCtx.setLineDash([]);
+        }
+
+        // Đường trắng f90 đã nhân Energy Gate (ngắt nét tại gap > 0.25s)
         const f90Pts = (mon.doppler_f90 ?? []).filter(([, v]) => Number.isFinite(v));
         if (f90Pts.length >= 2) {
             targetCtx.beginPath();
@@ -2251,6 +2306,21 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
             targetCtx.stroke();
             targetCtx.setLineDash([]);
         }
+
+        // Dòng chẩn đoán nhỏ ở góc trên: phân biệt ngay floor, số gói/cửa sổ, số cửa sổ từ chối & trạng thái gate
+        const winPkts = Number(mon.window_packets ?? mon.metrics?.window_packets ?? 0);
+        const rejWin = Number(mon.rejected_windows ?? mon.metrics?.rejected_windows ?? 0);
+        const floorDb = Number(mon.quiet_floor_db ?? -38);
+        const curGate = Number(mon.metrics?.doppler_gate ?? (Number(mon.metrics?.energy_db || 0) > 2 ? 1 : 0));
+        const diagTxt = `Floor ${floorDb.toFixed(1)} dB · Win ${winPkts} pkt · Rej ${rejWin} · Gate ${curGate > 0.01 ? 'MỞ' : 'ĐÓNG'}`;
+        targetCtx.font = `${10 * ratio}px "DM Mono", monospace`;
+        targetCtx.textAlign = 'left';
+        targetCtx.textBaseline = 'top';
+        const tw = targetCtx.measureText(diagTxt).width;
+        targetCtx.fillStyle = 'rgba(6, 9, 15, 0.72)';
+        targetCtx.fillRect(padL + 6 * ratio, padT + 5 * ratio, tw + 10 * ratio, 16 * ratio);
+        targetCtx.fillStyle = 'rgba(203, 213, 225, 0.9)';
+        targetCtx.fillText(diagTxt, padL + 11 * ratio, padT + 8 * ratio);
         targetCtx.restore();
     } else {
         const calFrames = calFramesOverride !== null
@@ -4479,7 +4549,7 @@ function buildFusedDopplerSnapshot(txList) {
         }
     });
     if (readyMons.length === 0) {
-        return { ready: false, end_t: 10, doppler_t: [], doppler_db: [], freqs_hz: [], doppler_f90: [] };
+        return { ready: false, end_t: 10, doppler_t: [], doppler_db: [], freqs_hz: [], doppler_f90: [], doppler_f90_raw: [], energy_db: [] };
     }
     if (readyMons.length === 1) return readyMons[0];
 
@@ -4492,6 +4562,8 @@ function buildFusedDopplerSnapshot(txList) {
     const freqs = base.freqs_hz;
     const fusedCols = new Array(times.length);
     const fusedF90 = new Array(times.length);
+    const fusedF90Raw = new Array(times.length);
+    const fusedEnergy = new Array(times.length);
 
     for (let j = 0; j < times.length; ++j) {
         const tj = times[j];
@@ -4499,6 +4571,8 @@ function buildFusedDopplerSnapshot(txList) {
         const row = new Array(freqs.length).fill(0);
         let bestSum = -1e9;
         let bestF90 = 0;
+        let bestF90Raw = 0;
+        let bestE = 0;
         for (let m = 0; m < readyMons.length; ++m) {
             const mon = readyMons[m];
             const mt = mon.doppler_t;
@@ -4525,14 +4599,21 @@ function buildFusedDopplerSnapshot(txList) {
                     if (v > row[fi]) row[fi] = v;
                     if (v > colMax) colMax = v;
                 }
+                const ev = (Array.isArray(mon.energy_db) && mon.energy_db[bestIdx]) ? Number(mon.energy_db[bestIdx][1] || 0) : 0;
+                if (ev > bestE) bestE = ev;
                 if (colMax > bestSum && Array.isArray(mon.doppler_f90) && mon.doppler_f90[bestIdx]) {
                     bestSum = colMax;
                     bestF90 = Number(mon.doppler_f90[bestIdx][1] || 0);
+                    bestF90Raw = (Array.isArray(mon.doppler_f90_raw) && mon.doppler_f90_raw[bestIdx])
+                        ? Number(mon.doppler_f90_raw[bestIdx][1] || 0)
+                        : bestF90;
                 }
             }
         }
         fusedCols[j] = row;
         fusedF90[j] = [tj, bestF90];
+        fusedF90Raw[j] = [tj, bestF90Raw];
+        fusedEnergy[j] = [tj, bestE];
     }
 
     const fusedCap = Math.min(...readyMons.map(m => (Number(m.max_frequency_hz) > 0 ? Number(m.max_frequency_hz) : 45)));
@@ -4540,10 +4621,15 @@ function buildFusedDopplerSnapshot(txList) {
         ready: true,
         end_t: base.end_t,
         max_frequency_hz: Number.isFinite(fusedCap) ? fusedCap : 45,
+        quiet_floor_db: Number(base.quiet_floor_db ?? -38),
+        window_packets: Number(base.window_packets ?? 0),
+        rejected_windows: readyMons.reduce((acc, m) => acc + Number(m.rejected_windows || 0), 0),
         freqs_hz: freqs,
         doppler_t: times,
         doppler_db: fusedCols,
-        doppler_f90: fusedF90
+        doppler_f90: fusedF90,
+        doppler_f90_raw: fusedF90Raw,
+        energy_db: fusedEnergy
     };
 }
 

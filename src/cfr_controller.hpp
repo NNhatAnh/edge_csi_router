@@ -186,8 +186,9 @@ class CFRController {
     bool acquireSpoolLockLocked(std::string &err);
     void releaseSpoolLockLocked();
     bool isAnyExternalCfrActiveLocked(std::string &reason) const;
+    static int getLiveExternalSpoolOwnerPid();
     static void drainRelayFd(int fd);
-    static bool writeSysfs(const std::string &path, const std::string &value);
+    static bool writeSysfs(const std::string &path, const std::string &value, bool ignore_einval = false);
     static bool readSysfsFirstChar(const std::string &path, char &out_ch);
     static void cleanupDumpFiles(size_t keep_latest = 2);
 };

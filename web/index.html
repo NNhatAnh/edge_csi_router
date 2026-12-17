@@ -30,22 +30,22 @@
                 <div class="sidebar-qr-switcher-card">
                     <div class="sidebar-qr-tabs" role="tablist" aria-label="Chọn mã QR">
                         <button type="button" class="sidebar-qr-tab-btn active" id="tab-qr-wifi" role="tab" aria-selected="true" aria-controls="panel-qr-wifi">
-                            <span>QR Wi-Fi</span>
+                            <span>QR Dashboard</span>
                         </button>
                         <button type="button" class="sidebar-qr-tab-btn" id="tab-qr-doc" role="tab" aria-selected="false" aria-controls="panel-qr-doc">
                             <span>Tài liệu mô tả</span>
                         </button>
                     </div>
 
-                    <!-- Panel 1: Mã QR Wi-Fi -->
+                    <!-- Panel 1: Mã QR Dashboard -->
                     <div class="sidebar-qr-panel active" id="panel-qr-wifi" role="tabpanel">
                         <div class="sidebar-qr-box">
-                            <img src="./wifi.jpg" alt="Mã QR kết nối Wi-Fi Router" class="sidebar-qr-img-fixed">
+                            <div id="dashboardQR"></div>
                         </div>
                         <div class="sidebar-qr-meta">
                             <span class="sidebar-qr-kicker">WI-FI GATEWAY</span>
-                            <strong class="sidebar-qr-title">KẾT NỐI WI-FI ROUTER</strong>
-                            <span class="sidebar-qr-sub">Quét để vào mạng Wi-Fi</span>
+                            <strong class="sidebar-qr-title">MỞ DASHBOARD</strong>
+                            <span class="sidebar-qr-sub">Quét khi đã kết nối mạng LAN</span>
                         </div>
                     </div>
 
@@ -556,7 +556,9 @@
         </main>
     </div>
     <script src="/qrcode.min.js"></script>
-    <script src="/script.js?v=2.8.6"></script>
+    <script src="/script.js?v=2.8.7"></script>
+    <script src="/fall-tab.js?v=3"></script>
+    <script>if(window.QRCode)new QRCode(document.getElementById('dashboardQR'),{text:location.origin+'/',width:104,height:104});</script>
 </body>
 
 </html>

@@ -147,7 +147,10 @@ std::string ProberStatus::toStimulusJson() const {
             << ",\"replies\":" << ts.replies
             << ",\"timeouts\":" << ts.timeouts
             << ",\"actual_hz\":" << ts.actual_hz
-            << ",\"avg_rtt_ms\":" << ts.avg_rtt_ms << "}";
+            << ",\"avg_rtt_ms\":" << ts.avg_rtt_ms
+            << ",\"consecutive_timeouts\":" << ts.consecutive_timeouts
+            << ",\"backoff_level\":" << ts.backoff_level
+            << ",\"effective_interval_ms\":" << ts.effective_interval_ms << "}";
     }
     oss << "]}";
     return oss.str();
@@ -203,7 +206,14 @@ void ActiveProber::resetStats() {
         entry.stats.timeouts = 0;
         entry.stats.actual_hz = 0.0;
         entry.stats.avg_rtt_ms = 0.0;
+        entry.stats.consecutive_timeouts = 0;
+        entry.stats.backoff_level = 0;
+        entry.stats.effective_interval_ms = interval_ms_;
         entry.rate_window_sent = 0;
+        entry.next_probe_ns = 0;
+        entry.backoff_updated_ns = 0;
+        entry.last_arp_ns = 0;
+        entry.last_reply_ns = 0;
     }
     ++config_generation_;
 }
@@ -260,6 +270,7 @@ void ActiveProber::setMultiConfig(bool enabled,
         te.mac_hint = kv.second;
         te.stats.ip = kv.first;
         te.stats.mac = normalizeMacUpper(kv.second);
+        te.stats.effective_interval_ms = std::max(1, std::min(interval_ms, 2000));
         new_entries.push_back(std::move(te));
     }
 
@@ -938,6 +949,109 @@ bool ActiveProber::sendIcmpProbe(const std::string &ip, uint16_t *out_seq) {
     return false;
 }
 
+int ActiveProber::computeEffectiveIntervalMs(int base_interval_ms, uint32_t backoff_level) {
+    const int base = std::max(1, std::min(base_interval_ms, 2000));
+    switch (backoff_level) {
+    case 0:
+        return base;
+    case 1:
+        return std::max(base, std::min(2000, std::max(base * 4, 100)));
+    case 2:
+        return std::max(base, std::min(2000, std::max(base * 10, 200)));
+    case 3:
+        return std::max(base, std::min(2000, std::max(base * 25, 500)));
+    default:
+        return std::max(base, std::min(2000, std::max(base * 50, 1000)));
+    }
+}
+
+uint32_t ActiveProber::nextBackoffLevel(uint32_t cur_level, uint32_t consecutive_timeouts,
+                                        uint64_t now_ns, uint64_t backoff_updated_ns) {
+    constexpr uint64_t kLevel1DwellNs = 500000000ULL;
+    constexpr uint64_t kLevelDwellNs = 1000000000ULL;
+    if (cur_level == 0) {
+        return (consecutive_timeouts >= 6) ? 1U : 0U;
+    }
+    if (cur_level == 1) {
+        if (consecutive_timeouts >= 12 && now_ns >= backoff_updated_ns &&
+            (now_ns - backoff_updated_ns) >= kLevel1DwellNs) {
+            return 2U;
+        }
+        return 1U;
+    }
+    if (cur_level == 2) {
+        if (consecutive_timeouts >= 24 && now_ns >= backoff_updated_ns &&
+            (now_ns - backoff_updated_ns) >= kLevelDwellNs) {
+            return 3U;
+        }
+        return 2U;
+    }
+    if (cur_level == 3) {
+        if (consecutive_timeouts >= 40 && now_ns >= backoff_updated_ns &&
+            (now_ns - backoff_updated_ns) >= kLevelDwellNs) {
+            return 4U;
+        }
+        return 3U;
+    }
+    return cur_level;
+}
+
+void ActiveProber::recordTimeoutLocked(const std::string &ip, uint64_t now_ns) {
+    ++timeouts_;
+    for (auto &te : target_entries_) {
+        if (te.ip == ip) {
+            ++te.stats.timeouts;
+            ++te.stats.consecutive_timeouts;
+            const uint32_t next_lvl = nextBackoffLevel(
+                te.stats.backoff_level, te.stats.consecutive_timeouts, now_ns, te.backoff_updated_ns);
+            if (next_lvl != te.stats.backoff_level) {
+                const char *action = (te.stats.backoff_level == 0) ? "BACKOFF_ENTER" : "BACKOFF_STEP";
+                te.stats.backoff_level = next_lvl;
+                te.backoff_updated_ns = now_ns;
+                te.stats.effective_interval_ms = computeEffectiveIntervalMs(interval_ms_, next_lvl);
+                const uint64_t next_ns =
+                    now_ns + static_cast<uint64_t>(te.stats.effective_interval_ms) * 1000000ULL;
+                if (next_ns > te.next_probe_ns) {
+                    te.next_probe_ns = next_ns;
+                }
+                DriverAuditLogger::instance().log(
+                    "PROBER", action, te.ip,
+                    "level=" + std::to_string(next_lvl) +
+                        " interval_ms=" + std::to_string(te.stats.effective_interval_ms) +
+                        " consec_timeouts=" + std::to_string(te.stats.consecutive_timeouts));
+            }
+            break;
+        }
+    }
+}
+
+void ActiveProber::recordReplyLocked(const std::string &ip, double rtt_ms, uint64_t now_ns) {
+    ++replies_;
+    avg_rtt_ms_ = (avg_rtt_ms_ <= 0.0) ? rtt_ms : (0.85 * avg_rtt_ms_ + 0.15 * rtt_ms);
+    for (auto &te : target_entries_) {
+        if (te.ip == ip) {
+            ++te.stats.replies;
+            te.stats.avg_rtt_ms = (te.stats.avg_rtt_ms <= 0.0)
+                ? rtt_ms
+                : (0.85 * te.stats.avg_rtt_ms + 0.15 * rtt_ms);
+            te.last_reply_ns = now_ns;
+            if (te.stats.backoff_level > 0) {
+                DriverAuditLogger::instance().log(
+                    "PROBER", "BACKOFF_RECOVER", te.ip,
+                    "prev_level=" + std::to_string(te.stats.backoff_level) +
+                        " consec_timeouts=" + std::to_string(te.stats.consecutive_timeouts) +
+                        " rtt_ms=" + std::to_string(rtt_ms));
+            }
+            te.stats.consecutive_timeouts = 0;
+            te.stats.backoff_level = 0;
+            te.stats.effective_interval_ms = interval_ms_;
+            te.next_probe_ns = 0;
+            te.backoff_updated_ns = 0;
+            break;
+        }
+    }
+}
+
 void ActiveProber::drainIcmpReplies(uint64_t now_ns) {
     if (icmp_fd_ < 0) return;
     uint8_t buf[512];
@@ -975,22 +1089,12 @@ void ActiveProber::drainIcmpReplies(uint64_t now_ns) {
         std::lock_guard<std::mutex> lock(mutex_);
         for (size_t i = 0; i < pending_pings_.size(); ++i) {
             if (pending_pings_[i].seq == seq) {
-                const double rtt_ms =
-                    static_cast<double>(now_ns - pending_pings_[i].sent_ns) * 1.0e-6;
-                ++replies_;
-                avg_rtt_ms_ = (avg_rtt_ms_ <= 0.0)
-                    ? rtt_ms
-                    : (0.85 * avg_rtt_ms_ + 0.15 * rtt_ms);
-                for (auto &te : target_entries_) {
-                    if (te.ip == pending_pings_[i].target_ip) {
-                        ++te.stats.replies;
-                        te.stats.avg_rtt_ms = (te.stats.avg_rtt_ms <= 0.0)
-                            ? rtt_ms
-                            : (0.85 * te.stats.avg_rtt_ms + 0.15 * rtt_ms);
-                        break;
-                    }
-                }
+                const double rtt_ms = (now_ns > pending_pings_[i].sent_ns)
+                    ? static_cast<double>(now_ns - pending_pings_[i].sent_ns) * 1.0e-6
+                    : 0.0;
+                const std::string reply_ip = pending_pings_[i].target_ip;
                 pending_pings_.erase(pending_pings_.begin() + static_cast<std::ptrdiff_t>(i));
+                recordReplyLocked(reply_ip, rtt_ms, now_ns);
                 break;
             }
         }
@@ -1004,13 +1108,7 @@ void ActiveProber::expireTimeouts(uint64_t now_ns) {
     for (size_t i = 0; i < pending_pings_.size(); ++i) {
         if (now_ns > pending_pings_[i].sent_ns &&
             (now_ns - pending_pings_[i].sent_ns) > kTimeoutNs) {
-            ++timeouts_;
-            for (auto &te : target_entries_) {
-                if (te.ip == pending_pings_[i].target_ip) {
-                    ++te.stats.timeouts;
-                    break;
-                }
-            }
+            recordTimeoutLocked(pending_pings_[i].target_ip, now_ns);
         } else {
             pending_pings_[keep++] = pending_pings_[i];
         }
@@ -1275,62 +1373,93 @@ void ActiveProber::run() {
             const std::string &hint_mac = targets[tidx].second;
             const uint32_t per_tx_cycle = static_cast<uint32_t>(probe_cycle / targets.size());
 
-            bool sent = false;
-            uint16_t icmp_seq = 0;
-            if (icmp_fd_ >= 0) {
-                sent = sendIcmpProbe(target_ip, &icmp_seq);
+            bool allow_probe = true;
+            uint32_t target_backoff_level = 0;
+            bool allow_arp_when_backed_off = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                for (auto &te : target_entries_) {
+                    if (te.ip == target_ip) {
+                        target_backoff_level = te.stats.backoff_level;
+                        if (target_backoff_level > 0) {
+                            if (now_ns < te.next_probe_ns) {
+                                allow_probe = false;
+                            } else {
+                                const int eff_ms = (te.stats.effective_interval_ms > 0)
+                                    ? te.stats.effective_interval_ms
+                                    : computeEffectiveIntervalMs(interval, target_backoff_level);
+                                te.next_probe_ns = now_ns + static_cast<uint64_t>(eff_ms) * 1000000ULL;
+                                allow_arp_when_backed_off =
+                                    (te.last_arp_ns == 0 || (now_ns - te.last_arp_ns) >= 1000000000ULL);
+                                if (allow_arp_when_backed_off && protocol == "mixed") {
+                                    te.last_arp_ns = now_ns;
+                                }
+                            }
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (allow_probe) {
+                bool sent = false;
+                uint16_t icmp_seq = 0;
+                if (icmp_fd_ >= 0) {
+                    sent = sendIcmpProbe(target_ip, &icmp_seq);
+                    if (sent) {
+                        std::lock_guard<std::mutex> lock(mutex_);
+                        pending_pings_.push_back({icmp_seq, target_ip, now_ns});
+                        if (pending_pings_.size() > 512) {
+                            const std::string dropped_ip = pending_pings_.front().target_ip;
+                            pending_pings_.erase(pending_pings_.begin());
+                            recordTimeoutLocked(dropped_ip, now_ns);
+                        }
+                    }
+                }
+
+                // Chế độ mixed (Demo) hoặc pha Pre-warm: tắt UDP 512B và giảm nhịp ARP về <= 1 Hz khi STA đang backoff
+                if (protocol == "mixed" || (cur_warmup > 0 && target_backoff_level == 0)) {
+                    const uint32_t arp_mod = std::max<uint32_t>(1U, static_cast<uint32_t>(
+                        (num_targets > 1 ? 200 : 500) / std::max(1, step_ms)));
+                    const bool want_arp = (target_backoff_level == 0)
+                        ? (!sent || (per_tx_cycle % arp_mod == 0))
+                        : (!sent || allow_arp_when_backed_off);
+                    if (want_arp && sendArpProbe(target_ip, hint_mac)) {
+                        sent = true;
+                    }
+                    if (target_backoff_level == 0 && udp_fd_ >= 0 &&
+                        (!sent || (per_tx_cycle % (arp_mod * 2) == 0))) {
+                        if (sendUdpProbe(target_ip)) {
+                            sent = true;
+                        }
+                    }
+                }
+
                 if (sent) {
+                    ++rate_window_sent;
                     std::lock_guard<std::mutex> lock(mutex_);
-                    pending_pings_.push_back({icmp_seq, target_ip, now_ns});
-                    if (pending_pings_.size() > 512) {
-                        const std::string dropped_ip = pending_pings_.front().target_ip;
-                        pending_pings_.erase(pending_pings_.begin());
-                        ++timeouts_;
-                        for (auto &te : target_entries_) {
-                            if (te.ip == dropped_ip) { ++te.stats.timeouts; break; }
+                    ++packets_sent_;
+                    for (auto &te : target_entries_) {
+                        if (te.ip == target_ip) {
+                            ++te.stats.packets_sent;
+                            ++te.rate_window_sent;
+                            break;
                         }
                     }
                 }
             }
 
-            // Chế độ mixed (Demo) hoặc pha Pre-warm: kết hợp Unicast ARP + UDP theo đúng MAC từng TX
-            if (protocol == "mixed" || cur_warmup > 0) {
-                const uint32_t arp_mod = std::max<uint32_t>(1U, static_cast<uint32_t>(
-                    (num_targets > 1 ? 200 : 500) / std::max(1, step_ms)));
-                if (!sent || (per_tx_cycle % arp_mod == 0)) {
-                    if (sendArpProbe(target_ip, hint_mac)) {
-                        sent = true;
-                    }
-                }
-                if (udp_fd_ >= 0 && (!sent || (per_tx_cycle % (arp_mod * 2) == 0))) {
-                    if (sendUdpProbe(target_ip)) {
-                        sent = true;
-                    }
-                }
-            }
-
-            if (sent) {
-                ++rate_window_sent;
+            const uint64_t elapsed_ns = (now_ns > rate_window_start_ns) ? (now_ns - rate_window_start_ns) : 0;
+            if (elapsed_ns >= 1000000000ULL) {
+                const double inv_s = 1.0e9 / static_cast<double>(elapsed_ns);
                 std::lock_guard<std::mutex> lock(mutex_);
-                ++packets_sent_;
+                actual_hz_ = static_cast<double>(rate_window_sent) * inv_s;
                 for (auto &te : target_entries_) {
-                    if (te.ip == target_ip) {
-                        ++te.stats.packets_sent;
-                        ++te.rate_window_sent;
-                        break;
-                    }
+                    te.stats.actual_hz = static_cast<double>(te.rate_window_sent) * inv_s;
+                    te.rate_window_sent = 0;
                 }
-                const uint64_t elapsed_ns = (now_ns > rate_window_start_ns) ? (now_ns - rate_window_start_ns) : 0;
-                if (elapsed_ns >= 1000000000ULL) {
-                    const double inv_s = 1.0e9 / static_cast<double>(elapsed_ns);
-                    actual_hz_ = static_cast<double>(rate_window_sent) * inv_s;
-                    for (auto &te : target_entries_) {
-                        te.stats.actual_hz = static_cast<double>(te.rate_window_sent) * inv_s;
-                        te.rate_window_sent = 0;
-                    }
-                    rate_window_start_ns = now_ns;
-                    rate_window_sent = 0;
-                }
+                rate_window_start_ns = now_ns;
+                rate_window_sent = 0;
             }
         }
 

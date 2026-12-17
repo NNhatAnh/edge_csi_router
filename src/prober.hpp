@@ -46,6 +46,9 @@ struct TargetProbeStats {
     uint64_t timeouts = 0;
     double actual_hz = 0.0;
     double avg_rtt_ms = 0.0;
+    uint32_t consecutive_timeouts = 0;
+    uint32_t backoff_level = 0;
+    int effective_interval_ms = 0;
 };
 
 struct ProberStatus {
@@ -97,7 +100,12 @@ class ActiveProber {
     std::vector<ClientInfo> scanClients();
     std::string findIpForMac(const std::string &mac);
 
+    static int computeEffectiveIntervalMs(int base_interval_ms, uint32_t backoff_level);
+    static uint32_t nextBackoffLevel(uint32_t cur_level, uint32_t consecutive_timeouts,
+                                     uint64_t now_ns, uint64_t backoff_updated_ns);
+
   private:
+    friend struct ProberBackoffTestAccess;
     std::string interface_name_;
     std::atomic<bool> is_running_{false};
     std::thread worker_thread_;
@@ -122,6 +130,10 @@ class ActiveProber {
         std::string mac_hint;
         TargetProbeStats stats;
         uint64_t rate_window_sent = 0;
+        uint64_t next_probe_ns = 0;
+        uint64_t backoff_updated_ns = 0;
+        uint64_t last_arp_ns = 0;
+        uint64_t last_reply_ns = 0;
     };
     std::vector<TargetEntry> target_entries_;
     std::atomic<int> warmup_counter_{0};
@@ -156,6 +168,8 @@ class ActiveProber {
     void closeSockets();
     void drainIcmpReplies(uint64_t now_ns);
     void expireTimeouts(uint64_t now_ns);
+    void recordTimeoutLocked(const std::string &ip, uint64_t now_ns);
+    void recordReplyLocked(const std::string &ip, double rtt_ms, uint64_t now_ns);
     std::string findMacForIp(const std::string &ip);
     bool sendIcmpProbe(const std::string &ip, uint16_t *out_seq = nullptr);
     bool sendUdpProbe(const std::string &ip);

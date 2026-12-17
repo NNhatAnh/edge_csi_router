@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Phát hiện ngã · DeFallNet V1.0</title>
+<link rel="stylesheet" href="/style.css?v=gates1">
+<script defer src="/app.js?v=gates1"></script>
+</head>
+<body>
+<header>
+<div><strong>DeFallNet V1.0</strong> <span id="status" role="status">Đang kết nối…</span></div>
+<a id="config" target="_top">Chọn TX và điều khiển thu ↗</a>
+</header>
+<div class="gates" role="group" aria-label="Cổng xử lý cho tất cả TX">
+<button role="switch" id="doppler" aria-checked="true" disabled title="Tắt để chạy model trên mọi cửa sổ hợp lệ">Doppler <span></span></button>
+<button role="switch" id="coherence" aria-checked="true" disabled title="Tắt để giữ nguyên xác suất từ model">Coherence <span></span></button>
+<small id="gateStatus" role="status">Đang đọc cấu hình…</small>
+</div>
+<nav>
+<div id="views" class="group"></div>
+<div class="group"><select id="span" aria-label="Khoảng thời gian"><option value="5">5 giây</option><option selected value="10">10 giây</option><option value="30">30 giây</option><option value="60">60 giây</option></select>
+<button id="pause">Tạm dừng xem</button><button id="latest">Về cuối</button></div>
+</nav>
+<div id="timeline"><span id="left"></span><input type="range" id="seek" min="0" step="0.01" aria-label="Xem cùng thời điểm trên các TX"><span id="right"></span></div>
+<main></main>
+<footer><span id="session"></span> · Đầu vào 2.4 GHz / 20 MHz đang thử nghiệm, chưa kiểm chứng độ chính xác phát hiện ngã.</footer>
+<template>
+<article>
+<div class="head"><b></b><h2></h2><strong></strong></div>
+<div class="meta"></div>
+<h3>Biên độ CSI đã lọc · RMS <output></output></h3>
+<canvas class="signal" aria-label="Biên độ CSI đã lọc theo thời gian"></canvas>
+<section hidden><h3>Phổ Doppler · Hz <small>0 <i></i> 30 dB</small></h3><canvas class="heat" aria-label="Phổ Doppler"></canvas></section>
+<h3>Điểm ngã <output></output></h3>
+<canvas class="score" aria-label="Điểm ngã và ngưỡng cảnh báo"></canvas>
+<div class="key"><span>┄ Ngưỡng 40%</span> · × Bỏ qua suy luận · <span>– Cửa sổ lỗi</span> · <em>▲ Cảnh báo</em></div>
+<div class="stats"></div>
+<details><summary></summary><div class="events"></div></details>
+</article>
+</template>
+</body></html>

@@ -56,6 +56,8 @@ class MotionDetector {
         double t = 0.0;
         std::array<float, kMaxDopplerBins> db{};
         float f90_hz = 0.0f;
+        float f90_raw_hz = 0.0f;
+        float gate = 0.0f;
         float energy_db = 0.0f;
         float rms_db = 0.0f;
         float velocity_mps = 0.0f;
@@ -137,9 +139,15 @@ class MotionDetector {
     float last_doppler_score_ = 0.0f;
     float last_energy_db_ = 0.0f;
     float last_f90_hz_ = 0.0f;
+    float last_f90_raw_hz_ = 0.0f;
+    float last_gate_ = 0.0f;
     float last_velocity_mps_ = 0.0f;
     float last_accel_mps2_ = 0.0f;
     float last_rms_db_ = 0.0f;
+    size_t last_win_packets_ = 0;
+    double last_win_max_gap_ms_ = 0.0;
+    uint64_t rejected_windows_ = 0;
+    uint64_t gap_skipped_cols_ = 0;
     float motion_threshold_high_ = 0.22f; // tương ứng 5.5 dB / 25.0 dB
     float motion_threshold_low_ = 0.12f;  // tương ứng 3.0 dB / 25.0 dB
 
