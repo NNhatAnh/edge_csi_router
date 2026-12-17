@@ -29,7 +29,8 @@ struct WindowFeatures {
 };
 
 // window: 500 * 42 row-major float (same values as the float32 window in Python)
-void extractWindowFeatures(const std::vector<float> &window, const FeatureAux &aux, WindowFeatures &out);
+void extractWindowFeatures(const std::vector<float> &window, const FeatureAux &aux, WindowFeatures &out,
+                           double carrier_hz = 5.2e9);
 
 // 10 DTW + morphology scalars for one template set (3 x 51).
 std::array<float, 10> base10Features(const std::vector<float> &kin_1d,

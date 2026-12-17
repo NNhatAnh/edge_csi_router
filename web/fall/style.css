@@ -44,3 +44,7 @@ footer{margin:12px 0 0}
 .gates button[aria-checked=true]::before{background:radial-gradient(circle at 22px 50%,white 5px,transparent 6px),#1676dc}
 .gates span{color:#a9c7eb;font-weight:400}
 .gates small{flex:1;min-width:190px}
+.model-picker{display:inline-flex;align-items:center;gap:6px;background:#121e30;border:1px solid #304156;border-radius:7px;padding:3px 6px 3px 10px}
+.model-picker span{font-size:12px;font-weight:600;color:#8fb7e8}
+.model-picker select{border:0;background:transparent;padding:4px 6px;color:#edf5ff;font-size:13px}
+.model-picker select option{background:#0e1624;color:#edf5ff}

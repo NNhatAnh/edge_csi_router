@@ -1356,6 +1356,28 @@ void WebServer::handleWebClient(int client_fd) {
             httpResponse("200 OK", "application/json; charset=utf-8", body));
         return;
     }
+    if (path == "/api/shared100hz") {
+        const std::string req_mac = getQueryParam(raw_target, "mac");
+        const std::string since_str = getQueryParam(raw_target, "since");
+        const std::string span_str = getQueryParam(raw_target, "span");
+        double since_s = -1.0;
+        double span_s = 5.5;
+        if (!since_str.empty()) {
+            try {
+                since_s = std::stod(since_str);
+            } catch (...) {
+            }
+        }
+        if (!span_str.empty()) {
+            try {
+                span_s = std::clamp(std::stod(span_str), 0.5, 6.0);
+            } catch (...) {
+            }
+        }
+        const std::string body = buildShared100HzJson(req_mac, since_s, span_s);
+        sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8", body));
+        return;
+    }
     if (path == "/latest_csi.json") {
         std::string body;
         const std::string all_flag = getQueryParam(raw_target, "all");
@@ -2530,6 +2552,90 @@ std::string WebServer::buildAllDopplerJson(bool compact, const std::string &clie
         out += escapeJsonString(mac_key);
         out += "\":";
         out += snap;
+    }
+    out += "}}";
+    return out;
+}
+
+std::string WebServer::buildShared100HzJson(const std::string &req_mac, double since_s,
+                                            double span_s) const {
+    std::string mode;
+    std::vector<std::shared_ptr<DeviceContext>> list;
+    if (!req_mac.empty()) {
+        auto ctx = findDeviceContext(req_mac);
+        if (ctx) {
+            list.push_back(ctx);
+        }
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        mode = capture_mode_;
+    } else {
+        std::lock_guard<std::mutex> lock(devices_mutex_);
+        mode = capture_mode_;
+        for (const auto &k : device_order_) {
+            auto it = devices_.find(k);
+            if (it != devices_.end() && it->second) {
+                list.push_back(it->second);
+            }
+        }
+    }
+
+    std::string out;
+    out.reserve(list.size() * 16384 + 256);
+    out += "{\"capture_mode\":\"";
+    out += mode;
+    out += "\",\"fs_hz\":100,\"cols\":";
+    out += std::to_string(MotionDetector::kFlatToneCount);
+    out += ",\"devices\":{";
+
+    bool first_dev = true;
+    std::vector<MotionDetector::SharedFrontendFrame> frames;
+    char buf[64];
+    for (const auto &ctx : list) {
+        std::string mac_key;
+        bool calibrated = false;
+        double raw_rate_hz = 0.0;
+        double active_fs_hz = 100.0;
+        float energy_db = 0.0f;
+        frames.clear();
+        {
+            std::lock_guard<std::mutex> slock(ctx->state_mutex);
+            mac_key = ctx->mac_key;
+            calibrated = ctx->has_frame && ctx->latest_frame.motion_calibrated;
+            energy_db = ctx->has_frame && std::isfinite(ctx->latest_frame.doppler_energy_db)
+                ? ctx->latest_frame.doppler_energy_db
+                : 0.0f;
+            raw_rate_hz = ctx->motion_detector.getRawPacketRateHz();
+            active_fs_hz = ctx->motion_detector.getActiveFsHz();
+            ctx->motion_detector.getShared100HzWindow(span_s, frames);
+        }
+
+        if (!first_dev) out += ',';
+        first_dev = false;
+        out += '"';
+        out += escapeJsonString(mac_key);
+        out += "\":{\"calibrated\":";
+        out += (calibrated ? "true" : "false");
+        std::snprintf(buf, sizeof(buf), ",\"raw_rate_hz\":%.2f,\"active_fs_hz\":%.1f,\"energy_db\":%.2f",
+                      raw_rate_hz, active_fs_hz, static_cast<double>(energy_db));
+        out += buf;
+        out += ",\"frames\":[";
+        bool first_fr = true;
+        for (const auto &sf : frames) {
+            if (since_s >= 0.0 && sf.t_sec <= since_s + 1.0e-5) {
+                continue;
+            }
+            if (!first_fr) out += ',';
+            first_fr = false;
+            std::snprintf(buf, sizeof(buf), "[%.4f", sf.t_sec);
+            out += buf;
+            for (size_t c = 0; c < MotionDetector::kFlatToneCount; ++c) {
+                const float v = std::isfinite(sf.a42[c]) ? sf.a42[c] : 0.0f;
+                std::snprintf(buf, sizeof(buf), ",%.5f", static_cast<double>(v));
+                out += buf;
+            }
+            out += ']';
+        }
+        out += "]}";
     }
     out += "}}";
     return out;

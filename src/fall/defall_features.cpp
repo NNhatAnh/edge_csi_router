@@ -13,7 +13,7 @@ constexpr int kFrameStep = 5;
 constexpr double kFrameDt = 0.05;
 constexpr double kLagStep = 0.005;
 constexpr double kPi = 3.14159265358979323846;
-const double kKWave = 2.0 * kPi / (3e8 / 5.2e9);
+constexpr double kDefaultCarrierHz = 5.2e9;
 constexpr double kBesselValley = 3.8317;
 constexpr double kBesselZero = 2.4048;
 constexpr int kPeakHalf = 25;
@@ -110,7 +110,10 @@ double dtwDistance(const double *x, const double *y, int n, int m, int band) {
 }
 }  // namespace
 
-void extractWindowFeatures(const std::vector<float> &window, const FeatureAux &aux, WindowFeatures &out) {
+void extractWindowFeatures(const std::vector<float> &window, const FeatureAux &aux, WindowFeatures &out,
+                           double carrier_hz) {
+    const double eff_carrier_hz = (carrier_hz > 0.0) ? carrier_hz : kDefaultCarrierHz;
+    const double k_wave = 2.0 * kPi / (3.0e8 / eff_carrier_hz);
     const int N = kWinSamples, C = kCols;
     // ---- ACF & kinematics (extract_acf_and_kinematics)
     std::vector<double> x(static_cast<size_t>(N * C));
@@ -187,7 +190,7 @@ void extractWindowFeatures(const std::vector<float> &window, const FeatureAux &a
             const double den = y0 - 2.0 * y1 + y2;
             const double shift = std::fabs(den) > 1e-12 ? 0.5 * (y0 - y2) / den : 0.0;
             const double tau = (valley + clipd(shift, -0.5, 0.5)) * kLagStep;
-            v_raw[f] = kBesselValley / (kKWave * std::max(tau, 1e-4));
+            v_raw[f] = kBesselValley / (k_wave * std::max(tau, 1e-4));
             depth[f] = std::max(0.0, 1.0 - y1);
         } else {
             int neg = -1;
@@ -199,7 +202,7 @@ void extractWindowFeatures(const std::vector<float> &window, const FeatureAux &a
             }
             if (neg >= 0) {
                 const double tau0 = (neg + 2) * kLagStep;
-                v_raw[f] = kBesselZero / (kKWave * std::max(tau0, 1e-4));
+                v_raw[f] = kBesselZero / (k_wave * std::max(tau0, 1e-4));
                 depth[f] = std::max(0.0, 1.0 - mn);
             }
         }

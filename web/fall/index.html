@@ -3,16 +3,17 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Phát hiện ngã · DeFallNet V1.0</title>
-<link rel="stylesheet" href="/style.css?v=gates1">
-<script defer src="/app.js?v=gates1"></script>
+<title>Phát hiện ngã · DeFallNet V1.1</title>
+<link rel="stylesheet" href="/style.css?v=v11">
+<script defer src="/app.js?v=v11"></script>
 </head>
 <body>
 <header>
-<div><strong>DeFallNet V1.0</strong> <span id="status" role="status">Đang kết nối…</span></div>
+<div><strong id="modelTitle">DeFallNet V1.1</strong> <span id="status" role="status">Đang kết nối…</span></div>
 <a id="config" target="_top">Chọn TX và điều khiển thu ↗</a>
 </header>
-<div class="gates" role="group" aria-label="Cổng xử lý cho tất cả TX">
+<div class="gates" role="group" aria-label="Cổng xử lý và chọn model">
+<label class="model-picker"><span>Model</span><select id="modelSelect" aria-label="Chọn model phát hiện ngã" disabled><option value="v11">DeFallNet V1.1 (Mới · 2.4 GHz BW20)</option><option value="v10">DeFallNet V1.0 (Cũ · 5 GHz 80 MHz)</option></select></label>
 <button role="switch" id="doppler" aria-checked="true" disabled title="Tắt để chạy model trên mọi cửa sổ hợp lệ">Doppler <span></span></button>
 <button role="switch" id="coherence" aria-checked="true" disabled title="Tắt để giữ nguyên xác suất từ model">Coherence <span></span></button>
 <small id="gateStatus" role="status">Đang đọc cấu hình…</small>
@@ -24,7 +25,7 @@
 </nav>
 <div id="timeline"><span id="left"></span><input type="range" id="seek" min="0" step="0.01" aria-label="Xem cùng thời điểm trên các TX"><span id="right"></span></div>
 <main></main>
-<footer><span id="session"></span> · Đầu vào 2.4 GHz / 20 MHz đang thử nghiệm, chưa kiểm chứng độ chính xác phát hiện ngã.</footer>
+<footer><span id="session"></span> · <span id="footerNote">Đang sử dụng DeFallNet V1.1 (tối ưu 2.4 GHz BW20).</span></footer>
 <template>
 <article>
 <div class="head"><b></b><h2></h2><strong></strong></div>
@@ -34,7 +35,7 @@
 <section hidden><h3>Phổ Doppler · Hz <small>0 <i></i> 30 dB</small></h3><canvas class="heat" aria-label="Phổ Doppler"></canvas></section>
 <h3>Điểm ngã <output></output></h3>
 <canvas class="score" aria-label="Điểm ngã và ngưỡng cảnh báo"></canvas>
-<div class="key"><span>┄ Ngưỡng 40%</span> · × Bỏ qua suy luận · <span>– Cửa sổ lỗi</span> · <em>▲ Cảnh báo</em></div>
+<div class="key"><span id="threshKey">┄ Ngưỡng 50%</span> · × Bỏ qua suy luận · <span>– Cửa sổ lỗi</span> · <em>▲ Cảnh báo</em></div>
 <div class="stats"></div>
 <details><summary></summary><div class="events"></div></details>
 </article>

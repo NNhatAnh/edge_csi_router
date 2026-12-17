@@ -5,7 +5,7 @@ host.port='5243';
 $('config').href=host.href;
 function send(type){if(parent!==window) parent.postMessage(type,host.origin)}
 $('config').onclick=e=>{if(parent!==window){e.preventDefault();send('fall-config')}};
-let tracks=[], names={}, key='', running=false, frozen=false, focus=-1, cursor=null, origin=0, offline=false;
+let tracks=[], names={}, key='', activeModel='', running=false, frozen=false, focus=-1, cursor=null, origin=0, offline=false;
 const clock=t=>Math.max(0,t-origin).toFixed(1)+' s';
 const pct=v=>v==null?'—':(v*100).toFixed(1)+'%';
 const end=()=>Math.max(origin,...tracks.map(a=>a.snap.t));
@@ -153,8 +153,54 @@ window.onmessage=e=>{
         a.heat=append(a.heat,m.doppler_t.map((t,i)=>[base+t,m.doppler_db[i],m.freqs_hz]),a.snap.t);
     }
 };
-let hiddenTab=false, gateRequest=0;
+let hiddenTab=false, gateRequest=0, modelSwitching=false;
 const switches=['doppler','coherence'];
+function applyModelState(state){
+    if(!state)return;
+    const mid=state.active_model||state.model_id||'';
+    if(mid)activeModel=mid;
+    const name=state.model||(mid==='v11'?'DeFallNet V1.1':'DeFallNet V1.0');
+    $('modelTitle').textContent=name;
+    document.title='Phát hiện ngã · '+name;
+    if(typeof state.tau==='number')$('threshKey').textContent='┄ Ngưỡng '+Math.round(state.tau*100)+'%';
+    const sel=$('modelSelect');
+    if(Array.isArray(state.available_models)&&state.available_models.length){
+        sel.replaceChildren();
+        for(const m of state.available_models){
+            const opt=document.createElement('option');
+            opt.value=m.id;
+            opt.textContent=m.label||m.name;
+            opt.disabled=!m.ready;
+            sel.append(opt);
+        }
+        sel.disabled=modelSwitching;
+        if(mid)sel.value=mid;
+    }
+    $('footerNote').textContent=mid==='v11'
+        ?'Đang chạy DeFallNet V1.1 (2.4 GHz BW20 · ngưỡng 50% · lấy đầu vào shared_100hz_).'
+        :'Đang chạy DeFallNet V1.0 (5 GHz / 80 MHz · ngưỡng 40% · đầu vào 2.4 GHz / 20 MHz chỉ thử nghiệm).';
+}
+async function switchModel(val){
+    modelSwitching=true;
+    $('modelSelect').disabled=true;
+    $('gateStatus').textContent='Đang chuyển sang '+(val==='v11'?'DeFallNet V1.1':'DeFallNet V1.0')+'…';
+    try{
+        const res=await fetch('/api/fall/model',{method:'POST',headers:{'X-Fall-Control':'1'},
+            body:'model='+encodeURIComponent(val),cache:'no-store',signal:AbortSignal.timeout(4000)});
+        if(!res.ok)throw Error();
+        const state=await res.json();
+        key='';
+        tracks=[];
+        applyModelState(state);
+        await syncGates();
+    }catch{
+        $('gateStatus').textContent='Chưa chuyển được model. Đang thử lại…';
+    }finally{
+        modelSwitching=false;
+        $('modelSelect').disabled=false;
+    }
+}
+$('modelSelect').onchange=e=>switchModel(e.target.value);
 async function syncGates(name){
     const request=++gateRequest;
     const controls=switches.map($);
@@ -170,14 +216,24 @@ async function syncGates(name){
         if(!res.ok)throw Error();
         const state=await res.json();
         if(request!==gateRequest)return;
+        applyModelState(state);
+        const cohOk=state.coherence_supported!==false;
         for(const b of controls){
+            if(b.id==='coherence'&&!cohOk){
+                b.setAttribute('aria-checked','false');
+                b.querySelector('span').textContent='Tắt theo V1.1';
+                b.disabled=true;
+                continue;
+            }
             const enabled=state[b.id+'_gate'];
             const db=b.id==='doppler'?state.doppler_gate_db:state.gate_coh_db;
             b.setAttribute('aria-checked',String(enabled));
             b.querySelector('span').textContent=enabled?'Bật · '+db.toLocaleString('vi')+' dB':'Tắt';
             b.disabled=false;
         }
-        $('gateStatus').textContent='Tất cả TX · Áp dụng từ cửa sổ tiếp theo. Khởi động lại dịch vụ sẽ khôi phục mặc định.';
+        $('gateStatus').textContent=cohOk
+            ?'Tất cả TX · Áp dụng từ cửa sổ tiếp theo. Khởi động lại dịch vụ sẽ khôi phục mặc định.'
+            :'Đang dùng V1.1 (không áp dụng ngưỡng tĩnh Coherence 5 GHz). Đổi model áp dụng ngay không ngắt thu CSI.';
     }catch{
         if(request!==gateRequest)return;
         controls.forEach(b=>b.disabled=true);
@@ -195,7 +251,9 @@ async function poll(){
         if(!res.ok)throw Error();
         const d=await res.json();
         offline=false;running=d.running;
-        if(key!==d.session_id||tracks.map(a=>a.mac).join()!==d.links.map(l=>l.mac.toLowerCase()).join()){
+        const modelChanged=Boolean(d.active_model&&d.active_model!==activeModel);
+        if(d.available_models||d.active_model)applyModelState(d);
+        if(modelChanged||key!==d.session_id||tracks.map(a=>a.mac).join()!==d.links.map(l=>l.mac.toLowerCase()).join()){
             key=d.session_id;create(d.links);
             $('session').textContent='Phiên '+(key||'—');
             fetch('/api/prober').then(r=>r.json()).then(d=>{names=Object.fromEntries(d.clients.map(c=>[c.mac.toLowerCase(),c.hostname||c.ip]));render()}).catch(()=>{});
