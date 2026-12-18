@@ -391,6 +391,7 @@ void MotionDetector::reset() {
     input_chains_ = 0;
     input_tones_ = 0;
     narrowband_ = false;
+    sticky_20mhz_block_ = -1;
     half_lambda_ = 0.5 * (3.0e8 / 5.22e9);
     max_frequency_hz_ = 45.0;
     active_tones_ = kFlatToneCount;
@@ -1362,12 +1363,86 @@ void MotionDetector::update(CSIData &frame) {
         return;
     }
 
+    auto hasLiveBlock = [](const CSIData &src, int blk) -> bool {
+        if (blk < 0 || blk > 3 || src.chains.size() < 2) return false;
+        const size_t start = static_cast<size_t>(blk) * 53;
+        for (size_t c = 0; c < 2; ++c) {
+            const auto &amps = src.chains[c].amplitudes;
+            if (amps.size() < start + 53) return false;
+            float sum = 0.0f;
+            for (size_t k = 0; k < 53; ++k) sum += amps[start + k];
+            if ((sum / 53.0f) <= 1.0f) return false;
+        }
+        return true;
+    };
+
+    auto sliceSubband20MHz = [](const CSIData &src, int blk, CSIData &out) {
+        out.timestamp_ns = src.timestamp_ns;
+        out.chip_tsf_us = src.chip_tsf_us;
+        out.phy_ppdu_id = src.phy_ppdu_id;
+        out.num_chains = src.num_chains;
+        out.channel_bw = 0;
+        out.packet_bw = 0;
+        out.subband_mask = 1;
+        out.is_partial_bw = false;
+        out.doppler_b23_usable = true;
+        out.usable_20mhz_block = -1;
+        out.has_wmi_rxmeta = src.has_wmi_rxmeta;
+        std::copy(std::begin(src.agc_indices), std::end(src.agc_indices), std::begin(out.agc_indices));
+        out.csi_frequency_mhz =
+            (src.csi_frequency_mhz > 0.0f)
+                ? (src.csi_frequency_mhz - 30.0f + static_cast<float>(blk) * 20.0f)
+                : 5220.0f;
+        const size_t start = static_cast<size_t>(blk) * 53;
+        out.chains.resize(src.chains.size());
+        for (size_t c = 0; c < src.chains.size(); ++c) {
+            const auto &sa = src.chains[c].amplitudes;
+            auto &da = out.chains[c].amplitudes;
+            da.resize(54, 0.0f);
+            if (sa.size() >= start + 53) {
+                std::copy(sa.begin() + static_cast<std::ptrdiff_t>(start),
+                          sa.begin() + static_cast<std::ptrdiff_t>(start + 53),
+                          da.begin());
+            }
+            da[53] = 0.0f;
+        }
+    };
+
+    const size_t raw_tones = frame.tonesPerChain();
+    int chosen_subband = -1;
+    if (frame.channel_bw == 2 && frame.chains.size() == 3 && raw_tones == 212) {
+        if (sticky_20mhz_block_ >= 0 && narrowband_ && input_tones_ == 54) {
+            if (frame.doppler_b23_usable && sticky_20mhz_block_ >= 2) {
+                chosen_subband = sticky_20mhz_block_;
+            } else if (frame.usable_20mhz_block == sticky_20mhz_block_ ||
+                       hasLiveBlock(frame, sticky_20mhz_block_)) {
+                chosen_subband = sticky_20mhz_block_;
+            } else {
+                syncOutputFlags(frame);
+                return;
+            }
+        } else if (!frame.doppler_b23_usable && frame.usable_20mhz_block >= 0 && frame.usable_20mhz_block < 4) {
+            if (tones_calibrated_ && !narrowband_ && input_tones_ == 212) {
+                // Giữ ổn định phiên 80 MHz đã hiệu chuẩn, bỏ qua gói đơn subband hiếm gặp
+                syncOutputFlags(frame);
+                return;
+            }
+            chosen_subband = frame.usable_20mhz_block;
+        }
+    }
+
+    CSIData sliced_frame;
+    if (chosen_subband >= 0) {
+        sliceSubband20MHz(frame, chosen_subband, sliced_frame);
+    }
+    const CSIData &eff = (chosen_subband >= 0) ? sliced_frame : frame;
+
     // Hỗ trợ native cả 20 MHz / 54 tone (1-3 chains) và 80 MHz / 212 tone (3 chains)
-    const size_t tones = frame.tonesPerChain();
-    const bool is20 = (frame.channel_bw == 0 && tones == 54 && !frame.chains.empty() && frame.chains.size() <= 3);
-    const bool is80 = (frame.channel_bw == 2 && frame.chains.size() == 3 && tones == 212);
-    const bool subband_blocked = is80 ? !frame.doppler_b23_usable : frame.is_partial_bw;
-    if (subband_blocked || !hasValidCsiSamples(frame)) {
+    const size_t tones = eff.tonesPerChain();
+    const bool is20 = (eff.channel_bw == 0 && tones == 54 && !eff.chains.empty() && eff.chains.size() <= 3);
+    const bool is80 = (eff.channel_bw == 2 && eff.chains.size() == 3 && tones == 212);
+    const bool subband_blocked = is80 ? !eff.doppler_b23_usable : eff.is_partial_bw;
+    if (subband_blocked || !hasValidCsiSamples(eff)) {
         syncOutputFlags(frame);
         return;
     }
@@ -1385,32 +1460,35 @@ void MotionDetector::update(CSIData &frame) {
         return;
     }
 
-    for (const auto &ch : frame.chains) {
+    for (const auto &ch : eff.chains) {
         if (ch.amplitudes.size() != tones) {
             syncOutputFlags(frame);
             return;
         }
     }
 
-    if (input_chains_ != frame.chains.size() || input_tones_ != tones || narrowband_ != is20) {
+    if (input_chains_ != eff.chains.size() || input_tones_ != tones || narrowband_ != is20) {
         const bool shared = has_shared_origin_;
         const uint64_t s_tsf = shared_tsf_origin_us_;
         const uint64_t s_host = shared_host_origin_ns_;
         reset();
         if (shared) setSharedOrigin(s_tsf, s_host);
-        input_chains_ = frame.chains.size();
+        input_chains_ = eff.chains.size();
         input_tones_ = tones;
         narrowband_ = is20;
         half_lambda_ = 0.5 * (3.0e8 / (is20 ? 2.412e9 : 5.22e9));
     }
+    if (chosen_subband >= 0 && sticky_20mhz_block_ < 0) {
+        sticky_20mhz_block_ = chosen_subband;
+    }
 
-    if (frame.csi_frequency_mhz > 0.0f) {
-        half_lambda_ = 0.5 * (3.0e8 / (static_cast<double>(frame.csi_frequency_mhz) * 1.0e6));
+    if (eff.csi_frequency_mhz > 0.0f) {
+        half_lambda_ = 0.5 * (3.0e8 / (static_cast<double>(eff.csi_frequency_mhz) * 1.0e6));
     }
 
     // Quy đổi thời gian t_sec (ưu tiên chip_tsf_us, chống reset/wrap đồng hồ)
-    const uint64_t tsf = frame.chip_tsf_us > 0 ? frame.chip_tsf_us : (frame.timestamp_ns / 1000ULL);
-    const uint64_t host_ns = frame.timestamp_ns;
+    const uint64_t tsf = eff.chip_tsf_us > 0 ? eff.chip_tsf_us : (eff.timestamp_ns / 1000ULL);
+    const uint64_t host_ns = eff.timestamp_ns;
 
     if (!has_time_origin_) {
         has_time_origin_ = true;
@@ -1462,17 +1540,17 @@ void MotionDetector::update(CSIData &frame) {
 
     Packet42 pkt;
     pkt.t_sec = t_sec;
-    pkt.has_rxmeta = frame.has_wmi_rxmeta;
+    pkt.has_rxmeta = eff.has_wmi_rxmeta;
     for (size_t c = 0; c < 3; ++c) {
-        if (frame.has_wmi_rxmeta && frame.agc_indices[c] > 0) {
-            last_valid_agc_[c] = frame.agc_indices[c];
+        if (eff.has_wmi_rxmeta && eff.agc_indices[c] > 0) {
+            last_valid_agc_[c] = eff.agc_indices[c];
         }
-        pkt.agc[c] = (frame.has_wmi_rxmeta && frame.agc_indices[c] > 0)
-                         ? frame.agc_indices[c]
+        pkt.agc[c] = (eff.has_wmi_rxmeta && eff.agc_indices[c] > 0)
+                         ? eff.agc_indices[c]
                          : last_valid_agc_[c];
     }
     for (size_t c = 0; c < input_chains_; ++c) {
-        const auto &amps = frame.chains[c].amplitudes;
+        const auto &amps = eff.chains[c].amplitudes;
         if (amps.size() != input_tones_) {
             syncOutputFlags(frame);
             return;

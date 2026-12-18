@@ -80,6 +80,7 @@ class MotionDetector {
     size_t input_chains_ = 0;
     size_t input_tones_ = 0;
     bool narrowband_ = false;
+    int sticky_20mhz_block_ = -1;
     double half_lambda_ = 0.5 * (3.0e8 / 5.22e9);
     double max_frequency_hz_ = 45.0;
     size_t active_tones_ = kFlatToneCount;

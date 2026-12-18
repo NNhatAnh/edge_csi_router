@@ -350,6 +350,8 @@ void appendCfrStatusJson(std::ostringstream &ss,
         ss << "{\"mac\":\"" << escapeJsonString(t.mac) << "\""
            << ",\"ip\":\"" << escapeJsonString(t.ip) << "\""
            << ",\"bandwidth\":" << t.bandwidth
+           << ",\"requested_bandwidth\":" << t.requested_bandwidth
+           << ",\"bandwidth_fallback\":" << (t.bandwidth_fallback ? "true" : "false")
            << ",\"cfr_enabled\":" << (t.cfr_enabled ? "true" : "false")
            << ",\"connected\":" << (t.connected ? "true" : "false")
            << ",\"error\":\"" << escapeJsonString(t.error) << "\"}";
@@ -360,6 +362,8 @@ void appendCfrStatusJson(std::ostringstream &ss,
        << ",\"hw\":\"" << status.hw << "\""
        << ",\"mac_dev\":\"" << status.mac_dev << "\""
        << ",\"bandwidth\":" << status.bandwidth
+       << ",\"requested_bandwidth\":" << status.requested_bandwidth
+       << ",\"bandwidth_fallback\":" << (status.bandwidth_fallback ? "true" : "false")
        << ",\"period\":" << status.period
        << ",\"probe_interval_ms\":" << status.probe_interval_ms
        << ",\"probe_protocol\":\"" << status.probe_protocol << "\""
@@ -394,6 +398,7 @@ void appendCfrStatusJson(std::ostringstream &ss,
        << ",\"frames_partial_bw_amp\":" << pstats.frames_partial_bw_amp
        << ",\"frames_partial_bw_dup\":" << pstats.frames_partial_bw_dup
        << ",\"frames_partial_bw_b23_rescued\":" << pstats.frames_partial_bw_b23_rescued
+       << ",\"frames_partial_bw_single_sb_rescued\":" << pstats.frames_partial_bw_single_sb_rescued
        << ",\"frames_wmi_paired\":" << pstats.frames_wmi_paired
        << ",\"frames_relabelled\":" << pstats.frames_relabelled
        << ",\"frames_unpaired\":" << pstats.frames_unpaired << "}"
@@ -578,6 +583,26 @@ void WebServer::startDeviceWorker(const std::shared_ptr<DeviceContext> &ctx) {
     });
 }
 
+double WebServer::computeSlidingFps(std::deque<uint64_t> &frame_times_ns, uint64_t now_ns) {
+    constexpr uint64_t kWindowNs = 2000000000ULL; // 2.0 s
+    while (!frame_times_ns.empty() && now_ns >= frame_times_ns.front() &&
+           (now_ns - frame_times_ns.front()) > kWindowNs) {
+        frame_times_ns.pop_front();
+    }
+    if (frame_times_ns.empty()) {
+        return 0.0;
+    }
+    const double raw_span_s = (now_ns >= frame_times_ns.front())
+        ? static_cast<double>(now_ns - frame_times_ns.front()) * 1.0e-9
+        : 0.0;
+    if (frame_times_ns.size() == 1) {
+        const double span_s = std::max(1.0, raw_span_s);
+        return 1.0 / span_s;
+    }
+    const double span_s = std::clamp(raw_span_s, 0.1, 2.0);
+    return static_cast<double>(frame_times_ns.size()) / span_s;
+}
+
 void WebServer::stopAndResetDeviceContexts() {
     std::unordered_map<std::string, std::shared_ptr<DeviceContext>> old_devices;
     {
@@ -729,18 +754,24 @@ void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CS
             frame.macro_activity = "none";
         }
 
-        if (ctx->last_frame_mono_ns > 0 && now_ns > ctx->last_frame_mono_ns) {
-            const double dt_s = static_cast<double>(now_ns - ctx->last_frame_mono_ns) * 1.0e-9;
-            if (dt_s >= 0.0005 && dt_s <= 2.0) {
-                const double inst_fps = 1.0 / dt_s;
-                ctx->fps_ema = (ctx->fps_ema <= 0.0) ? inst_fps : (0.85 * ctx->fps_ema + 0.15 * inst_fps);
-            }
-        }
+        ctx->frame_times_ns.push_back(now_ns);
+        ctx->fps_ema = computeSlidingFps(ctx->frame_times_ns, now_ns);
         ctx->last_frame_mono_ns = now_ns;
         ctx->latest_frame = std::move(frame);
         ctx->has_frame = true;
         ++ctx->valid_frames;
         ++ctx->sequence;
+    }
+
+    if (prober_) {
+        std::string mac_notify;
+        std::string ip_notify;
+        {
+            std::lock_guard<std::mutex> lock(ctx->state_mutex);
+            mac_notify = ctx->mac_upper;
+            ip_notify = ctx->ip;
+        }
+        prober_->notifyCsiActivity(mac_notify, ip_notify);
     }
 
     {
@@ -2720,7 +2751,9 @@ std::string WebServer::buildMultiSummaryJson() const {
             const bool recent = ctx->has_frame && ctx->last_frame_mono_ns > 0 &&
                                 (now_ns > ctx->last_frame_mono_ns) &&
                                 ((now_ns - ctx->last_frame_mono_ns) < 3500000000ULL);
-            s.fps = recent ? ctx->fps_ema : 0.0;
+            const double sliding_fps = computeSlidingFps(ctx->frame_times_ns, now_ns);
+            ctx->fps_ema = sliding_fps;
+            s.fps = recent ? sliding_fps : 0.0;
             s.live = recent;
             if (ctx->has_frame) {
                 const auto &f = ctx->latest_frame;

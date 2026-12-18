@@ -2650,6 +2650,8 @@ let cfrState = {
     uptime_sec: 0,
     last_error: '',
     bandwidth: 0,
+    requested_bandwidth: 0,
+    bandwidth_fallback: false,
     latest_file: '',
     latest_file_size: 0,
     available_bandwidths: [0, 1, 2]
@@ -2920,8 +2922,14 @@ function renderCfrUI() {
     }
 
     if (cfrElements.errorBanner) {
+        const bwMap = { 0: '20 MHz', 1: '40 MHz', 2: '80 MHz', 3: '160 MHz', 4: '320 MHz' };
         if (cfrState.last_error && !cfrState.running) {
             cfrElements.errorBanner.textContent = `[Lỗi] ${cfrState.last_error}`;
+            cfrElements.errorBanner.hidden = false;
+        } else if (cfrState.running && cfrState.bandwidth_fallback) {
+            const reqStr = bwMap[cfrState.requested_bandwidth] || `${cfrState.requested_bandwidth}`;
+            const curStr = bwMap[cfrState.bandwidth] || `${cfrState.bandwidth}`;
+            cfrElements.errorBanner.textContent = `[Cảnh báo] Driver từ chối ${reqStr} (EINVAL) và tự hạ xuống ${curStr}; Doppler đang dùng nhánh cứu subband.`;
             cfrElements.errorBanner.hidden = false;
         } else {
             cfrElements.errorBanner.hidden = true;
@@ -2986,6 +2994,8 @@ async function fetchCfrStatus() {
         cfrState.pid = Number(data.pid) || -1;
         cfrState.uptime_sec = Number(data.uptime_sec) || 0;
         cfrState.last_error = data.last_error || '';
+        cfrState.requested_bandwidth = Number(data.requested_bandwidth ?? data.bandwidth) || 0;
+        cfrState.bandwidth_fallback = Boolean(data.bandwidth_fallback);
         if (cfrState.running) {
             cfrState.bandwidth = Number(data.bandwidth) || 0;
         } else if (cfrElements.bandwidthSelect) {

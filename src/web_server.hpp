@@ -39,6 +39,7 @@ class WebServer {
 
     static bool readHttpRequest(int client_fd, std::string &full_request,
                                 std::string &body_out, int &http_error_status);
+    static double computeSlidingFps(std::deque<uint64_t> &frame_times_ns, uint64_t now_ns);
 
   private:
     struct RawSubscriber {
@@ -74,6 +75,7 @@ class WebServer {
         int cached_fallback_rssi = 0;
         std::chrono::steady_clock::time_point last_rssi_check_time{};
         double fps_ema = 0.0;
+        std::deque<uint64_t> frame_times_ns;
         uint64_t last_frame_mono_ns = 0;
         uint64_t valid_frames = 0;
         uint64_t reassigned_in_frames = 0;

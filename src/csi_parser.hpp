@@ -34,6 +34,7 @@ struct CSIData {
     uint16_t subband_mask = 0;
     bool is_partial_bw = false;
     bool doppler_b23_usable = true;
+    int8_t usable_20mhz_block = -1;
     uint8_t partial_bw_reasons = kPartialNone;
     bool has_zero_rxmeta = false;
     bool has_wmi_rxmeta = false;
@@ -145,6 +146,7 @@ class CSIParser {
         uint64_t frames_partial_bw_amp = 0;
         uint64_t frames_partial_bw_dup = 0;
         uint64_t frames_partial_bw_b23_rescued = 0;
+        uint64_t frames_partial_bw_single_sb_rescued = 0;
         uint64_t frames_wmi_paired = 0;   // peer taken from the record's WMI event
         uint64_t frames_relabelled = 0;   // ...and it differed from the record's metadata peer
         uint64_t frames_unpaired = 0;     // no WMI event seen yet: metadata peer kept

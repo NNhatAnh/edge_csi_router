@@ -124,6 +124,7 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
          << ",\"subband_mask\":" << static_cast<unsigned int>(subband_mask)
          << ",\"is_partial_bw\":" << (is_partial_bw ? "true" : "false")
          << ",\"doppler_b23_usable\":" << (doppler_b23_usable ? "true" : "false")
+         << ",\"usable_20mhz_block\":" << static_cast<int>(usable_20mhz_block)
          << ",\"has_wmi_rxmeta\":" << (has_wmi_rxmeta ? "true" : "false")
          << ",\"tones_per_chain\":" << tonesPerChain()
          << ",\"subcarriers_count\":" << tonesPerChain() * chains.size()
@@ -566,6 +567,8 @@ void CSIParser::finalizeFrame(CSIData &&frame, std::vector<CSIData> &frames) {
             ++stats_.frames_partial_bw_dup;
         if (frame.doppler_b23_usable)
             ++stats_.frames_partial_bw_b23_rescued;
+        else if (frame.usable_20mhz_block >= 0)
+            ++stats_.frames_partial_bw_single_sb_rescued;
     }
     if (accept && policy_.require_complete_meta && !frame.has_wmi_rxmeta) {
         ++stats_.frames_incomplete;
@@ -667,6 +670,7 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
     frame.subband_mask = readU16(cfr_header + 54);
     frame.is_partial_bw = false;
     frame.doppler_b23_usable = true;
+    frame.usable_20mhz_block = -1;
     frame.partial_bw_reasons = CSIData::kPartialNone;
     frame.has_zero_rxmeta = false;
     frame.has_wmi_rxmeta = false;
@@ -744,6 +748,7 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
     // Kiểm tra gói khuyết subband / đè block trong payload 212 tone và xác định khả năng dùng Block 2-3 cho Doppler
     if (frame.channel_bw == 2 && raw_tones >= 16) {
         frame.doppler_b23_usable = false;
+        frame.usable_20mhz_block = -1;
         if ((frame.subband_mask & 0x0F) != 0x0F) {
             frame.is_partial_bw = true;
             frame.partial_bw_reasons |= CSIData::kPartialMask;
@@ -822,14 +827,33 @@ bool CSIParser::decodeRecord(const uint8_t *record, size_t size,
         }
 
         // Phương án 2: Chỉ cần đủ 3 chains x 212 tone, không trùng block, và Block 2-3 (t=106..211) sạch trên chain 0 & 1
-        if (raw_tones == 212 && frame.chains.size() >= 3 && !has_dup_block &&
-            max_q0 > 1.0f && !dead0[2] && !dead0[3]) {
-            std::array<bool, 4> dead1{false, false, false, false};
-            float max_q1 = 0.0f;
+        std::array<bool, 4> dead1{false, false, false, false};
+        float max_q1 = 0.0f;
+        const bool check_chain1 = (raw_tones == 212 && frame.chains.size() >= 2);
+        if (check_chain1) {
             evalChainBlocks(1, dead1, max_q1);
-            if (max_q1 > 1.0f && !dead1[2] && !dead1[3]) {
-                frame.doppler_b23_usable = true;
+        }
+
+        if (raw_tones == 212 && frame.chains.size() >= 3 && !has_dup_block &&
+            max_q0 > 1.0f && !dead0[2] && !dead0[3] &&
+            max_q1 > 1.0f && !dead1[2] && !dead1[3]) {
+            frame.doppler_b23_usable = true;
+        } else if (raw_tones == 212 && !frame.chains.empty() && !has_dup_block &&
+                   max_q0 > 1.0f && (!check_chain1 || max_q1 > 1.0f)) {
+            // Cứu subband 20 MHz đơn lẻ sạch (ví dụ STA 5 GHz chỉ phát 20/40 MHz trong container 3x212)
+            const uint16_t m4 = frame.subband_mask & 0x0F;
+            int8_t preferred_masked = -1;
+            int8_t first_clean = -1;
+            for (int b = 0; b < 4; ++b) {
+                const bool clean0 = !dead0[b];
+                const bool clean1 = !check_chain1 || !dead1[b];
+                if (!clean0 || !clean1) continue;
+                if (first_clean < 0) first_clean = static_cast<int8_t>(b);
+                if (preferred_masked < 0 && (m4 & (1u << b)) != 0) {
+                    preferred_masked = static_cast<int8_t>(b);
+                }
             }
+            frame.usable_20mhz_block = (preferred_masked >= 0) ? preferred_masked : first_clean;
         }
     } else if (frame.channel_bw == 1 && raw_tones >= 8) {
         const uint16_t m2 = frame.subband_mask & 0x0F;
