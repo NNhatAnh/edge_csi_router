@@ -679,6 +679,13 @@ void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CS
             ctx->motion_detector.setSharedOrigin(ctx->shared_tsf_origin_us, ctx->shared_host_origin_ns);
         }
         ctx->motion_detector.update(frame);
+        // Nếu đang thu chế độ mở (!strict_80mhz) và phần cứng đóng vỏ 3x212 nhưng chỉ có 1 subband 20 MHz sạch:
+        // cắt gọn thành 54 tone trước khi vào DistanceEstimator, LinkStabilityEstimator và /latest_csi.json
+        const bool strict_80 = (cfr_controller_ && cfr_controller_->isStrict80Mhz());
+        if (!strict_80 && frame.channel_bw == 2 && frame.tonesPerChain() == 212 &&
+            !frame.doppler_b23_usable && frame.usable_20mhz_block >= 0 && frame.usable_20mhz_block < 4) {
+            frame = makeRescued20MHzSubbandFrame(frame, frame.usable_20mhz_block);
+        }
         // WaveDetector RF trong daemon đã chuyển sang wake_native; bỏ qua cập nhật rỗng để giảm tải CPU ở 3 ms
         ctx->distance_estimator.setChannelBandwidth(frame.channel_bw);
 

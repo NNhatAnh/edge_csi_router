@@ -106,6 +106,7 @@ struct CSIData {
 };
 
 std::string escapeJsonString(const std::string &input);
+CSIData makeRescued20MHzSubbandFrame(const CSIData &src, int block_idx);
 
 class Sha256 {
   public:

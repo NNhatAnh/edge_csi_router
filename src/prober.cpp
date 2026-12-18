@@ -496,6 +496,15 @@ ProberStatus ActiveProber::getStatus(bool scan_network) {
     return status;
 }
 
+int ActiveProber::parseMaxStaPhymodeBw(const std::string &line) {
+    if (line.find("[320]") != std::string::npos) return 4;
+    if (line.find("[160]") != std::string::npos) return 3;
+    if (line.find("[80]") != std::string::npos) return 2;
+    if (line.find("[40]") != std::string::npos) return 1;
+    if (line.find("[20]") != std::string::npos) return 0;
+    return -1;
+}
+
 void ActiveProber::scanNetwork(std::vector<WifiCardInfo> &cards,
                                std::vector<ClientInfo> &clients) {
     cards.clear();
@@ -741,6 +750,18 @@ void ActiveProber::scanNetwork(std::vector<WifiCardInfo> &cards,
                             cur_client.max_bandwidth = (cur_band == "5GHz") ? 1 : 0;
                             cur_client.width_str = (cur_band == "5GHz") ? "40 MHz" : "20 MHz";
                             cur_client.supported_bandwidths = (cur_band == "5GHz") ? std::vector<int>{0, 1} : std::vector<int>{0};
+                        }
+                    } else if (line.rfind("max_STA_phymode=", 0) == 0) {
+                        const int neg_bw = parseMaxStaPhymodeBw(line);
+                        if (neg_bw >= 0) {
+                            const int eff_bw = std::min(cur_max_bw, neg_bw);
+                            static const char *const kWidths[] = {"20 MHz", "40 MHz", "80 MHz", "160 MHz", "320 MHz"};
+                            cur_client.max_bandwidth = eff_bw;
+                            cur_client.width_str = kWidths[std::clamp(eff_bw, 0, 4)];
+                            cur_client.supported_bandwidths.clear();
+                            for (int b = 0; b <= eff_bw; ++b) {
+                                cur_client.supported_bandwidths.push_back(b);
+                            }
                         }
                     } else if (line.rfind("last_ack_signal=", 0) == 0) {
                         try { cur_ack_sig = std::stoi(line.substr(16)); } catch (...) {}

@@ -2927,9 +2927,23 @@ function renderCfrUI() {
             cfrElements.errorBanner.textContent = `[Lỗi] ${cfrState.last_error}`;
             cfrElements.errorBanner.hidden = false;
         } else if (cfrState.running && cfrState.bandwidth_fallback) {
-            const reqStr = bwMap[cfrState.requested_bandwidth] || `${cfrState.requested_bandwidth}`;
-            const curStr = bwMap[cfrState.bandwidth] || `${cfrState.bandwidth}`;
-            cfrElements.errorBanner.textContent = `[Cảnh báo] Driver từ chối ${reqStr} (EINVAL) và tự hạ xuống ${curStr}; Doppler đang dùng nhánh cứu subband.`;
+            const fbTargets = (cfrState.targets || []).filter(t => t.bandwidth_fallback);
+            if (fbTargets.length > 0) {
+                const details = fbTargets.map(t => {
+                    const reqS = bwMap[t.requested_bandwidth] || `${t.requested_bandwidth}`;
+                    const curS = bwMap[t.bandwidth] || `${t.bandwidth}`;
+                    return `${t.mac} (${reqS} → ${curS})`;
+                }).join(', ');
+                const okTargets = (cfrState.targets || []).filter(t => !t.bandwidth_fallback && t.cfr_enabled);
+                const okNote = okTargets.length > 0
+                    ? `; giữ nguyên: ${okTargets.map(t => `${t.mac} (${bwMap[t.bandwidth] || t.bandwidth})`).join(', ')}`
+                    : '';
+                cfrElements.errorBanner.textContent = `[Cảnh báo] Driver từ chối (EINVAL): ${details}${okNote}. Doppler & biểu đồ đã tự cắt subband 20 MHz.`;
+            } else {
+                const reqStr = bwMap[cfrState.requested_bandwidth] || `${cfrState.requested_bandwidth}`;
+                const curStr = bwMap[cfrState.bandwidth] || `${cfrState.bandwidth}`;
+                cfrElements.errorBanner.textContent = `[Cảnh báo] Driver từ chối ${reqStr} (EINVAL) và tự hạ xuống ${curStr}; Doppler & biểu đồ đã tự cắt subband.`;
+            }
             cfrElements.errorBanner.hidden = false;
         } else {
             cfrElements.errorBanner.hidden = true;

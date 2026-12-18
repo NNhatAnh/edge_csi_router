@@ -1,6 +1,9 @@
 #include "csi_parser.hpp"
 #include "motion.hpp"
 #include "prober.hpp"
+#include "cfr_controller.hpp"
+#include "distance_estimator.hpp"
+#include "link_stability_estimator.hpp"
 #include "web_server.hpp"
 #include "fall/fall_detector.hpp"
 
@@ -315,10 +318,90 @@ static void testSlidingWindowFps() {
     std::cout << "[PASS] testSlidingWindowFps (burst->decay=" << fps_decay << ", steady=" << fps_steady << ")\n";
 }
 
+struct WebServerTestAccess {
+    static CSIData runProcessFrame(WebServer &ws, const CSIData &input) {
+        auto ctx = ws.getOrCreateDeviceContext(input.peer_mac, "192.168.5.114", "phy00.0-0", "cam");
+        ws.processDeviceFrame(ctx, input);
+        std::lock_guard<std::mutex> lock(ctx->state_mutex);
+        return ctx->latest_frame;
+    }
+};
+
+static void testDownstream54ToneAndMultiTxAndPhymode() {
+    // 4a. makeRescued20MHzSubbandFrame preserves 54 tones of i, q, amplitudes, phases
+    CSIParser p;
+    auto rec = makeRelay80MHzRecord(5000000ULL, 1000000000000ULL, 77, 0x04, 0, 0x04, false, 1.0f);
+    std::vector<CSIData> frames, tail;
+    p.feed(rec.data(), rec.size(), frames);
+    p.flush(tail);
+    for (auto &t : tail) frames.push_back(std::move(t));
+    assert(frames.size() == 1);
+    frames[0].csi_frequency_mhz = 5210.0f;
+    assert(frames[0].tonesPerChain() == 212);
+    assert(frames[0].usable_20mhz_block == 2);
+
+    CSIData sliced = makeRescued20MHzSubbandFrame(frames[0], 2);
+    assert(sliced.channel_bw == 0);
+    assert(sliced.tonesPerChain() == 54);
+    assert(std::abs(sliced.csi_frequency_mhz - 5220.0f) < 0.01f);
+    assert(sliced.chains[0].i.size() == 54 && sliced.chains[0].q.size() == 54 &&
+           sliced.chains[0].amplitudes.size() == 54 && sliced.chains[0].phases.size() == 54);
+    assert(sliced.chains[0].amplitudes[26] == 0.0f && sliced.chains[0].amplitudes[53] == 0.0f);
+    assert(sliced.chains[0].amplitudes[0] > 100.0f);
+
+    // 4b. DistanceEstimator Rician-K is NOT crushed to floor 0.2 by 159 zero tones when using view54
+    DistanceEstimator dist_raw, dist_clean;
+    dist_raw.setFrequencyMHz(5210.0f);
+    dist_clean.setFrequencyMHz(5210.0f);
+    CSIData raw_f = frames[0], clean_f = sliced;
+    dist_raw.process(raw_f, -45);
+    dist_clean.process(clean_f, -45);
+    assert(clean_f.csi_rician_k > raw_f.csi_rician_k);
+
+    // 4c. WebServer::processDeviceFrame delivers 54-tone latest_frame to Distance/Link/UI in !strict_80mhz
+    CFRController cfr;
+    WebServer ws(18080, 19999, "web", nullptr, &cfr);
+    CSIData out_ws = WebServerTestAccess::runProcessFrame(ws, frames[0]);
+    assert(out_ws.tonesPerChain() == 54);
+    assert(out_ws.channel_bw == 0);
+
+    // 4d. Multi-TX bandwidth summarization preserves max active bandwidth (80 MHz) when TX0 falls back
+    std::vector<CaptureTargetStatus> tgts(2);
+    tgts[0].mac = "C4:2C:7B:A8:34:99";
+    tgts[0].requested_bandwidth = 2;
+    tgts[0].bandwidth = 0;
+    tgts[0].bandwidth_fallback = true;
+    tgts[0].cfr_enabled = true;
+    tgts[1].mac = "62:DC:59:28:C3:34";
+    tgts[1].requested_bandwidth = 2;
+    tgts[1].bandwidth = 2;
+    tgts[1].bandwidth_fallback = false;
+    tgts[1].cfr_enabled = true;
+    int bw_sum = -1, req_sum = -1;
+    bool fb_sum = false;
+    std::string bw_list;
+    CFRController::summarizeTargetBandwidths(tgts, bw_sum, req_sum, fb_sum, bw_list);
+    assert(bw_sum == 2);
+    assert(req_sum == 2);
+    assert(fb_sum == true);
+    assert(bw_list == "0/2");
+
+    // 4e. hostapd_cli max_STA_phymode parser clamps VHT40/HT20 accurately
+    assert(ActiveProber::parseMaxStaPhymodeBw("max_STA_phymode=[11AC][40]") == 1);
+    assert(ActiveProber::parseMaxStaPhymodeBw("max_STA_phymode=[11AX][80]") == 2);
+    assert(ActiveProber::parseMaxStaPhymodeBw("max_STA_phymode=[11N][20]") == 0);
+    assert(ActiveProber::parseMaxStaPhymodeBw("max_STA_phymode=[11BE][320]") == 4);
+    assert(ActiveProber::parseMaxStaPhymodeBw("unrelated=foo") == -1);
+
+    std::cout << "[PASS] testDownstream54ToneAndMultiTxAndPhymode (k_raw=" << raw_f.csi_rician_k
+              << " k_clean=" << clean_f.csi_rician_k << ")\n";
+}
+
 int main() {
     testSingleSubbandRescueAndStrictMode();
     testProberCsiAndArpAwareness();
     testSlidingWindowFps();
+    testDownstream54ToneAndMultiTxAndPhymode();
     std::cout << "ALL OBS20261217 FIX TESTS PASSED.\n";
     return 0;
 }

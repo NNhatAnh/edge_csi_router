@@ -1376,38 +1376,6 @@ void MotionDetector::update(CSIData &frame) {
         return true;
     };
 
-    auto sliceSubband20MHz = [](const CSIData &src, int blk, CSIData &out) {
-        out.timestamp_ns = src.timestamp_ns;
-        out.chip_tsf_us = src.chip_tsf_us;
-        out.phy_ppdu_id = src.phy_ppdu_id;
-        out.num_chains = src.num_chains;
-        out.channel_bw = 0;
-        out.packet_bw = 0;
-        out.subband_mask = 1;
-        out.is_partial_bw = false;
-        out.doppler_b23_usable = true;
-        out.usable_20mhz_block = -1;
-        out.has_wmi_rxmeta = src.has_wmi_rxmeta;
-        std::copy(std::begin(src.agc_indices), std::end(src.agc_indices), std::begin(out.agc_indices));
-        out.csi_frequency_mhz =
-            (src.csi_frequency_mhz > 0.0f)
-                ? (src.csi_frequency_mhz - 30.0f + static_cast<float>(blk) * 20.0f)
-                : 5220.0f;
-        const size_t start = static_cast<size_t>(blk) * 53;
-        out.chains.resize(src.chains.size());
-        for (size_t c = 0; c < src.chains.size(); ++c) {
-            const auto &sa = src.chains[c].amplitudes;
-            auto &da = out.chains[c].amplitudes;
-            da.resize(54, 0.0f);
-            if (sa.size() >= start + 53) {
-                std::copy(sa.begin() + static_cast<std::ptrdiff_t>(start),
-                          sa.begin() + static_cast<std::ptrdiff_t>(start + 53),
-                          da.begin());
-            }
-            da[53] = 0.0f;
-        }
-    };
-
     const size_t raw_tones = frame.tonesPerChain();
     int chosen_subband = -1;
     if (frame.channel_bw == 2 && frame.chains.size() == 3 && raw_tones == 212) {
@@ -1433,7 +1401,7 @@ void MotionDetector::update(CSIData &frame) {
 
     CSIData sliced_frame;
     if (chosen_subband >= 0) {
-        sliceSubband20MHz(frame, chosen_subband, sliced_frame);
+        sliced_frame = makeRescued20MHzSubbandFrame(frame, chosen_subband);
     }
     const CSIData &eff = (chosen_subband >= 0) ? sliced_frame : frame;
 

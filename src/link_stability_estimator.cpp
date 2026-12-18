@@ -183,7 +183,7 @@ void LinkStabilityEstimator::process(CSIData &frame) {
     float spectral_corr = 1.0f;
     bool is_agc_event = false;
 
-    if (has_prev_frame_ && !prev_amplitudes_.empty()) {
+    if (has_prev_frame_ && prev_amplitudes_.size() == amps.size() && !prev_amplitudes_.empty()) {
         spectral_corr = computePearsonCorrelation(amps, prev_amplitudes_);
 
         const float delta_rssi = std::abs(effective_rssi - prev_rssi_dbm_);
