@@ -213,6 +213,9 @@ void ActiveProber::resetStats() {
         entry.next_probe_ns = 0;
         entry.backoff_updated_ns = 0;
         entry.last_arp_ns = 0;
+        entry.last_arp_reply_ns = 0;
+        entry.last_csi_ns = 0;
+        entry.last_icmp_keepalive_ns = 0;
         entry.last_reply_ns = 0;
     }
     ++config_generation_;
@@ -996,12 +999,81 @@ uint32_t ActiveProber::nextBackoffLevel(uint32_t cur_level, uint32_t consecutive
     return cur_level;
 }
 
+bool ActiveProber::isAliveByCsiOrArpLocked(const TargetEntry &te, uint64_t now_ns) {
+    const bool csi_alive = (te.last_csi_ns > 0 && now_ns >= te.last_csi_ns &&
+                            (now_ns - te.last_csi_ns) <= kCsiAliveWindowNs);
+    const bool arp_alive = (te.last_arp_reply_ns > 0 && now_ns >= te.last_arp_reply_ns &&
+                            (now_ns - te.last_arp_reply_ns) <= kArpAliveWindowNs);
+    return csi_alive || arp_alive;
+}
+
+void ActiveProber::notifyCsiActivity(const std::string &mac, const std::string &ip, uint64_t now_ns) {
+    const uint64_t ts = (now_ns == 0) ? monotonicNs() : now_ns;
+    const std::string mac_upper = normalizeMacUpper(mac);
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (auto &te : target_entries_) {
+        const bool match_mac = !mac_upper.empty() && normalizeMacUpper(te.mac_hint) == mac_upper;
+        const bool match_ip = !ip.empty() && te.ip == ip;
+        if (match_mac || match_ip) {
+            te.last_csi_ns = ts;
+            if (te.stats.backoff_level > 0) {
+                DriverAuditLogger::instance().log(
+                    "PROBER", "BACKOFF_RECOVER", te.ip,
+                    "prev_level=" + std::to_string(te.stats.backoff_level) +
+                        " consec_timeouts=" + std::to_string(te.stats.consecutive_timeouts) +
+                        " via=csi_alive");
+                te.stats.backoff_level = 0;
+                te.stats.effective_interval_ms = interval_ms_;
+                te.next_probe_ns = 0;
+                te.backoff_updated_ns = 0;
+            }
+        }
+    }
+}
+
+void ActiveProber::recordArpReplyLocked(const std::string &ip, const std::string &mac, uint64_t now_ns) {
+    const std::string mac_upper = normalizeMacUpper(mac);
+    for (auto &te : target_entries_) {
+        const bool match_ip = !ip.empty() && te.ip == ip;
+        const bool match_mac = !mac_upper.empty() && normalizeMacUpper(te.mac_hint) == mac_upper;
+        if (match_ip || match_mac) {
+            te.last_arp_reply_ns = now_ns;
+            if (te.stats.backoff_level > 0) {
+                DriverAuditLogger::instance().log(
+                    "PROBER", "BACKOFF_RECOVER", te.ip,
+                    "prev_level=" + std::to_string(te.stats.backoff_level) +
+                        " consec_timeouts=" + std::to_string(te.stats.consecutive_timeouts) +
+                        " via=arp_reply");
+                te.stats.backoff_level = 0;
+                te.stats.effective_interval_ms = interval_ms_;
+                te.next_probe_ns = 0;
+                te.backoff_updated_ns = 0;
+            }
+        }
+    }
+}
+
 void ActiveProber::recordTimeoutLocked(const std::string &ip, uint64_t now_ns) {
     ++timeouts_;
     for (auto &te : target_entries_) {
         if (te.ip == ip) {
             ++te.stats.timeouts;
             ++te.stats.consecutive_timeouts;
+            if (isAliveByCsiOrArpLocked(te, now_ns)) {
+                // Thiết bị vẫn phát CSI / trả ARP bình thường -> không hạ nhịp kích thích xuống 1 Hz
+                if (te.stats.backoff_level > 0) {
+                    DriverAuditLogger::instance().log(
+                        "PROBER", "BACKOFF_RECOVER", te.ip,
+                        "prev_level=" + std::to_string(te.stats.backoff_level) +
+                            " consec_timeouts=" + std::to_string(te.stats.consecutive_timeouts) +
+                            " via=csi_or_arp_alive");
+                    te.stats.backoff_level = 0;
+                    te.stats.effective_interval_ms = interval_ms_;
+                    te.next_probe_ns = 0;
+                    te.backoff_updated_ns = 0;
+                }
+                break;
+            }
             const uint32_t next_lvl = nextBackoffLevel(
                 te.stats.backoff_level, te.stats.consecutive_timeouts, now_ns, te.backoff_updated_ns);
             if (next_lvl != te.stats.backoff_level) {
@@ -1101,13 +1173,48 @@ void ActiveProber::drainIcmpReplies(uint64_t now_ns) {
     }
 }
 
+void ActiveProber::drainArpReplies(uint64_t now_ns) {
+#ifdef __linux__
+    if (raw_arp_fd_ < 0) return;
+    uint8_t buf[128];
+    while (true) {
+        sockaddr_ll src{};
+        socklen_t slen = sizeof(src);
+        const ssize_t n = recvfrom(raw_arp_fd_, buf, sizeof(buf), MSG_DONTWAIT,
+                                   reinterpret_cast<sockaddr *>(&src), &slen);
+        if (n <= 0) break;
+        if (static_cast<size_t>(n) < sizeof(ArpPacket)) continue;
+        if (ifindex_ > 0 && src.sll_ifindex != 0 && src.sll_ifindex != ifindex_) continue;
+
+        ArpPacket pkt{};
+        std::memcpy(&pkt, buf, sizeof(ArpPacket));
+        if (ntohs(pkt.ethertype) != ETH_P_ARP ||
+            ntohs(pkt.hw_type) != 1 ||
+            ntohs(pkt.proto_type) != ETH_P_IP ||
+            pkt.hw_size != 6 || pkt.proto_size != 4 ||
+            ntohs(pkt.opcode) != ARPOP_REPLY) {
+            continue;
+        }
+        char ip_buf[INET_ADDRSTRLEN]{};
+        if (!inet_ntop(AF_INET, &pkt.sender_ip, ip_buf, sizeof(ip_buf))) continue;
+        char mac_buf[18]{};
+        std::snprintf(mac_buf, sizeof(mac_buf), "%02X:%02X:%02X:%02X:%02X:%02X",
+                      pkt.sender_mac[0], pkt.sender_mac[1], pkt.sender_mac[2],
+                      pkt.sender_mac[3], pkt.sender_mac[4], pkt.sender_mac[5]);
+        std::lock_guard<std::mutex> lock(mutex_);
+        recordArpReplyLocked(ip_buf, mac_buf, now_ns);
+    }
+#else
+    (void)now_ns;
+#endif
+}
+
 void ActiveProber::expireTimeouts(uint64_t now_ns) {
-    constexpr uint64_t kTimeoutNs = 500000000ULL; // 500 ms
     std::lock_guard<std::mutex> lock(mutex_);
     size_t keep = 0;
     for (size_t i = 0; i < pending_pings_.size(); ++i) {
         if (now_ns > pending_pings_[i].sent_ns &&
-            (now_ns - pending_pings_[i].sent_ns) > kTimeoutNs) {
+            (now_ns - pending_pings_[i].sent_ns) > kIcmpTimeoutNs) {
             recordTimeoutLocked(pending_pings_[i].target_ip, now_ns);
         } else {
             pending_pings_[keep++] = pending_pings_[i];
@@ -1342,6 +1449,7 @@ void ActiveProber::run() {
 
         const uint64_t now_ns = monotonicNs();
         drainIcmpReplies(now_ns);
+        drainArpReplies(now_ns);
         expireTimeouts(now_ns);
 
         const size_t num_targets = std::max<size_t>(1, targets.size());
@@ -1376,11 +1484,13 @@ void ActiveProber::run() {
             bool allow_probe = true;
             uint32_t target_backoff_level = 0;
             bool allow_arp_when_backed_off = false;
+            bool allow_icmp_this_tick = true;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 for (auto &te : target_entries_) {
                     if (te.ip == target_ip) {
                         target_backoff_level = te.stats.backoff_level;
+                        const bool alive_l2_csi = isAliveByCsiOrArpLocked(te, now_ns);
                         if (target_backoff_level > 0) {
                             if (now_ns < te.next_probe_ns) {
                                 allow_probe = false;
@@ -1395,6 +1505,14 @@ void ActiveProber::run() {
                                     te.last_arp_ns = now_ns;
                                 }
                             }
+                        } else if (protocol == "mixed" && alive_l2_csi && te.stats.consecutive_timeouts >= 6) {
+                            // STA chặn/chậm ICMP nhưng vẫn sống qua CSI/ARP -> kiểm tra lại ICMP mỗi 500 ms, nhường nhịp chính cho ARP/UDP
+                            if (te.last_icmp_keepalive_ns > 0 && now_ns >= te.last_icmp_keepalive_ns &&
+                                (now_ns - te.last_icmp_keepalive_ns) < 500000000ULL) {
+                                allow_icmp_this_tick = false;
+                            } else {
+                                te.last_icmp_keepalive_ns = now_ns;
+                            }
                         }
                         break;
                     }
@@ -1404,7 +1522,7 @@ void ActiveProber::run() {
             if (allow_probe) {
                 bool sent = false;
                 uint16_t icmp_seq = 0;
-                if (icmp_fd_ >= 0) {
+                if (icmp_fd_ >= 0 && allow_icmp_this_tick) {
                     sent = sendIcmpProbe(target_ip, &icmp_seq);
                     if (sent) {
                         std::lock_guard<std::mutex> lock(mutex_);
@@ -1464,6 +1582,7 @@ void ActiveProber::run() {
         }
 
         drainIcmpReplies(monotonicNs());
+        drainArpReplies(monotonicNs());
 
         // Lập lịch mốc tuyệt đối TIMER_ABSTIME chống trôi nhịp
         next_tick_ns += step_ns;

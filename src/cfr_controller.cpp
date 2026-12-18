@@ -663,6 +663,8 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
         st.mac = rt.mac;
         st.ip = rt.ip;
         st.bandwidth = rt.bandwidth;
+        st.requested_bandwidth = rt.bandwidth;
+        st.bandwidth_fallback = false;
         const std::string mac_l = toLower(rt.mac);
         std::string p1 = "/sys/kernel/debug/ieee80211/" + phy_ + "/netdev:" + iface_ +
                          "/stations/" + mac_l + "/link-0/cfr_capture";
@@ -717,12 +719,15 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
                       << t.mac << " on " << iface_
                       << ". Auto-adjusting to max available: " << adjusted << '\n';
             t.bandwidth = adjusted;
+            t.bandwidth_fallback = (t.bandwidth < t.requested_bandwidth);
         }
     }
     primary_bw = targets_.front().bandwidth;
 
     profile_ = (cfg.profile == "dataset") ? "dataset" : "demo";
     bandwidth_ = primary_bw;
+    requested_bandwidth_ = targets_.front().requested_bandwidth;
+    bandwidth_fallback_ = false;
     period_ = std::max(0, std::min(cfg.period, 2000));
     method_ = cfg.method;
     probe_interval_ms_ = std::max(1, std::min(cfg.probe_interval_ms, 2000));
@@ -831,24 +836,43 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
 
     // Bật tuần tự cfr_capture cho từng thiết bị trong targets_
     size_t enabled_count = 0;
+    bool any_bw_fallback = false;
     std::string partial_err;
     for (auto &t : targets_) {
-        const std::string cfr_val = "1 " + std::to_string(t.bandwidth) + " " +
+        const int initial_bw = t.bandwidth;
+        const std::string cfr_val = "1 " + std::to_string(initial_bw) + " " +
                                     std::to_string(period_) + " " +
                                     std::to_string(method_);
         if (writeSysfs(t.sta_cfr_path, cfr_val)) {
             t.cfr_enabled = true;
             t.connected = true;
+            if (t.bandwidth_fallback) any_bw_fallback = true;
             ++enabled_count;
         } else if (!cfg.strict_80mhz) {
-            const std::string fallback_val = "1 0 " + std::to_string(period_) + " " +
-                                             std::to_string(method_);
-            if (writeSysfs(t.sta_cfr_path, fallback_val)) {
-                t.bandwidth = 0;
-                t.cfr_enabled = true;
-                t.connected = true;
-                ++enabled_count;
-            } else {
+            bool fallback_ok = false;
+            // Khi driver từ chối bw=2 (ví dụ phymode 9 / link_sta->bandwidth < 2), thử bậc trung gian 40 MHz rồi mới về 20 MHz
+            std::vector<int> candidates;
+            if (initial_bw >= 2) candidates.push_back(1);
+            if (initial_bw >= 1) candidates.push_back(0);
+            for (int fb_bw : candidates) {
+                const std::string fallback_val = "1 " + std::to_string(fb_bw) + " " +
+                                                 std::to_string(period_) + " " +
+                                                 std::to_string(method_);
+                if (writeSysfs(t.sta_cfr_path, fallback_val)) {
+                    t.bandwidth = fb_bw;
+                    t.bandwidth_fallback = (fb_bw < t.requested_bandwidth);
+                    if (t.bandwidth_fallback) any_bw_fallback = true;
+                    t.cfr_enabled = true;
+                    t.connected = true;
+                    ++enabled_count;
+                    fallback_ok = true;
+                    DriverAuditLogger::instance().log("CFR", "BW_FALLBACK", t.mac,
+                        "requested_bw=" + std::to_string(t.requested_bandwidth) +
+                        " active_bw=" + std::to_string(fb_bw));
+                    break;
+                }
+            }
+            if (!fallback_ok) {
                 t.cfr_enabled = false;
                 t.error = "Không cấu hình được cfr_capture tại " + t.sta_cfr_path;
                 partial_err = t.error;
@@ -870,6 +894,8 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
         return false;
     }
     bandwidth_ = targets_.front().bandwidth;
+    requested_bandwidth_ = targets_.front().requested_bandwidth;
+    bandwidth_fallback_ = any_bw_fallback;
 
     relay_fd_ = rfd;
     pid_ = static_cast<int>(getpid());
@@ -1012,11 +1038,15 @@ void CFRController::finalizeSessionMetadata(const std::string &stimulus_json,
             sess_out << "{\"mac\":\"" << targets_[i].mac << "\""
                      << ",\"ip\":\"" << targets_[i].ip << "\""
                      << ",\"bandwidth\":" << targets_[i].bandwidth
+                     << ",\"requested_bandwidth\":" << targets_[i].requested_bandwidth
+                     << ",\"bandwidth_fallback\":" << (targets_[i].bandwidth_fallback ? "true" : "false")
                      << ",\"cfr_enabled\":" << (targets_[i].cfr_enabled ? "true" : "false") << "}";
         }
         sess_out << "]"
                  << ",\"iface\":\"" << iface_ << "\""
                  << ",\"bandwidth\":" << bandwidth_
+                 << ",\"requested_bandwidth\":" << requested_bandwidth_
+                 << ",\"bandwidth_fallback\":" << (bandwidth_fallback_ ? "true" : "false")
                  << ",\"period_ms\":" << period_
                  << ",\"probe_interval_ms\":" << probe_interval_ms_
                  << ",\"probe_protocol\":\"" << probe_protocol_ << "\""
@@ -1035,6 +1065,7 @@ void CFRController::finalizeSessionMetadata(const std::string &stimulus_json,
                  << ",\"frames_partial_bw_amp\":" << parser_stats.frames_partial_bw_amp
                  << ",\"frames_partial_bw_dup\":" << parser_stats.frames_partial_bw_dup
                  << ",\"frames_partial_bw_b23_rescued\":" << parser_stats.frames_partial_bw_b23_rescued
+                 << ",\"frames_partial_bw_single_sb_rescued\":" << parser_stats.frames_partial_bw_single_sb_rescued
                  << "}\n";
     }
 }
@@ -1286,6 +1317,8 @@ CFRCaptureStatus CFRController::getStatus() {
     status.profile = profile_;
     status.pid = pid_;
     status.bandwidth = bandwidth_;
+    status.requested_bandwidth = requested_bandwidth_;
+    status.bandwidth_fallback = bandwidth_fallback_;
     status.period = period_;
     status.probe_interval_ms = probe_interval_ms_;
     status.probe_protocol = probe_protocol_;

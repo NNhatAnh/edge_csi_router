@@ -103,6 +103,11 @@ class ActiveProber {
     static int computeEffectiveIntervalMs(int base_interval_ms, uint32_t backoff_level);
     static uint32_t nextBackoffLevel(uint32_t cur_level, uint32_t consecutive_timeouts,
                                      uint64_t now_ns, uint64_t backoff_updated_ns);
+    void notifyCsiActivity(const std::string &mac, const std::string &ip = "", uint64_t now_ns = 0);
+
+    static constexpr uint64_t kIcmpTimeoutNs = 1500000000ULL;    // 1.500 ms
+    static constexpr uint64_t kCsiAliveWindowNs = 400000000ULL;  // 400 ms
+    static constexpr uint64_t kArpAliveWindowNs = 2000000000ULL; // 2.0 s
 
   private:
     friend struct ProberBackoffTestAccess;
@@ -133,6 +138,9 @@ class ActiveProber {
         uint64_t next_probe_ns = 0;
         uint64_t backoff_updated_ns = 0;
         uint64_t last_arp_ns = 0;
+        uint64_t last_arp_reply_ns = 0;
+        uint64_t last_csi_ns = 0;
+        uint64_t last_icmp_keepalive_ns = 0;
         uint64_t last_reply_ns = 0;
     };
     std::vector<TargetEntry> target_entries_;
@@ -167,9 +175,12 @@ class ActiveProber {
     bool initSockets();
     void closeSockets();
     void drainIcmpReplies(uint64_t now_ns);
+    void drainArpReplies(uint64_t now_ns);
     void expireTimeouts(uint64_t now_ns);
     void recordTimeoutLocked(const std::string &ip, uint64_t now_ns);
     void recordReplyLocked(const std::string &ip, double rtt_ms, uint64_t now_ns);
+    void recordArpReplyLocked(const std::string &ip, const std::string &mac, uint64_t now_ns);
+    static bool isAliveByCsiOrArpLocked(const TargetEntry &te, uint64_t now_ns);
     std::string findMacForIp(const std::string &ip);
     bool sendIcmpProbe(const std::string &ip, uint16_t *out_seq = nullptr);
     bool sendUdpProbe(const std::string &ip);

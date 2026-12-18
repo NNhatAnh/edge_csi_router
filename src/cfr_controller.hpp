@@ -20,6 +20,8 @@ struct CaptureTargetStatus {
     std::string mac;
     std::string ip;
     int bandwidth = 0;
+    int requested_bandwidth = 0;
+    bool bandwidth_fallback = false;
     bool cfr_enabled = false;
     bool connected = true;
     int disconnect_count = 0;
@@ -62,6 +64,8 @@ struct CFRCaptureStatus {
     uint64_t uptime_sec = 0;
     std::string last_error;
     int bandwidth = 0;
+    int requested_bandwidth = 0;
+    bool bandwidth_fallback = false;
     int period = 10;
     int probe_interval_ms = 10;
     std::string probe_protocol = "mixed";
@@ -142,6 +146,8 @@ class CFRController {
 
     std::string profile_ = "demo";
     int bandwidth_ = 0;
+    int requested_bandwidth_ = 0;
+    bool bandwidth_fallback_ = false;
     int period_ = 10;
     int method_ = 0;
     int probe_interval_ms_ = 10;
