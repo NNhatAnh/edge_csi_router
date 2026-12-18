@@ -42,6 +42,7 @@ class WebServer {
     static double computeSlidingFps(std::deque<uint64_t> &frame_times_ns, uint64_t now_ns);
 
   private:
+    friend struct WebServerTestAccess;
     struct RawSubscriber {
         std::mutex mutex;
         std::condition_variable cv;

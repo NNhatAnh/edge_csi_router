@@ -111,6 +111,63 @@ size_t CSIData::tonesPerChain() const {
     return chains.empty() ? 0 : chains.front().amplitudes.size();
 }
 
+CSIData makeRescued20MHzSubbandFrame(const CSIData &src, int block_idx) {
+    CSIData out = src;
+    out.chains.clear();
+    if (block_idx < 0 || block_idx > 3 || src.chains.empty()) {
+        return out;
+    }
+
+    out.channel_bw = 0;
+    out.packet_bw = 0;
+    out.subband_mask = 1;
+    out.is_partial_bw = false;
+    out.doppler_b23_usable = true;
+    out.usable_20mhz_block = static_cast<int8_t>(block_idx);
+    out.csi_frequency_mhz =
+        (src.csi_frequency_mhz > 0.0f)
+            ? (src.csi_frequency_mhz - 30.0f + static_cast<float>(block_idx) * 20.0f)
+            : 5220.0f;
+
+    const size_t start = static_cast<size_t>(block_idx) * 53;
+    out.chains.resize(src.chains.size());
+    for (size_t c = 0; c < src.chains.size(); ++c) {
+        const auto &sc = src.chains[c];
+        auto &dc = out.chains[c];
+
+        dc.amplitudes.resize(54, 0.0f);
+        if (sc.amplitudes.size() >= start + 53) {
+            std::copy(sc.amplitudes.begin() + static_cast<std::ptrdiff_t>(start),
+                      sc.amplitudes.begin() + static_cast<std::ptrdiff_t>(start + 53),
+                      dc.amplitudes.begin());
+        }
+        dc.amplitudes[53] = 0.0f;
+
+        if (sc.i.size() >= start + 53) {
+            dc.i.resize(54, 0);
+            std::copy(sc.i.begin() + static_cast<std::ptrdiff_t>(start),
+                      sc.i.begin() + static_cast<std::ptrdiff_t>(start + 53),
+                      dc.i.begin());
+            dc.i[53] = 0;
+        }
+        if (sc.q.size() >= start + 53) {
+            dc.q.resize(54, 0);
+            std::copy(sc.q.begin() + static_cast<std::ptrdiff_t>(start),
+                      sc.q.begin() + static_cast<std::ptrdiff_t>(start + 53),
+                      dc.q.begin());
+            dc.q[53] = 0;
+        }
+        if (sc.phases.size() >= start + 53) {
+            dc.phases.resize(54, 0.0f);
+            std::copy(sc.phases.begin() + static_cast<std::ptrdiff_t>(start),
+                      sc.phases.begin() + static_cast<std::ptrdiff_t>(start + 53),
+                      dc.phases.begin());
+            dc.phases[53] = 0.0f;
+        }
+    }
+    return out;
+}
+
 std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const {
     std::ostringstream json;
     json << std::setprecision(7)

@@ -1,5 +1,6 @@
 #include "cfr_controller.hpp"
 #include "driver_audit_logger.hpp"
+#include "prober.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -734,6 +735,7 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     probe_protocol_ = (cfg.probe_protocol == "icmp") ? "icmp" : "mixed";
     record_raw_ = cfg.record_raw;
     strict_80mhz_ = cfg.strict_80mhz;
+    strict_80mhz_fast_.store(cfg.strict_80mhz, std::memory_order_relaxed);
     filter_mac_ = cfg.filter_mac;
     lease_sec_ = std::max(0, cfg.lease_sec);
 
@@ -836,7 +838,6 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
 
     // Bật tuần tự cfr_capture cho từng thiết bị trong targets_
     size_t enabled_count = 0;
-    bool any_bw_fallback = false;
     std::string partial_err;
     for (auto &t : targets_) {
         const int initial_bw = t.bandwidth;
@@ -846,7 +847,6 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
         if (writeSysfs(t.sta_cfr_path, cfr_val)) {
             t.cfr_enabled = true;
             t.connected = true;
-            if (t.bandwidth_fallback) any_bw_fallback = true;
             ++enabled_count;
         } else if (!cfg.strict_80mhz) {
             bool fallback_ok = false;
@@ -861,7 +861,6 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
                 if (writeSysfs(t.sta_cfr_path, fallback_val)) {
                     t.bandwidth = fb_bw;
                     t.bandwidth_fallback = (fb_bw < t.requested_bandwidth);
-                    if (t.bandwidth_fallback) any_bw_fallback = true;
                     t.cfr_enabled = true;
                     t.connected = true;
                     ++enabled_count;
@@ -893,9 +892,8 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
         last_error_ = partial_err.empty() ? "Failed to enable cfr_capture for all targets" : partial_err;
         return false;
     }
-    bandwidth_ = targets_.front().bandwidth;
-    requested_bandwidth_ = targets_.front().requested_bandwidth;
-    bandwidth_fallback_ = any_bw_fallback;
+    std::string bw_list;
+    summarizeTargetBandwidths(targets_, bandwidth_, requested_bandwidth_, bandwidth_fallback_, bw_list);
 
     relay_fd_ = rfd;
     pid_ = static_cast<int>(getpid());
@@ -908,6 +906,7 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     DriverAuditLogger::instance().log("CFR", "START_COMPLETE", target_mac_,
         "mode=" + capture_mode_ + " enabled=" + std::to_string(enabled_count) + "/" + std::to_string(targets_.size()) +
         " direct_fd=" + std::to_string(relay_fd_) + " bw=" + std::to_string(bandwidth_) +
+        (targets_.size() > 1 ? (" targets_bw=" + bw_list) : "") +
         " profile=" + profile_);
 
     std::cout << "[CFR] Direct cfr_capture0 started (FD=" << relay_fd_
@@ -1455,6 +1454,26 @@ std::vector<int> CFRController::getAvailableBandwidths(const std::string &iface,
                 station_max_bw = 0;
             }
         }
+
+        // Đối chiếu băng thông đàm phán thực tế (max_STA_phymode) để tránh hứa ảo 80 MHz cho STA phymode 9 (40 MHz)
+        if (station_max_bw > 0) {
+            std::string hcmd = "hostapd_cli -i " + test_iface + " sta " + mac_lower + " 2>/dev/null";
+            FILE *hpipe = popen(hcmd.c_str(), "r");
+            if (hpipe) {
+                char hbuf[256];
+                while (fgets(hbuf, sizeof(hbuf), hpipe)) {
+                    std::string hline(hbuf);
+                    if (hline.rfind("max_STA_phymode=", 0) == 0) {
+                        const int neg_bw = ActiveProber::parseMaxStaPhymodeBw(hline);
+                        if (neg_bw >= 0) {
+                            station_max_bw = std::min(station_max_bw, neg_bw);
+                        }
+                        break;
+                    }
+                }
+                pclose(hpipe);
+            }
+        }
     }
 
     int effective_max = std::min(iface_max_bw, station_max_bw);
@@ -1500,4 +1519,30 @@ std::string CFRController::getLatestCaptureFilePath(size_t *file_size,
         return target_path;
     }
     return "";
+}
+
+void CFRController::summarizeTargetBandwidths(const std::vector<CaptureTargetStatus> &targets,
+                                              int &out_bw, int &out_req_bw,
+                                              bool &out_fallback, std::string &out_bw_list) {
+    out_bw = 0;
+    out_req_bw = 0;
+    out_fallback = false;
+    out_bw_list.clear();
+    if (targets.empty()) return;
+
+    int max_active_bw = 0;
+    int max_req_bw = 0;
+    bool has_enabled = false;
+    for (const auto &t : targets) {
+        if (!out_bw_list.empty()) out_bw_list += "/";
+        out_bw_list += std::to_string(t.cfr_enabled ? t.bandwidth : -1);
+        if (t.bandwidth_fallback) out_fallback = true;
+        if (t.cfr_enabled) {
+            if (!has_enabled || t.bandwidth > max_active_bw) max_active_bw = t.bandwidth;
+            if (!has_enabled || t.requested_bandwidth > max_req_bw) max_req_bw = t.requested_bandwidth;
+            has_enabled = true;
+        }
+    }
+    out_bw = has_enabled ? max_active_bw : targets.front().bandwidth;
+    out_req_bw = has_enabled ? max_req_bw : targets.front().requested_bandwidth;
 }

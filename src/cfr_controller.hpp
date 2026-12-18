@@ -3,6 +3,7 @@
 
 #include "csi_parser.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <fstream>
@@ -103,6 +104,7 @@ class CFRController {
                                  const CSIParser::Stats &parser_stats);
     bool isRunning();
     bool isCapturingLive() const;
+    bool isStrict80Mhz() const { return strict_80mhz_fast_.load(std::memory_order_relaxed); }
     int getRelayFd() const;
     ssize_t readRelay(uint8_t *buf, size_t max_bytes, int timeout_ms);
     void onRawBytesRead(const uint8_t *buf, size_t len);
@@ -124,6 +126,9 @@ class CFRController {
     static std::string getHwFromIface(const std::string &iface);
     static std::string getMacDevFromIface(const std::string &iface);
     static float getFrequencyFromIface(const std::string &iface);
+    static void summarizeTargetBandwidths(const std::vector<CaptureTargetStatus> &targets,
+                                        int &out_bw, int &out_req_bw,
+                                        bool &out_fallback, std::string &out_bw_list);
 
   private:
     mutable std::mutex mutex_;
@@ -155,6 +160,7 @@ class CFRController {
     bool record_raw_ = false;
     bool recording_active_ = false;
     bool strict_80mhz_ = false;
+    std::atomic<bool> strict_80mhz_fast_{false};
     bool filter_mac_ = false;
     int lease_sec_ = 0;
 

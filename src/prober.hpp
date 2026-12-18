@@ -103,6 +103,7 @@ class ActiveProber {
     static int computeEffectiveIntervalMs(int base_interval_ms, uint32_t backoff_level);
     static uint32_t nextBackoffLevel(uint32_t cur_level, uint32_t consecutive_timeouts,
                                      uint64_t now_ns, uint64_t backoff_updated_ns);
+    static int parseMaxStaPhymodeBw(const std::string &line);
     void notifyCsiActivity(const std::string &mac, const std::string &ip = "", uint64_t now_ns = 0);
 
     static constexpr uint64_t kIcmpTimeoutNs = 1500000000ULL;    // 1.500 ms
