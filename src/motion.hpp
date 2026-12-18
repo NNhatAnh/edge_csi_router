@@ -34,6 +34,7 @@ class MotionDetector {
     // Đầu ra tiền xử lý dùng chung 100 Hz (đã lọc chống aliasing 40 Hz khi packet_rate > 110 Hz)
     size_t getShared100HzWindow(double span_s, std::vector<SharedFrontendFrame> &out) const;
     bool isMotionGateOpen(float gate_db = 4.5f, double span_s = 5.0) const;
+    float getLatestSpectralSpread(double span_s = 1.2) const;
     double getActiveFsHz() const { return active_fs_hz_; }
     double getRawPacketRateHz() const { return last_raw_rate_hz_; }
 

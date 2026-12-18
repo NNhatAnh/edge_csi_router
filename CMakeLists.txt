@@ -26,6 +26,7 @@ add_executable(edge_csi_daemon
   src/wave_detector.cpp
   src/distance_estimator.cpp
   src/link_stability_estimator.cpp
+  src/pet_human_classifier.cpp
 )
 
 target_include_directories(edge_csi_daemon PRIVATE src)

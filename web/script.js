@@ -8,6 +8,7 @@ const i18n = {
         nav_workspace: 'WORKSPACE',
         tab_overview: 'Wi-Fi Sensing',
         tab_gesture_v: 'Demo Wi-Fi Sensing',
+        tab_pet_human: 'Thú cưng · Người',
         btn_v_reset: 'Vẽ lại / Reset',
         sidebar_footer: 'Edge processing<br>Local network only',
         topbar_eyebrow: 'ĐO ĐẠC ROUTER / GIÁM SÁT CSI',
@@ -37,7 +38,8 @@ const i18n = {
         btn_calibrate: 'Hiệu chuẩn',
         metric_presence: 'CHUYỂN ĐỘNG & CỬ CHỈ',
         opt_empty_room: 'Tĩnh lặng',
-        opt_human_moving: 'Có di chuyển',
+        opt_human_moving: 'Người',
+        opt_pet_moving: 'Thú cưng',
         regime_macro: 'VĨ MÔ · DOPPLER 42S',
         regime_calib: 'ĐANG HIỆU CHUẨN',
         chart_tab_motion: 'Đường Doppler (dB)',
@@ -57,9 +59,12 @@ const i18n = {
         caption_waiting_csi: 'Chờ dữ liệu CSI',
         caption_framerate: 'Tốc độ nhận gần nhất',
         presence_moving: 'CÓ CHUYỂN ĐỘNG',
+        presence_human: 'CÓ NGƯỜI',
+        presence_pet: 'THÚ CƯNG',
         presence_empty: 'TĨNH LẶNG',
         presence_calibrating: 'ĐANG HIỆU CHUẨN',
         caption_moving: 'Phát hiện chuyển động người / bước đi / cử động',
+        caption_pet: 'Che khuất thấp · tán xạ hẹp · bùng phát nhanh',
         caption_empty: 'Không phát hiện chuyển động vĩ mô',
         caption_calibrating: 'Đang tích lũy tín hiệu Doppler để hiệu chuẩn nền',
         label_chain: 'CHAIN',
@@ -184,7 +189,8 @@ const i18n = {
         // Views
         views: {
             overview: { title: 'Wi-Fi Sensing', kicker: 'ROUTER TELEMETRY / CSI MONITOR', chart: 'Biến thiên mức độ chuyển động (Motion Score)' },
-            gesture_v: { title: 'Demo công nghệ Wi-Fi Sensing', kicker: 'GESTURE TELEMETRY', chart: 'Biến thiên cử chỉ & Nhận diện' }
+            gesture_v: { title: 'Demo công nghệ Wi-Fi Sensing', kicker: 'GESTURE TELEMETRY', chart: 'Biến thiên cử chỉ & Nhận diện' },
+            pet_human: { title: 'Thú cưng · Người', kicker: 'PET / HUMAN CSI CLASSIFICATION', chart: 'Xác suất phân loại theo thời gian' }
         }
     },
     en: {
@@ -192,6 +198,7 @@ const i18n = {
         nav_workspace: 'WORKSPACE',
         tab_overview: 'Wi-Fi Sensing',
         tab_gesture_v: 'Demo Wi-Fi Sensing',
+        tab_pet_human: 'Pet · Human',
         btn_v_reset: 'Redraw / Reset',
         sidebar_footer: 'Edge processing<br>Local network only',
         topbar_eyebrow: 'ROUTER TELEMETRY / CSI MONITOR',
@@ -221,7 +228,8 @@ const i18n = {
         btn_calibrate: 'Calibrate',
         metric_presence: 'MOTION & ACTIVITY',
         opt_empty_room: 'Static',
-        opt_human_moving: 'Moving',
+        opt_human_moving: 'Human',
+        opt_pet_moving: 'Pet',
         regime_macro: 'MACRO · DOPPLER 42S',
         regime_calib: 'CALIBRATING',
         chart_tab_motion: 'Doppler Line (dB)',
@@ -241,9 +249,12 @@ const i18n = {
         caption_waiting_csi: 'Waiting for CSI data',
         caption_framerate: 'Latest received rate',
         presence_moving: 'MOTION DETECTED',
+        presence_human: 'HUMAN',
+        presence_pet: 'PET',
         presence_empty: 'STATIC',
         presence_calibrating: 'CALIBRATING',
         caption_moving: 'Detected body movement / walking / gestures',
+        caption_pet: 'Low shadowing · narrow scatter · burst kinematics',
         caption_empty: 'Static channel · No macro motion detected',
         caption_calibrating: 'Accumulating Doppler baseline for analysis',
         label_chain: 'CHAIN',
@@ -368,7 +379,8 @@ const i18n = {
         // Views
         views: {
             overview: { title: 'Wi-Fi Sensing', kicker: 'ROUTER TELEMETRY / CSI MONITOR', chart: 'Motion Score Activity' },
-            gesture_v: { title: 'V-Gesture Recognition', kicker: 'GESTURE TELEMETRY', chart: 'Confidence Score & Trajectory' }
+            gesture_v: { title: 'V-Gesture Recognition', kicker: 'GESTURE TELEMETRY', chart: 'Confidence Score & Trajectory' },
+            pet_human: { title: 'Pet · Human', kicker: 'PET / HUMAN CSI CLASSIFICATION', chart: 'Classification probability over time' }
         }
     }
 };
@@ -450,6 +462,8 @@ const domElements = {
     presenceRegimeChip: document.getElementById('presence-regime-chip'),
     optPresenceEmpty: document.getElementById('opt-presence-empty'),
     optPresenceMoving: document.getElementById('opt-presence-moving'),
+    optPresencePet: document.getElementById('opt-presence-pet'),
+    petHumanRoleSelect: document.getElementById('pet-human-role-select'),
     presenceValue: document.getElementById('presence-value'),
     presenceDetailChip: document.getElementById('presence-detail-chip'),
     presenceCaption: document.getElementById('presence-caption'),
@@ -536,6 +550,9 @@ let multiSummaryData = null;
 let multiDopplerMap = {};
 let multiMotionHistory = {};
 let multiLastRenderKey = '';
+let petTimelineHistory = [];
+let petEventHistory = [];
+let petLastEventState = '';
 let userModeSwitchAt = 0;
 let lastDopplerSig = '';
 let lastRenderedMultiSig = '';
@@ -545,8 +562,300 @@ function scheduleRender() {
         renderRequested = true;
         requestAnimationFrame(() => {
             renderRequested = false;
-            if (document.hidden || activeView === 'gesture_v') return; // Không tốn CPU render canvas khi tab ẩn hoặc đang xem tab V
+            if (document.hidden || activeView === 'gesture_v' || activeView === 'pet_human') return;
             drawCurrent();
+        });
+    }
+}
+
+function renderPetHumanCurrentView() {
+    if (cfrState.capture_mode === 'multi' && multiSummaryData?.capture_mode === 'multi') {
+        renderPetHumanPanel(multiSummaryData, 'multi');
+    } else if (latestFrame) {
+        renderPetHumanPanel(latestFrame, 'single');
+    }
+}
+
+function renderPetHumanPanel(data, source) {
+    if (!data) return;
+    const isMulti = source === 'multi';
+    const frame = isMulti ? (data.fusion || {}) : data;
+    const status = frame.presence_status || 'calibrating';
+    const targetClass = frame.target_class || 'none';
+    const human = Math.round(Math.max(0, Math.min(1, Number(frame.human_confidence) || 0)) * 100);
+    const pet = Math.round(Math.max(0, Math.min(1, Number(frame.pet_confidence) || 0)) * 100);
+    const rssiDrop = Number(frame.rssi_drop_db) || 0;
+    const losDrop = Number(frame.los_drop) || 0;
+    const affectedToneRatio = Number(frame.affected_tone_ratio) || 0;
+    const scatter = Number(frame.csi_ratio_scatter) || 0;
+    const spectralSpread = Number(frame.doppler_spectral_spread) || 0;
+    const accel = Number(frame.doppler_accel_mps2) || 0;
+    const highLowRatio = Number(frame.high_low_ratio) || 0;
+
+    let verdict = 'uncertain';
+    if (status === 'calibrating') verdict = 'calibrating';
+    else if (status === 'empty_room' || (!frame.presence_detected && targetClass === 'none')) verdict = 'empty';
+    else if (targetClass === 'human') verdict = 'human';
+    else if (targetClass === 'pet') verdict = 'pet';
+    else if (targetClass === 'uncertain') verdict = 'uncertain';
+    else if (status === 'human_moving') verdict = 'human';
+    else if (status === 'pet_moving') verdict = 'pet';
+    else if (!frame.presence_detected) verdict = 'empty';
+
+    const labels = currentLang === 'vi'
+        ? { calibrating: 'ĐANG HIỆU CHUẨN', empty: 'TĨNH LẶNG', human: 'CÓ NGƯỜI', pet: 'THÚ CƯNG', uncertain: 'CHƯA RÕ' }
+        : { calibrating: 'CALIBRATING', empty: 'EMPTY ROOM', human: 'HUMAN', pet: 'PET', uncertain: 'UNCERTAIN' };
+    const classes = {
+        calibrating: 'motion-chip',
+        empty: 'motion-chip chip-idle',
+        human: 'motion-chip chip-moving',
+        pet: 'motion-chip chip-pet',
+        uncertain: 'motion-chip'
+    };
+    const title = document.getElementById('pet-hero-title');
+    const badge = document.getElementById('pet-hero-badge');
+    const subtitle = document.getElementById('pet-hero-sub');
+    const sourceBadge = document.getElementById('pet-tab-source-badge');
+    if (title) title.textContent = labels[verdict];
+    if (badge) {
+        badge.textContent = labels[verdict];
+        badge.className = classes[verdict];
+    }
+    if (subtitle) {
+        subtitle.textContent = isMulti
+            ? (currentLang === 'vi' ? 'Đang hiển thị kết quả hợp nhất từ các TX đang thu.' : 'Showing the fused result from active TX devices.')
+            : (currentLang === 'vi' ? 'Đang hiển thị kết quả phân loại của thiết bị TX đơn.' : 'Showing the single-TX classification result.');
+    }
+    if (sourceBadge) {
+        sourceBadge.textContent = isMulti
+            ? (currentLang === 'vi' ? 'MULTI-TX · FUSION' : 'MULTI-TX · FUSION')
+            : (currentLang === 'vi' ? 'SINGLE-TX' : 'SINGLE-TX');
+        sourceBadge.className = `motion-chip${isMulti ? ' chip-moving' : ''}`;
+    }
+
+    const humanLabel = document.getElementById('pet-human-pct-lbl');
+    const petLabel = document.getElementById('pet-pet-pct-lbl');
+    const humanBar = document.getElementById('pet-prob-human-bar');
+    const petBar = document.getElementById('pet-prob-pet-bar');
+    if (humanLabel) humanLabel.textContent = `${human}%`;
+    if (petLabel) petLabel.textContent = `${pet}%`;
+    if (humanBar) humanBar.style.width = `${human}%`;
+    if (petBar) petBar.style.width = `${pet}%`;
+
+    const hlBadge = document.getElementById('pet-hl-badge');
+    if (hlBadge) {
+        hlBadge.hidden = !isMulti || highLowRatio <= 0;
+        hlBadge.textContent = `H/L: ${highLowRatio.toFixed(2)}x`;
+    }
+
+    const updateFeature = (valueId, barId, value, text, normalized) => {
+        const valueEl = document.getElementById(valueId);
+        const barEl = document.getElementById(barId);
+        if (valueEl) valueEl.textContent = text;
+        if (barEl) barEl.style.width = `${Math.max(0, Math.min(100, normalized))}%`;
+    };
+    updateFeature('pet-val-rssi', 'pet-bar-rssi', rssiDrop, `${rssiDrop.toFixed(2)} dB`, rssiDrop / 6 * 100);
+    updateFeature('pet-val-los', 'pet-bar-los', losDrop, losDrop.toFixed(3), losDrop / 0.3 * 100);
+    updateFeature(
+        'pet-val-scatter',
+        'pet-bar-scatter',
+        scatter,
+        `${Math.round(Math.max(0, affectedToneRatio) * 100)}% · ${scatter.toFixed(3)}`,
+        affectedToneRatio * 100
+    );
+    updateFeature(
+        'pet-val-doppler',
+        'pet-bar-doppler',
+        spectralSpread,
+        `${Math.round(Math.max(0, spectralSpread) * 100)}% · ${accel.toFixed(1)} m/s²`,
+        spectralSpread * 100
+    );
+
+    if (isMulti) renderPetMultiTable(data.devices);
+    else renderPetMultiTable([]);
+
+    const now = performance.now();
+    const lastPoint = petTimelineHistory[petTimelineHistory.length - 1];
+    if (!lastPoint || now - lastPoint.time >= 80) {
+        petTimelineHistory.push({
+            time: now,
+            human,
+            pet,
+            rssi: Math.max(0, Math.min(100, rssiDrop / 6 * 100))
+        });
+        if (petTimelineHistory.length > 180) petTimelineHistory.shift();
+    }
+
+    const eventState = `${verdict}:${targetClass}`;
+    if (eventState !== petLastEventState) {
+        petLastEventState = eventState;
+        petEventHistory.unshift({
+            time: new Date().toLocaleTimeString(),
+            verdict: labels[verdict],
+            detail: `H ${human}% · P ${pet}% · ΔRSSI ${rssiDrop.toFixed(1)} dB`
+        });
+        if (petEventHistory.length > 20) petEventHistory.pop();
+        renderPetEventLog();
+    }
+
+    if (activeView === 'pet_human') drawPetTimeline();
+}
+
+function renderPetMultiTable(devices) {
+    const panel = document.getElementById('pet-multi-card');
+    const body = document.getElementById('pet-multi-table-body');
+    if (!panel || !body) return;
+    const rows = Array.isArray(devices) ? devices : [];
+    panel.hidden = rows.length < 2;
+    body.replaceChildren();
+    rows.forEach((device, index) => {
+        const row = document.createElement('tr');
+        const role = device.tx_role === 'high' ? 'Cao' : (device.tx_role === 'low' ? 'Thấp' : 'Tự động');
+        const values = [
+            `TX${index + 1}`,
+            role,
+            device.target_class || device.presence_status || '—',
+            `${(Number(device.rssi_drop_db) || 0).toFixed(1)} dB`,
+            (Number(device.los_drop) || 0).toFixed(3),
+            `${Math.round((Number(device.affected_tone_ratio) || 0) * 100)}%`,
+            (Number(device.csi_ratio_scatter) || 0).toFixed(3),
+            `${Math.round((Number(device.doppler_spectral_spread) || 0) * 100)}%`
+        ];
+        values.forEach(value => {
+            const cell = document.createElement('td');
+            cell.textContent = value;
+            row.appendChild(cell);
+        });
+        body.appendChild(row);
+    });
+}
+
+function renderPetEventLog() {
+    const log = document.getElementById('pet-event-log');
+    if (!log) return;
+    log.replaceChildren();
+    if (petEventHistory.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'pet-log-empty';
+        empty.textContent = currentLang === 'vi' ? 'Chưa có sự kiện chuyển trạng thái nào được ghi nhận.' : 'No state changes recorded yet.';
+        log.appendChild(empty);
+        return;
+    }
+    petEventHistory.forEach(event => {
+        const row = document.createElement('div');
+        row.className = 'pet-log-row';
+        const time = document.createElement('span');
+        time.textContent = event.time;
+        const verdict = document.createElement('strong');
+        verdict.textContent = event.verdict;
+        const detail = document.createElement('span');
+        detail.textContent = event.detail;
+        row.append(time, verdict, detail);
+        log.appendChild(row);
+    });
+}
+
+function drawPetTimeline() {
+    const chart = document.getElementById('pet-timeline-chart');
+    if (!chart || !petTimelineHistory.length) return;
+    const bounds = chart.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return;
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const width = Math.floor(bounds.width * ratio);
+    const height = Math.floor(bounds.height * ratio);
+    if (chart.width !== width || chart.height !== height) {
+        chart.width = width;
+        chart.height = height;
+    }
+    const ctx = chart.getContext('2d');
+    ctx.clearRect(0, 0, width, height);
+    ctx.font = `${10 * ratio}px "DM Mono", monospace`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+
+    [0, 25, 50, 75, 100].forEach(value => {
+        const y = height - value / 100 * height;
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.16)';
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+    });
+    [42, 58].forEach(value => {
+        const y = height - value / 100 * height;
+        ctx.strokeStyle = 'rgba(248, 250, 252, 0.48)';
+        ctx.setLineDash([4 * ratio, 4 * ratio]);
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(width, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+    });
+
+    const series = [
+        { key: 'human', color: '#ff7f9d' },
+        { key: 'pet', color: '#fbbf24' },
+        { key: 'rssi', color: '#38bdf8' }
+    ];
+    series.forEach(line => {
+        ctx.strokeStyle = line.color;
+        ctx.lineWidth = 2 * ratio;
+        ctx.beginPath();
+        petTimelineHistory.forEach((point, index) => {
+            const x = petTimelineHistory.length < 2
+                ? width
+                : index / (petTimelineHistory.length - 1) * width;
+            const y = height - Math.max(0, Math.min(100, point[line.key])) / 100 * height;
+            if (index === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+    });
+}
+
+function initPetHumanControls() {
+    const roleSelects = Array.from(document.querySelectorAll('.pet-human-role-select'));
+    roleSelects.forEach(select => {
+        if (select.dataset.wired) return;
+        select.dataset.wired = '1';
+        select.addEventListener('change', async () => {
+            roleSelects.forEach(other => { other.value = select.value; });
+            try {
+                const response = await fetch('/api/pet_human/roles', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ mode: select.value })
+                });
+                if (!response.ok) throw new Error(`Role update failed: ${await response.text()}`);
+            } catch (error) {
+                console.error('Unable to update pet/human TX roles', error);
+                if (typeof showToast === 'function') {
+                    showToast(currentLang === 'vi' ? 'Không thể cập nhật vai trò TX.' : 'Unable to update TX roles.', 'error');
+                }
+            }
+        });
+    });
+
+    const calibrate = document.getElementById('pet-tab-cal-btn');
+    if (calibrate && !calibrate.dataset.wired) {
+        calibrate.dataset.wired = '1';
+        calibrate.addEventListener('click', requestCalibration);
+    }
+    const config = document.getElementById('pet-tab-config-btn');
+    if (config && !config.dataset.wired) {
+        config.dataset.wired = '1';
+        config.addEventListener('click', async () => {
+            await setView('overview');
+            document.getElementById('cfr-panel')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        });
+    }
+    const clearLog = document.getElementById('pet-clear-log-btn');
+    if (clearLog && !clearLog.dataset.wired) {
+        clearLog.dataset.wired = '1';
+        clearLog.addEventListener('click', () => {
+            petEventHistory = [];
+            petLastEventState = '';
+            renderPetEventLog();
         });
     }
 }
@@ -813,12 +1122,21 @@ function updatePresenceUI(frame) {
     const status = frame.presence_status || 'calibrating';
     const macroActivity = frame.macro_activity || 'none';
     const motionScore = Number(frame.motion_score) || 0;
+    const targetClass = frame.target_class || 'none';
+    const humanConfPct = Math.round((Number(frame.human_confidence) || 0) * 100);
+    const petConfPct = Math.round((Number(frame.pet_confidence) || 0) * 100);
+    const rssiDrop = Number(frame.rssi_drop_db) || 0;
+    const toneRatioPct = Math.round((Number(frame.affected_tone_ratio) || 0) * 100);
+    const specSpreadPct = Math.round((Number(frame.doppler_spectral_spread) || 0) * 100);
 
     if (domElements.optPresenceEmpty) {
         domElements.optPresenceEmpty.className = 'presence-opt-pill' + (status === 'empty_room' ? ' active-empty' : '');
     }
     if (domElements.optPresenceMoving) {
         domElements.optPresenceMoving.className = 'presence-opt-pill' + (status === 'human_moving' ? ' active-moving' : '');
+    }
+    if (domElements.optPresencePet) {
+        domElements.optPresencePet.className = 'presence-opt-pill' + (status === 'pet_moving' ? ' active-pet' : '');
     }
 
     if (domElements.presenceRegimeChip) {
@@ -832,22 +1150,41 @@ function updatePresenceUI(frame) {
     }
 
     if (domElements.presenceValue && domElements.presenceDetailChip && domElements.presenceCaption) {
-        if (status === 'human_moving') {
+        if (status === 'pet_moving') {
+            const dopVel = Number(frame.doppler_velocity_mps) || 0;
+            domElements.presenceValue.textContent = t('presence_pet');
+            domElements.presenceDetailChip.className = 'motion-chip motion-pet';
+            domElements.presenceDetailChip.textContent = petConfPct > 0
+                ? `PET ${petConfPct}%`
+                : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : 'PET');
+            domElements.presenceCaption.textContent = currentLang === 'vi'
+                ? `Thú cưng (${petConfPct}%) · ΔRSSI ${rssiDrop.toFixed(1)}dB · Tone ${toneRatioPct}% · Phổ ${specSpreadPct}%`
+                : `Pet (${petConfPct}%) · ΔRSSI ${rssiDrop.toFixed(1)}dB · Tones ${toneRatioPct}% · Spread ${specSpreadPct}%`;
+        } else if (status === 'human_moving') {
             const isWave = macroActivity === 'waving' || Boolean(frame.wave_detected);
             const dopHz = Number(frame.doppler_hz) || 0;
             const dopVel = Number(frame.doppler_velocity_mps) || 0;
             const dopScore = Number(frame.doppler_score) || 0;
             domElements.presenceValue.textContent = isWave
                 ? (currentLang === 'vi' ? 'Vẫy tay!' : 'Waving!')
-                : (currentLang === 'vi' ? 'Có di chuyển' : 'Moving');
+                : (targetClass === 'human' ? t('presence_human') : (currentLang === 'vi' ? 'Có di chuyển' : 'Moving'));
             domElements.presenceDetailChip.className = 'motion-chip motion-active';
             domElements.presenceDetailChip.textContent = isWave
                 ? 'WAVE'
-                : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : `DFS ${dopScore.toFixed(2)}`);
+                : (targetClass === 'human' && humanConfPct > 0
+                    ? `NGƯỜI ${humanConfPct}%`
+                    : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : `DFS ${dopScore.toFixed(2)}`));
+            if (currentLang !== 'vi' && !isWave && targetClass === 'human' && humanConfPct > 0) {
+                domElements.presenceDetailChip.textContent = `HUMAN ${humanConfPct}%`;
+            }
             if (isWave) {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
                     ? `Phát hiện vẫy tay (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`
                     : `Hand-wave detected (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`;
+            } else if (targetClass === 'human' && humanConfPct > 0) {
+                domElements.presenceCaption.textContent = currentLang === 'vi'
+                    ? `Người (${humanConfPct}%) · ΔRSSI ${rssiDrop.toFixed(1)}dB · Tone ${toneRatioPct}% · Phổ ${specSpreadPct}%`
+                    : `Human (${humanConfPct}%) · ΔRSSI ${rssiDrop.toFixed(1)}dB · Tones ${toneRatioPct}% · Spread ${specSpreadPct}%`;
             } else if (Math.abs(dopHz) >= 4) {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
                     ? `Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`
@@ -901,8 +1238,12 @@ function updateDomMetrics(frame, isNewFrame, now) {
             motionChipEl.textContent = currentLang === 'vi' ? 'CHỜ NỀN' : 'CALIB';
         } else {
             const score = Number(frame.motion_score) || 0;
-            const isMoving = Boolean(frame.presence_detected && frame.presence_status === 'human_moving') || (score >= thresHigh);
-            if (isMoving) {
+            const isPet = frame.presence_status === 'pet_moving' || frame.target_class === 'pet';
+            const isMoving = Boolean(frame.presence_detected && (frame.presence_status === 'human_moving' || frame.presence_status === 'pet_moving')) || (score >= thresHigh);
+            if (isPet && isMoving) {
+                motionChipEl.className = 'motion-chip motion-pet';
+                motionChipEl.textContent = 'PET';
+            } else if (isMoving) {
                 motionChipEl.className = 'motion-chip motion-active';
                 motionChipEl.textContent = currentLang === 'vi' ? 'ĐỘNG' : 'MOTION';
             } else {
@@ -1617,6 +1958,7 @@ async function setView(view) {
     const metricGrid = document.querySelector('.metric-grid');
     const chartPanel = document.getElementById('chart-panel');
     const gestureVPanel = document.getElementById('gesture-v-panel');
+    const petHumanPanel = document.getElementById('pet-human-panel');
 
     const overviewTechPanel = document.getElementById('overview-tech-panel');
     const multiWorkspace = document.getElementById('multi-tx-workspace');
@@ -1631,9 +1973,21 @@ async function setView(view) {
         if (chartPanel) { chartPanel.hidden = true; chartPanel.style.display = 'none'; }
         if (overviewTechPanel) { overviewTechPanel.hidden = true; overviewTechPanel.style.display = 'none'; }
         if (gestureVPanel) { gestureVPanel.hidden = false; gestureVPanel.style.display = 'flex'; }
+        if (petHumanPanel) { petHumanPanel.hidden = true; petHumanPanel.style.display = 'none'; }
 
         // Nhúng cổng 8082 với thiết bị đang chọn ở tab Tổng quan (không cần chọn lại trong 8082)
         enterGestureView();
+    } else if (view === 'pet_human') {
+        if (previousView === 'gesture_v') await leaveGestureView();
+        if (cfrPanel) { cfrPanel.hidden = true; cfrPanel.style.display = 'none'; }
+        if (proberPanel) { proberPanel.hidden = true; proberPanel.style.display = 'none'; }
+        if (multiWorkspace) { multiWorkspace.hidden = true; multiWorkspace.style.display = 'none'; }
+        if (metricGrid) { metricGrid.hidden = true; metricGrid.style.display = 'none'; }
+        if (chartPanel) { chartPanel.hidden = true; chartPanel.style.display = 'none'; }
+        if (overviewTechPanel) { overviewTechPanel.hidden = true; overviewTechPanel.style.display = 'none'; }
+        if (gestureVPanel) { gestureVPanel.hidden = true; gestureVPanel.style.display = 'none'; }
+        if (petHumanPanel) { petHumanPanel.hidden = false; petHumanPanel.style.display = 'flex'; }
+        renderPetHumanCurrentView();
     } else {
         if (previousView === 'gesture_v') await leaveGestureView();
         if (cfrPanel) { cfrPanel.hidden = false; cfrPanel.style.display = ''; }
@@ -1642,6 +1996,7 @@ async function setView(view) {
         if (chartPanel) { chartPanel.hidden = false; chartPanel.style.display = ''; }
         if (overviewTechPanel) { overviewTechPanel.hidden = false; overviewTechPanel.style.display = ''; }
         if (gestureVPanel) { gestureVPanel.hidden = true; gestureVPanel.style.display = 'none'; }
+        if (petHumanPanel) { petHumanPanel.hidden = true; petHumanPanel.style.display = 'none'; }
         syncMultiWorkspaceVisibility();
         updateOverviewChartHeader();
         if (overviewChartMode === 'heatmap' || overviewChartMode === 'motion') {
@@ -1898,6 +2253,7 @@ async function requestCalibration() {
         latestDopplerSnapshot = null;
         if (domElements.optPresenceEmpty) domElements.optPresenceEmpty.className = 'presence-opt-pill';
         if (domElements.optPresenceMoving) domElements.optPresenceMoving.className = 'presence-opt-pill';
+        if (domElements.optPresencePet) domElements.optPresencePet.className = 'presence-opt-pill';
         if (domElements.presenceRegimeChip) {
             domElements.presenceRegimeChip.className = 'motion-chip';
             domElements.presenceRegimeChip.textContent = t('regime_calib');
@@ -1981,6 +2337,10 @@ function acceptFrame(frame) {
         renderV(frame);
         updateGestureVUI(frame);
     }
+    if (activeView === 'pet_human' && isNewFrame &&
+        !(cfrState.capture_mode === 'multi' && multiSummaryData?.capture_mode === 'multi')) {
+        renderPetHumanPanel(frame, 'single');
+    }
 
     if (now - lastDomUpdateAt >= 100 || isNewFrame && !lastDomUpdateAt) {
         lastDomUpdateAt = now;
@@ -2009,6 +2369,9 @@ function cleanupStream() {
 }
 window.addEventListener('beforeunload', cleanupStream);
 window.addEventListener('pagehide', cleanupStream);
+window.addEventListener('resize', () => {
+    if (activeView === 'pet_human') drawPetTimeline();
+});
 
 function connectStream(forceReconnect = false) {
     if (!('EventSource' in window)) {
@@ -2078,6 +2441,9 @@ function connectStream(forceReconnect = false) {
                 focusedMultiMac = ms.devices[0].mac || '';
             }
             updateMultiTxWorkspaceDOM(ms);
+            if (activeView === 'pet_human' && ms.capture_mode === 'multi') {
+                renderPetHumanPanel(ms, 'multi');
+            }
             if (overviewChartMode !== 'heatmap') {
                 scheduleRender();
             }
@@ -4328,7 +4694,23 @@ function formatMultiPresenceBadge(d) {
     if (d.wave_detected || d.macro_activity === 'waving') {
         return { text: currentLang === 'vi' ? 'VẪY TAY' : 'WAVING', cls: 'motion-chip chip-waving' };
     }
+    if (d.presence_status === 'pet_moving' || d.target_class === 'pet') {
+        const pct = Math.round((Number(d.pet_confidence) || 0) * 100);
+        return {
+            text: currentLang === 'vi'
+                ? (pct > 0 ? `THÚ CƯNG ${pct}%` : 'THÚ CƯNG')
+                : (pct > 0 ? `PET ${pct}%` : 'PET'),
+            cls: 'motion-chip chip-pet'
+        };
+    }
     if (d.presence_status === 'human_moving') {
+        const pct = Math.round((Number(d.human_confidence) || 0) * 100);
+        if (d.target_class === 'human' && pct > 0) {
+            return {
+                text: currentLang === 'vi' ? `CÓ NGƯỜI ${pct}%` : `HUMAN ${pct}%`,
+                cls: 'motion-chip chip-moving'
+            };
+        }
         return { text: currentLang === 'vi' ? 'CÓ DI CHUYỂN' : 'MOVING', cls: 'motion-chip chip-moving' };
     }
     if (d.motion_calibrated) {
@@ -4370,6 +4752,9 @@ function updateMultiTxWorkspaceDOM(msData) {
                 wave_detected: fusion.macro_activity === 'waving',
                 macro_activity: fusion.macro_activity,
                 presence_status: fusion.presence_status,
+                target_class: fusion.target_class || 'none',
+                human_confidence: fusion.human_confidence || 0,
+                pet_confidence: fusion.pet_confidence || 0,
                 motion_calibrated: fusion.presence_status !== 'calibrating',
                 motion_calibration_frames: 0
             });
@@ -4380,15 +4765,27 @@ function updateMultiTxWorkspaceDOM(msData) {
     if (enEl) enEl.textContent = `${Number(fusion?.energy_db || 0).toFixed(1)} dB`;
     if (moEl) moEl.textContent = Number(fusion?.motion_score || 0).toFixed(3);
     if (domEl) {
+        const hlTxt = Number(fusion?.high_low_ratio || 0) > 0
+            ? ` · H/L ${Number(fusion.high_low_ratio).toFixed(2)}x`
+            : '';
         if (fusion && fusion.dominant_mac && Number(fusion.energy_db || 0) >= 0.25) {
             const domIdx = txList.findIndex(t => t.mac && t.mac.toUpperCase() === fusion.dominant_mac.toUpperCase());
             const domItem = domIdx >= 0 ? txList[domIdx] : null;
             const prefix = domIdx >= 0 ? `TX${domIdx + 1}` : '';
             const dispName = fusion.dominant_name || (domItem ? resolveTxHostname(domItem, domIdx) : fusion.dominant_mac);
-            domEl.textContent = `${prefix ? prefix + ' · ' : ''}${dispName}`;
+            domEl.textContent = `${prefix ? prefix + ' · ' : ''}${dispName}${hlTxt}`;
         } else {
-            domEl.textContent = '—';
+            domEl.textContent = hlTxt ? `—${hlTxt}` : '—';
         }
+    }
+    const roleSelects = document.querySelectorAll('.pet-human-role-select');
+    if (txList.length >= 2 && !Array.from(roleSelects).includes(document.activeElement)) {
+        const r0 = txList[0]?.tx_role || 'auto';
+        const r1 = txList[1]?.tx_role || 'auto';
+        const role = r0 === 'high' && r1 === 'low'
+            ? 'tx1_high_tx2_low'
+            : (r0 === 'low' && r1 === 'high' ? 'tx1_low_tx2_high' : 'auto');
+        roleSelects.forEach(select => { select.value = role; });
     }
     if (barEl && lblEl) {
         const shares = Array.isArray(fusion?.shares) ? fusion.shares : [];
@@ -4517,7 +4914,10 @@ function updateMultiTxWorkspaceDOM(msData) {
         const r = card._refs || {};
         const isFocused = (mk === focusLower) || (!focusLower && idx === 0);
         card.classList.toggle('focused-tx', isFocused);
-        if (r.nameEl) r.nameEl.textContent = resolveTxHostname(d, idx);
+        if (r.nameEl) {
+            const roleTag = d.tx_role === 'high' ? ' [Cao]' : (d.tx_role === 'low' ? ' [Thấp]' : '');
+            r.nameEl.textContent = `${resolveTxHostname(d, idx)}${roleTag}`;
+        }
         if (r.macEl) r.macEl.textContent = `${d.mac || ''}${d.ip ? ` · ${d.ip}` : ''}`;
         if (r.focusBtn) {
             r.focusBtn.classList.toggle('active', isFocused);
@@ -4535,7 +4935,16 @@ function updateMultiTxWorkspaceDOM(msData) {
         if (r.dopEl) r.dopEl.textContent = `${Number(d.doppler_energy_db || 0).toFixed(1)} dB`;
         if (r.velEl) r.velEl.textContent = `f₉₀: ${Number(d.doppler_hz || 0).toFixed(1)} Hz · ${Number(d.doppler_velocity_mps || 0).toFixed(2)} m/s`;
         if (r.moEl) r.moEl.textContent = Number(d.motion_score || 0).toFixed(3);
-        if (r.wEl) r.wEl.textContent = d.wave_detected ? `VẪY (${Math.round((Number(d.wave_confidence) || 0) * 100)}%)` : `Wave: ${Math.round((Number(d.wave_confidence) || 0) * 100)}%`;
+        if (r.wEl) {
+            if (d.wave_detected) {
+                r.wEl.textContent = `VẪY (${Math.round((Number(d.wave_confidence) || 0) * 100)}%)`;
+            } else if (d.target_class && d.target_class !== 'none') {
+                const tcLbl = d.target_class === 'pet' ? 'Pet' : 'Người';
+                r.wEl.textContent = `${tcLbl} · ΔRSSI ${Number(d.rssi_drop_db || 0).toFixed(1)}dB`;
+            } else {
+                r.wEl.textContent = `Wave: ${Math.round((Number(d.wave_confidence) || 0) * 100)}%`;
+            }
+        }
         if (r.distEl) r.distEl.textContent = d.has_data && Number(d.estimated_distance_m) > 0 ? `${Number(d.estimated_distance_m).toFixed(2)} m` : '— m';
         if (r.zoneEl) {
             const zm = getDistanceZoneMeta(d.distance_zone || 'unknown');
@@ -4868,15 +5277,19 @@ function initChartModeTabs() {
         chartTabsInitialized = true;
         setChartMode(overviewChartMode);
     }
+
+    initPetHumanControls();
 }
 
 window.addEventListener('DOMContentLoaded', () => {
     initSidebarQr();
     initSidebarQrTabs();
     initChartModeTabs();
+    initPetHumanControls();
 });
 setTimeout(() => {
     initSidebarQr();
     initSidebarQrTabs();
     initChartModeTabs();
+    initPetHumanControls();
 }, 600);

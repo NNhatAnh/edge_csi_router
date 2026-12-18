@@ -484,6 +484,28 @@ bool MotionDetector::isMotionGateOpen(float gate_db, double span_s) const {
     return false;
 }
 
+float MotionDetector::getLatestSpectralSpread(double span_s) const {
+    if (trace_cols_.empty() || active_bins_ == 0)
+        return 0.0f;
+    const double cutoff = trace_cols_.back().t - span_s;
+    double sum_frac = 0.0;
+    size_t cols = 0;
+    for (auto it = trace_cols_.rbegin(); it != trace_cols_.rend(); ++it) {
+        if (it->t < cutoff)
+            break;
+        size_t active = 0;
+        for (size_t i = 0; i < active_bins_; ++i) {
+            if (it->db[i] >= 3.0f)
+                ++active;
+        }
+        sum_frac += static_cast<double>(active) / static_cast<double>(active_bins_);
+        ++cols;
+    }
+    if (cols == 0)
+        return 0.0f;
+    return static_cast<float>(sum_frac / static_cast<double>(cols));
+}
+
 void MotionDetector::syncOutputFlags(CSIData &frame) const {
     frame.motion_window_samples = motion_window_samples_;
     frame.motion_ready = doppler_ready_ || !fb_decorr_win_.empty();

@@ -204,6 +204,14 @@ std::string CSIData::toJson(bool include_raw_iq, bool include_subcarriers) const
          << ",\"motion_threshold_low\":" << safeFloat(motion_threshold_low)
          << ",\"presence_detected\":" << (presence_detected ? "true" : "false")
          << ",\"presence_status\":\"" << escapeJsonString(presence_status) << "\""
+         << ",\"target_class\":\"" << escapeJsonString(target_class) << "\""
+         << ",\"human_confidence\":" << safeFloat(human_confidence)
+         << ",\"pet_confidence\":" << safeFloat(pet_confidence)
+         << ",\"csi_ratio_scatter\":" << safeFloat(csi_ratio_scatter)
+         << ",\"affected_tone_ratio\":" << safeFloat(affected_tone_ratio)
+         << ",\"rssi_drop_db\":" << safeFloat(rssi_drop_db)
+         << ",\"los_drop\":" << safeFloat(los_drop)
+         << ",\"doppler_spectral_spread\":" << safeFloat(doppler_spectral_spread)
          << ",\"macro_activity\":\"" << escapeJsonString(macro_activity) << "\""
          << ",\"wave_detected\":" << (wave_detected ? "true" : "false")
          << ",\"wave_confidence\":" << safeFloat(wave_confidence)

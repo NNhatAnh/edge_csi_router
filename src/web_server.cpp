@@ -660,6 +660,7 @@ void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CS
     std::string target_mac_upper;
     std::string target_hostname;
     bool need_sync_profile = false;
+    float spectral_spread = 0.0f;
     {
         std::lock_guard<std::mutex> lock(ctx->state_mutex);
         const std::string cap_iface = !ctx->iface.empty()
@@ -679,6 +680,7 @@ void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CS
             ctx->motion_detector.setSharedOrigin(ctx->shared_tsf_origin_us, ctx->shared_host_origin_ns);
         }
         ctx->motion_detector.update(frame);
+        spectral_spread = ctx->motion_detector.getLatestSpectralSpread(1.2);
         // Nếu đang thu chế độ mở (!strict_80mhz) và phần cứng đóng vỏ 3x212 nhưng chỉ có 1 subband 20 MHz sạch:
         // cắt gọn thành 54 tone trước khi vào DistanceEstimator, LinkStabilityEstimator và /latest_csi.json
         const bool strict_80 = (cfr_controller_ && cfr_controller_->isStrict80Mhz());
@@ -749,13 +751,22 @@ void WebServer::processDeviceFrame(const std::shared_ptr<DeviceContext> &ctx, CS
             (frame.motion_calibrated && frame.presence_detected) ||
             frame.wave_detected;
         frame.presence_detected = is_macro_moving;
+        ctx->pet_human_classifier.update(frame, spectral_spread);
 
         if (!frame.motion_calibrated && !frame.wave_detected) {
             frame.presence_status = "calibrating";
             frame.macro_activity = "none";
         } else if (is_macro_moving) {
-            frame.presence_status = "human_moving";
-            frame.macro_activity = frame.wave_detected ? "waving" : "moving";
+            if (frame.wave_detected) {
+                frame.presence_status = "human_moving";
+                frame.macro_activity = "waving";
+            } else if (frame.target_class == "pet") {
+                frame.presence_status = "pet_moving";
+                frame.macro_activity = "moving";
+            } else {
+                frame.presence_status = "human_moving";
+                frame.macro_activity = "moving";
+            }
         } else {
             frame.presence_status = "empty_room";
             frame.macro_activity = "none";
@@ -966,6 +977,7 @@ void WebServer::resetMotionCalibration() {
         ctx->wave_detector.reset();
         ctx->distance_estimator.reset();
         ctx->link_stability_estimator.reset();
+        ctx->pet_human_classifier.reset();
         if (ctx->has_frame) {
             ctx->latest_frame.motion_score = 0.0f;
             ctx->latest_frame.doppler_score = 0.0f;
@@ -1340,6 +1352,32 @@ void WebServer::handleWebClient(int client_fd) {
         return;
     }
 
+    if (path == "/api/pet_human/roles") {
+        std::string mode = "auto";
+        extractJsonString(req_body, "mode", mode);
+        std::vector<std::shared_ptr<DeviceContext>> list;
+        {
+            std::lock_guard<std::mutex> lock(devices_mutex_);
+            for (const auto &k : device_order_) {
+                auto it = devices_.find(k);
+                if (it != devices_.end() && it->second) list.push_back(it->second);
+            }
+        }
+        for (size_t i = 0; i < list.size(); ++i) {
+            std::lock_guard<std::mutex> slock(list[i]->state_mutex);
+            if (mode == "tx1_high_tx2_low" && list.size() >= 2) {
+                list[i]->tx_role = (i == 0) ? "high" : "low";
+            } else if (mode == "tx1_low_tx2_high" && list.size() >= 2) {
+                list[i]->tx_role = (i == 0) ? "low" : "high";
+            } else {
+                list[i]->tx_role = "auto";
+            }
+        }
+        sendAll(client_fd, httpResponse("200 OK", "application/json; charset=utf-8",
+                                        "{\"status\":\"ok\",\"mode\":\"" + escapeJsonString(mode) + "\"}"));
+        return;
+    }
+
     if (path.rfind("/api/distance", 0) == 0) {
         handleDistanceApi(client_fd, method, raw_target, path, req_body);
         return;
@@ -1442,6 +1480,8 @@ void WebServer::handleWebClient(int client_fd) {
                     "\"motion_calibration_stable\":false,"
                     "\"motion_threshold_high\":0,\"motion_threshold_low\":0,"
                     "\"presence_detected\":false,\"presence_status\":\"empty_room\","
+                    "\"target_class\":\"none\",\"human_confidence\":0,\"pet_confidence\":0,"
+                    "\"csi_ratio_scatter\":0,\"affected_tone_ratio\":0,\"rssi_drop_db\":0,\"los_drop\":0,\"doppler_spectral_spread\":0,"
                     "\"macro_activity\":\"none\",\"wave_detected\":false,\"wave_confidence\":0,"
                     "\"wave_status\":\"idle\",\"wave_samples_in_window\":0,"
                     "\"wave_raw_prob\":0,\"wave_reason\":\"idle\",\"chains\":[]}";
@@ -2711,6 +2751,15 @@ std::string WebServer::buildMultiSummaryJson() const {
         size_t cal_frames = 0;
         std::string presence_status = "calibrating";
         std::string macro_activity = "none";
+        std::string target_class = "none";
+        std::string tx_role = "auto";
+        float human_confidence = 0.0f;
+        float pet_confidence = 0.0f;
+        float csi_ratio_scatter = 0.0f;
+        float affected_tone_ratio = 0.0f;
+        float rssi_drop_db = 0.0f;
+        float los_drop = 0.0f;
+        float doppler_spectral_spread = 0.0f;
         float motion_score = 0.0f;
         float doppler_energy_db = 0.0f;
         float doppler_hz = 0.0f;
@@ -2733,6 +2782,8 @@ std::string WebServer::buildMultiSummaryJson() const {
 
     std::vector<TxSnap> snaps;
     snaps.reserve(list.size());
+    std::vector<PetHumanClassifier::MultiTxInput> ph_inputs;
+    ph_inputs.reserve(list.size());
 
     bool any_moving = false;
     bool any_waving = false;
@@ -2753,6 +2804,7 @@ std::string WebServer::buildMultiSummaryJson() const {
             s.mac_key = ctx->mac_key;
             s.ip = ctx->ip;
             s.hostname = ctx->hostname;
+            s.tx_role = ctx->tx_role;
             s.valid_frames = ctx->valid_frames;
             s.has_data = ctx->has_frame;
             const bool recent = ctx->has_frame && ctx->last_frame_mono_ns > 0 &&
@@ -2768,6 +2820,14 @@ std::string WebServer::buildMultiSummaryJson() const {
                 s.cal_frames = f.motion_calibration_frames;
                 s.presence_status = f.presence_status;
                 s.macro_activity = f.macro_activity;
+                s.target_class = f.target_class;
+                s.human_confidence = std::isfinite(f.human_confidence) ? f.human_confidence : 0.0f;
+                s.pet_confidence = std::isfinite(f.pet_confidence) ? f.pet_confidence : 0.0f;
+                s.csi_ratio_scatter = std::isfinite(f.csi_ratio_scatter) ? f.csi_ratio_scatter : 0.0f;
+                s.affected_tone_ratio = std::isfinite(f.affected_tone_ratio) ? f.affected_tone_ratio : 0.0f;
+                s.rssi_drop_db = std::isfinite(f.rssi_drop_db) ? f.rssi_drop_db : 0.0f;
+                s.los_drop = std::isfinite(f.los_drop) ? f.los_drop : 0.0f;
+                s.doppler_spectral_spread = std::isfinite(f.doppler_spectral_spread) ? f.doppler_spectral_spread : 0.0f;
                 s.motion_score = std::isfinite(f.motion_score) ? f.motion_score : 0.0f;
                 s.doppler_energy_db = std::isfinite(f.doppler_energy_db) ? f.doppler_energy_db : 0.0f;
                 s.doppler_hz = std::isfinite(f.doppler_hz) ? f.doppler_hz : 0.0f;
@@ -2793,10 +2853,23 @@ std::string WebServer::buildMultiSummaryJson() const {
             }
         }
 
+        const bool dev_moving = (s.presence_status == "human_moving" || s.presence_status == "pet_moving");
         if (s.live) ++live_count;
         if (s.motion_calibrated) any_calibrated = true;
-        if (s.presence_status == "human_moving") any_moving = true;
+        if (dev_moving) any_moving = true;
         if (s.wave_detected || s.macro_activity == "waving") any_waving = true;
+
+        PetHumanClassifier::MultiTxInput phi;
+        phi.role = s.tx_role;
+        phi.live = s.live;
+        phi.motion_calibrated = s.motion_calibrated;
+        phi.moving = dev_moving;
+        phi.energy_db = s.doppler_energy_db;
+        phi.human_confidence = s.human_confidence;
+        phi.rssi_drop_db = s.rssi_drop_db;
+        phi.affected_tone_ratio = s.affected_tone_ratio;
+        ph_inputs.push_back(std::move(phi));
+
         if (s.doppler_energy_db > max_energy_db && s.doppler_energy_db >= 0.25f) {
             max_energy_db = s.doppler_energy_db;
             dom_doppler_hz = s.doppler_hz;
@@ -2809,7 +2882,10 @@ std::string WebServer::buildMultiSummaryJson() const {
         snaps.push_back(std::move(s));
     }
 
-    const std::string fused_presence = any_moving ? "human_moving" : (any_calibrated ? "empty_room" : "calibrating");
+    const PetHumanClassifier::MultiTxResult ph_fused = PetHumanClassifier::fuseMultiTx(ph_inputs);
+    const std::string fused_presence =
+        any_moving ? ((!any_waving && ph_fused.target_class == "pet") ? "pet_moving" : "human_moving")
+                   : (any_calibrated ? "empty_room" : "calibrating");
     const std::string fused_activity = any_waving ? "waving" : (any_moving ? "moving" : "none");
 
     std::ostringstream ss;
@@ -2824,6 +2900,7 @@ std::string WebServer::buildMultiSummaryJson() const {
            << ",\"mac_key\":\"" << escapeJsonString(s.mac_key) << "\""
            << ",\"ip\":\"" << escapeJsonString(s.ip) << "\""
            << ",\"hostname\":\"" << escapeJsonString(s.hostname) << "\""
+           << ",\"tx_role\":\"" << escapeJsonString(s.tx_role) << "\""
            << ",\"live\":" << (s.live ? "true" : "false")
            << ",\"has_data\":" << (s.has_data ? "true" : "false")
            << ",\"fps\":" << s.fps
@@ -2834,6 +2911,14 @@ std::string WebServer::buildMultiSummaryJson() const {
            << ",\"motion_calibrated\":" << (s.motion_calibrated ? "true" : "false")
            << ",\"motion_calibration_frames\":" << s.cal_frames
            << ",\"presence_status\":\"" << escapeJsonString(s.presence_status) << "\""
+           << ",\"target_class\":\"" << escapeJsonString(s.target_class) << "\""
+           << ",\"human_confidence\":" << s.human_confidence
+           << ",\"pet_confidence\":" << s.pet_confidence
+           << ",\"csi_ratio_scatter\":" << s.csi_ratio_scatter
+           << ",\"affected_tone_ratio\":" << s.affected_tone_ratio
+           << ",\"rssi_drop_db\":" << s.rssi_drop_db
+           << ",\"los_drop\":" << s.los_drop
+           << ",\"doppler_spectral_spread\":" << s.doppler_spectral_spread
            << ",\"macro_activity\":\"" << escapeJsonString(s.macro_activity) << "\""
            << ",\"motion_score\":" << s.motion_score
            << ",\"doppler_energy_db\":" << s.doppler_energy_db
@@ -2851,6 +2936,10 @@ std::string WebServer::buildMultiSummaryJson() const {
     }
     ss << "],\"fusion\":{"
        << "\"presence_status\":\"" << fused_presence << "\""
+       << ",\"target_class\":\"" << escapeJsonString(ph_fused.target_class) << "\""
+       << ",\"human_confidence\":" << ph_fused.human_confidence
+       << ",\"pet_confidence\":" << ph_fused.pet_confidence
+       << ",\"high_low_ratio\":" << ph_fused.high_low_ratio
        << ",\"macro_activity\":\"" << fused_activity << "\""
        << ",\"energy_db\":" << max_energy_db
        << ",\"motion_score\":" << max_motion_score

@@ -25,6 +25,7 @@
             <nav class="tabs" aria-label="Signal views">
                 <button class="tab-btn active" data-view="overview"><span data-i18n="tab_overview">Wi-Fi Sensing</span></button>
                 <button class="tab-btn" data-view="gesture_v"><span data-i18n="tab_gesture_v">Demo Wi-Fi Sensing</span></button>
+                <button class="tab-btn" data-view="pet_human"><span data-i18n="tab_pet_human">Thú cưng · Người</span></button>
             </nav>
             <div class="sidebar-bottom">
                 <div class="sidebar-qr-switcher-card">
@@ -240,6 +241,142 @@
                 </div>
             </section>
 
+            <!-- Tab Quan sát Phân biệt Thú cưng & Người -->
+            <section class="panel pet-human-panel" id="pet-human-panel" hidden>
+                <div class="pet-tab-toolbar">
+                    <div class="pet-tab-title-group">
+                        <div class="eyebrow">BODY SHADOWING · CSI RATIO H₀/H₁ · DOPPLER KINEMATICS</div>
+                        <h2>Giám sát Phân loại Người &amp; Thú cưng</h2>
+                    </div>
+                    <div class="pet-tab-controls">
+                        <span class="motion-chip" id="pet-tab-source-badge">CHỜ DỮ LIỆU</span>
+                        <select class="pet-human-role-select" id="pet-tab-role-select" aria-label="Vai trò độ cao TX">
+                            <option value="auto">Độ cao TX: Tự động</option>
+                            <option value="tx1_high_tx2_low">TX1 Cao · TX2 Thấp</option>
+                            <option value="tx1_low_tx2_high">TX1 Thấp · TX2 Cao</option>
+                        </select>
+                        <button type="button" class="v8082-btn v8082-btn-sm" id="pet-tab-cal-btn">Hiệu chuẩn nền</button>
+                        <button type="button" class="v8082-btn v8082-btn-sm" id="pet-tab-config-btn">Cấu hình CSI</button>
+                    </div>
+                </div>
+
+                <div class="pet-hero-grid">
+                    <div class="pet-verdict-card">
+                        <div class="pet-verdict-top">
+                            <div>
+                                <span class="pet-kicker">TRẠNG THÁI HIỆN TẠI</span>
+                                <div class="pet-verdict-title-row">
+                                    <strong class="pet-verdict-title" id="pet-hero-title">Đang chờ dữ liệu</strong>
+                                    <span class="motion-chip" id="pet-hero-badge">WAIT</span>
+                                </div>
+                            </div>
+                            <span class="motion-chip" id="pet-hl-badge" hidden>H/L: —</span>
+                        </div>
+                        <p class="pet-verdict-sub" id="pet-hero-sub">Thu nền tĩnh ~40 frame trước khi phân loại đối tượng di chuyển.</p>
+
+                        <div class="pet-prob-section">
+                            <div class="pet-prob-labels">
+                                <span class="pet-prob-human-lbl">Người: <strong id="pet-human-pct-lbl">0%</strong></span>
+                                <span class="pet-prob-thresh-note">Ngưỡng: Pet &le; 42% | Người &ge; 58%</span>
+                                <span class="pet-prob-pet-lbl">Thú cưng: <strong id="pet-pet-pct-lbl">0%</strong></span>
+                            </div>
+                            <div class="pet-prob-track">
+                                <div class="pet-prob-fill-human" id="pet-prob-human-bar" style="width:0%"></div>
+                                <div class="pet-prob-fill-pet" id="pet-prob-pet-bar" style="width:0%"></div>
+                                <span class="pet-thresh-marker" style="left:42%" title="Ngưỡng chốt Thú cưng (42%)"></span>
+                                <span class="pet-thresh-marker" style="left:58%" title="Ngưỡng chốt Người (58%)"></span>
+                            </div>
+                        </div>
+                    </div>
+
+                    <div class="pet-feature-grid">
+                        <div class="pet-feat-card">
+                            <div class="pet-feat-head">
+                                <span>1. Che khuất RSSI (ΔRSSI)</span>
+                                <strong id="pet-val-rssi">0.00 dB</strong>
+                            </div>
+                            <div class="pet-feat-bar"><div class="pet-feat-fill" id="pet-bar-rssi" style="width:0%"></div></div>
+                            <small id="pet-sub-rssi">Tham chiếu người &ge; 3.5 dB · Vùng Fresnel 1</small>
+                        </div>
+                        <div class="pet-feat-card">
+                            <div class="pet-feat-head">
+                                <span>2. Sụt tia thẳng LoS (ΔLoS)</span>
+                                <strong id="pet-val-los">0.000</strong>
+                            </div>
+                            <div class="pet-feat-bar"><div class="pet-feat-fill" id="pet-bar-los" style="width:0%"></div></div>
+                            <small id="pet-sub-los">Tham chiếu người &ge; 0.16 · IFFT PDP</small>
+                        </div>
+                        <div class="pet-feat-card">
+                            <div class="pet-feat-head">
+                                <span>3. Tán xạ &amp; Sóng mang ảnh hưởng</span>
+                                <strong id="pet-val-scatter">0% · 0.000</strong>
+                            </div>
+                            <div class="pet-feat-bar"><div class="pet-feat-fill" id="pet-bar-scatter" style="width:0%"></div></div>
+                            <small id="pet-sub-scatter">Tone lệch &gt;18% (ref 45%) · CSI Ratio H₀/H₁</small>
+                        </div>
+                        <div class="pet-feat-card">
+                            <div class="pet-feat-head">
+                                <span>4. Trải phổ Doppler &amp; Gia tốc</span>
+                                <strong id="pet-val-doppler">0% · 0.0 m/s²</strong>
+                            </div>
+                            <div class="pet-feat-bar"><div class="pet-feat-fill" id="pet-bar-doppler" style="width:0%"></div></div>
+                            <small id="pet-sub-doppler">Bin &ge;3 dB · Burst gia tốc &gt;8 m/s² gợi ý Pet</small>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="pet-timeline-card">
+                    <div class="pet-section-head">
+                        <div>
+                            <span class="pet-kicker">DIỄN BIẾN XÁC SUẤT &amp; CHE KHUẤT (~15S GẦN NHẤT)</span>
+                        </div>
+                        <div class="pet-legend-inline">
+                            <span class="legend-item"><span class="legend-swatch" style="background:#ff7f9d"></span><span>Human %</span></span>
+                            <span class="legend-item"><span class="legend-swatch" style="background:#fbbf24"></span><span>Pet %</span></span>
+                            <span class="legend-item"><span class="legend-swatch" style="background:#38bdf8"></span><span>ΔRSSI (0–6 dB)</span></span>
+                        </div>
+                    </div>
+                    <div class="pet-timeline-wrap">
+                        <canvas id="pet-timeline-chart" aria-label="Biểu đồ xác suất Người và Thú cưng"></canvas>
+                    </div>
+                </div>
+
+                <div class="pet-bottom-grid">
+                    <div class="pet-subpanel" id="pet-multi-card" hidden>
+                        <div class="pet-section-head">
+                            <span class="pet-kicker">SO SÁNH ĐA THIẾT BỊ (MULTI-TX)</span>
+                        </div>
+                        <div class="pet-table-wrap">
+                            <table class="pet-multi-table">
+                                <thead>
+                                    <tr>
+                                        <th>TX</th>
+                                        <th>Độ cao</th>
+                                        <th>Phân loại</th>
+                                        <th>ΔRSSI</th>
+                                        <th>ΔLoS</th>
+                                        <th>Tone</th>
+                                        <th>Scatter</th>
+                                        <th>Doppler</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="pet-multi-table-body"></tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div class="pet-subpanel pet-log-panel">
+                        <div class="pet-section-head">
+                            <span class="pet-kicker">NHẬT KÝ CHUYỂN TRẠNG THÁI GẦN NHẤT</span>
+                            <button type="button" class="v8082-btn v8082-btn-sm" id="pet-clear-log-btn">Xóa log</button>
+                        </div>
+                        <div class="pet-event-log" id="pet-event-log">
+                            <div class="pet-log-empty">Chưa có sự kiện chuyển trạng thái nào được ghi nhận.</div>
+                        </div>
+                    </div>
+                </div>
+            </section>
+
             <!-- Tab Demo công nghệ Wi-Fi Sensing - Cổng 8082 (score.html) -->
             <section class="panel gesture-v-iframe-panel" id="gesture-v-panel" hidden>
                 <div class="v8082-toolbar">
@@ -425,13 +562,16 @@
                             <span class="motion-chip" id="presence-regime-chip" data-i18n="presence_calibrating">ĐANG HIỆU CHUẨN</span>
                         </div>
                     </div>
-                    <!-- 2 Option Trạng Thái Vĩ Mô (Doppler 42 sóng & WaveDetector) -->
+                    <!-- 3 Option Trạng Thái Vĩ Mô: Tĩnh lặng · Người · Thú cưng -->
                     <div class="presence-state-tabs" id="presence-state-tabs" role="status" aria-live="polite">
                         <div class="presence-opt-pill" id="opt-presence-empty" data-state="empty_room" title="Tín hiệu ổn định · Không phát hiện chuyển động vĩ mô">
                             <span data-i18n="opt_empty_room">Tĩnh lặng</span>
                         </div>
-                        <div class="presence-opt-pill" id="opt-presence-moving" data-state="human_moving" title="Phát hiện chuyển động / cử chỉ qua Doppler 42 sóng">
-                            <span data-i18n="opt_human_moving">Có di chuyển</span>
+                        <div class="presence-opt-pill" id="opt-presence-moving" data-state="human_moving" title="Phát hiện người di chuyển (che khuất thân người + tán xạ rộng + Doppler liên tục)">
+                            <span data-i18n="opt_human_moving">Người</span>
+                        </div>
+                        <div class="presence-opt-pill" id="opt-presence-pet" data-state="pet_moving" title="Phát hiện thú cưng di chuyển (che khuất thấp + tán xạ hẹp + bùng phát nhanh)">
+                            <span data-i18n="opt_pet_moving">Thú cưng</span>
                         </div>
                     </div>
                     <div class="metric-value-row">
@@ -453,6 +593,11 @@
                         </div>
                         <div class="multi-fusion-actions">
                             <span class="motion-chip" id="fusion-presence-chip">CHỜ DỮ LIỆU</span>
+                            <select class="pet-human-role-select" id="pet-human-role-select" aria-label="Vai trò độ cao TX cho phân loại Người / Thú cưng" title="Gán vị trí cao/thấp cho TX1 & TX2 khi đặt 2 TX ở 2 độ cao">
+                                <option value="auto">Độ cao TX: Tự động</option>
+                                <option value="tx1_high_tx2_low">TX1 Cao · TX2 Thấp</option>
+                                <option value="tx1_low_tx2_high">TX1 Thấp · TX2 Cao</option>
+                            </select>
                             <div class="chart-mode-tabs" role="tablist" aria-label="Kiểu biểu đồ đa thiết bị">
                                 <button type="button" class="chart-mode-btn multi-chart-mode-btn active" data-mode="heatmap">Heatmap Doppler</button>
                                 <button type="button" class="chart-mode-btn multi-chart-mode-btn" data-mode="motion">Đường Doppler (dB)</button>
@@ -470,7 +615,7 @@
                             <strong class="fusion-kpi-val" id="fusion-motion-val">0.000</strong>
                         </div>
                         <div class="fusion-kpi-item">
-                            <span class="fusion-kpi-lbl">LUỒNG NỔI TRỘI NHẤT</span>
+                            <span class="fusion-kpi-lbl">LUỒNG NỔI TRỘI · CAO/THẤP</span>
                             <strong class="fusion-kpi-val" id="fusion-dominant-val">—</strong>
                         </div>
                         <div class="fusion-kpi-item fusion-kpi-wide">

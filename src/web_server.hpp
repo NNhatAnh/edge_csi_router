@@ -6,6 +6,7 @@
 #include "distance_estimator.hpp"
 #include "link_stability_estimator.hpp"
 #include "motion.hpp"
+#include "pet_human_classifier.hpp"
 #include "prober.hpp"
 #include "wave_detector.hpp"
 
@@ -68,6 +69,8 @@ class WebServer {
         WaveDetector wave_detector;
         DistanceEstimator distance_estimator;
         LinkStabilityEstimator link_stability_estimator;
+        PetHumanClassifier pet_human_classifier;
+        std::string tx_role = "auto"; // "auto" | "high" | "low" (elevation role for Multi-TX pet/human)
 
         mutable std::mutex state_mutex;
         CSIData latest_frame;

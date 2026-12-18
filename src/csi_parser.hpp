@@ -61,7 +61,17 @@ struct CSIData {
     bool motion_ready = false;
     bool motion_calibrated = false;
     bool presence_detected = false;
-    std::string presence_status = "empty_room"; // "calibrating", "empty_room", "human_moving"
+    std::string presence_status = "empty_room"; // "calibrating", "empty_room", "human_moving", "pet_moving"
+
+    // Pet vs Human Classification (Scattering + Body Shadowing + Doppler Kinematics)
+    std::string target_class = "none"; // "none", "human", "pet", "uncertain"
+    float human_confidence = 0.0f;
+    float pet_confidence = 0.0f;
+    float csi_ratio_scatter = 0.0f;
+    float affected_tone_ratio = 0.0f;
+    float rssi_drop_db = 0.0f;
+    float los_drop = 0.0f;
+    float doppler_spectral_spread = 0.0f;
 
     // Gesture / Macro Action Detection
     std::string macro_activity = "none"; // "none", "moving", "waving"
