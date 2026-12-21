@@ -38,8 +38,7 @@ const i18n = {
         btn_calibrate: 'Hiệu chuẩn',
         metric_presence: 'CHUYỂN ĐỘNG & CỬ CHỈ',
         opt_empty_room: 'Tĩnh lặng',
-        opt_human_moving: 'Người',
-        opt_pet_moving: 'Thú cưng',
+        opt_human_moving: 'Có di chuyển',
         regime_macro: 'VĨ MÔ · DOPPLER 42S',
         regime_calib: 'ĐANG HIỆU CHUẨN',
         chart_tab_motion: 'Đường Doppler (dB)',
@@ -228,8 +227,7 @@ const i18n = {
         btn_calibrate: 'Calibrate',
         metric_presence: 'MOTION & ACTIVITY',
         opt_empty_room: 'Static',
-        opt_human_moving: 'Human',
-        opt_pet_moving: 'Pet',
+        opt_human_moving: 'Moving',
         regime_macro: 'MACRO · DOPPLER 42S',
         regime_calib: 'CALIBRATING',
         chart_tab_motion: 'Doppler Line (dB)',
@@ -462,8 +460,6 @@ const domElements = {
     presenceRegimeChip: document.getElementById('presence-regime-chip'),
     optPresenceEmpty: document.getElementById('opt-presence-empty'),
     optPresenceMoving: document.getElementById('opt-presence-moving'),
-    optPresencePet: document.getElementById('opt-presence-pet'),
-    petHumanRoleSelect: document.getElementById('pet-human-role-select'),
     presenceValue: document.getElementById('presence-value'),
     presenceDetailChip: document.getElementById('presence-detail-chip'),
     presenceCaption: document.getElementById('presence-caption'),
@@ -553,6 +549,7 @@ let multiLastRenderKey = '';
 let petTimelineHistory = [];
 let petEventHistory = [];
 let petLastEventState = '';
+let petTimelineIsMulti = false;
 let userModeSwitchAt = 0;
 let lastDopplerSig = '';
 let lastRenderedMultiSig = '';
@@ -647,6 +644,19 @@ function renderPetHumanPanel(data, source) {
         hlBadge.hidden = !isMulti || highLowRatio <= 0;
         hlBadge.textContent = `H/L: ${highLowRatio.toFixed(2)}x`;
     }
+    petTimelineIsMulti = isMulti;
+    const lowTh = isMulti ? 45 : 42;
+    const highTh = isMulti ? 55 : 58;
+    const threshNote = document.getElementById('pet-thresh-note');
+    const markerLow = document.getElementById('pet-marker-low');
+    const markerHigh = document.getElementById('pet-marker-high');
+    if (threshNote) {
+        threshNote.textContent = currentLang === 'vi'
+            ? `Ngưỡng (${isMulti ? 'Multi-TX' : 'Single-TX'}): Pet ≤ ${lowTh}% | Người ≥ ${highTh}%`
+            : `Thresholds (${isMulti ? 'Multi-TX' : 'Single-TX'}): Pet ≤ ${lowTh}% | Human ≥ ${highTh}%`;
+    }
+    if (markerLow) markerLow.style.left = `${lowTh}%`;
+    if (markerHigh) markerHigh.style.left = `${highTh}%`;
 
     const updateFeature = (valueId, barId, value, text, normalized) => {
         const valueEl = document.getElementById(valueId);
@@ -710,7 +720,8 @@ function renderPetMultiTable(devices) {
     body.replaceChildren();
     rows.forEach((device, index) => {
         const row = document.createElement('tr');
-        const role = device.tx_role === 'high' ? 'Cao' : (device.tx_role === 'low' ? 'Thấp' : 'Tự động');
+        const baseRole = device.tx_role === 'high' ? 'Cao' : (device.tx_role === 'low' ? 'Thấp' : 'Tự động');
+        const role = device.live ? baseRole : `${baseRole} (Offline)`;
         const values = [
             `TX${index + 1}`,
             role,
@@ -781,7 +792,8 @@ function drawPetTimeline() {
         ctx.lineTo(width, y);
         ctx.stroke();
     });
-    [42, 58].forEach(value => {
+    const thresholds = petTimelineIsMulti ? [45, 55] : [42, 58];
+    thresholds.forEach(value => {
         const y = height - value / 100 * height;
         ctx.strokeStyle = 'rgba(248, 250, 252, 0.48)';
         ctx.setLineDash([4 * ratio, 4 * ratio]);
@@ -1122,21 +1134,13 @@ function updatePresenceUI(frame) {
     const status = frame.presence_status || 'calibrating';
     const macroActivity = frame.macro_activity || 'none';
     const motionScore = Number(frame.motion_score) || 0;
-    const targetClass = frame.target_class || 'none';
-    const humanConfPct = Math.round((Number(frame.human_confidence) || 0) * 100);
-    const petConfPct = Math.round((Number(frame.pet_confidence) || 0) * 100);
-    const rssiDrop = Number(frame.rssi_drop_db) || 0;
-    const toneRatioPct = Math.round((Number(frame.affected_tone_ratio) || 0) * 100);
-    const specSpreadPct = Math.round((Number(frame.doppler_spectral_spread) || 0) * 100);
+    const isMovingState = status === 'human_moving' || status === 'pet_moving';
 
     if (domElements.optPresenceEmpty) {
         domElements.optPresenceEmpty.className = 'presence-opt-pill' + (status === 'empty_room' ? ' active-empty' : '');
     }
     if (domElements.optPresenceMoving) {
-        domElements.optPresenceMoving.className = 'presence-opt-pill' + (status === 'human_moving' ? ' active-moving' : '');
-    }
-    if (domElements.optPresencePet) {
-        domElements.optPresencePet.className = 'presence-opt-pill' + (status === 'pet_moving' ? ' active-pet' : '');
+        domElements.optPresenceMoving.className = 'presence-opt-pill' + (isMovingState ? ' active-moving' : '');
     }
 
     if (domElements.presenceRegimeChip) {
@@ -1150,41 +1154,22 @@ function updatePresenceUI(frame) {
     }
 
     if (domElements.presenceValue && domElements.presenceDetailChip && domElements.presenceCaption) {
-        if (status === 'pet_moving') {
-            const dopVel = Number(frame.doppler_velocity_mps) || 0;
-            domElements.presenceValue.textContent = t('presence_pet');
-            domElements.presenceDetailChip.className = 'motion-chip motion-pet';
-            domElements.presenceDetailChip.textContent = petConfPct > 0
-                ? `PET ${petConfPct}%`
-                : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : 'PET');
-            domElements.presenceCaption.textContent = currentLang === 'vi'
-                ? `Thú cưng (${petConfPct}%) · ΔRSSI ${rssiDrop.toFixed(1)}dB · Tone ${toneRatioPct}% · Phổ ${specSpreadPct}%`
-                : `Pet (${petConfPct}%) · ΔRSSI ${rssiDrop.toFixed(1)}dB · Tones ${toneRatioPct}% · Spread ${specSpreadPct}%`;
-        } else if (status === 'human_moving') {
+        if (isMovingState) {
             const isWave = macroActivity === 'waving' || Boolean(frame.wave_detected);
             const dopHz = Number(frame.doppler_hz) || 0;
             const dopVel = Number(frame.doppler_velocity_mps) || 0;
             const dopScore = Number(frame.doppler_score) || 0;
             domElements.presenceValue.textContent = isWave
                 ? (currentLang === 'vi' ? 'Vẫy tay!' : 'Waving!')
-                : (targetClass === 'human' ? t('presence_human') : (currentLang === 'vi' ? 'Có di chuyển' : 'Moving'));
+                : (currentLang === 'vi' ? 'Có di chuyển' : 'Moving');
             domElements.presenceDetailChip.className = 'motion-chip motion-active';
             domElements.presenceDetailChip.textContent = isWave
                 ? 'WAVE'
-                : (targetClass === 'human' && humanConfPct > 0
-                    ? `NGƯỜI ${humanConfPct}%`
-                    : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : `DFS ${dopScore.toFixed(2)}`));
-            if (currentLang !== 'vi' && !isWave && targetClass === 'human' && humanConfPct > 0) {
-                domElements.presenceDetailChip.textContent = `HUMAN ${humanConfPct}%`;
-            }
+                : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : `DFS ${dopScore.toFixed(2)}`);
             if (isWave) {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
                     ? `Phát hiện vẫy tay (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`
                     : `Hand-wave detected (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`;
-            } else if (targetClass === 'human' && humanConfPct > 0) {
-                domElements.presenceCaption.textContent = currentLang === 'vi'
-                    ? `Người (${humanConfPct}%) · ΔRSSI ${rssiDrop.toFixed(1)}dB · Tone ${toneRatioPct}% · Phổ ${specSpreadPct}%`
-                    : `Human (${humanConfPct}%) · ΔRSSI ${rssiDrop.toFixed(1)}dB · Tones ${toneRatioPct}% · Spread ${specSpreadPct}%`;
             } else if (Math.abs(dopHz) >= 4) {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
                     ? `Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`
@@ -1238,12 +1223,8 @@ function updateDomMetrics(frame, isNewFrame, now) {
             motionChipEl.textContent = currentLang === 'vi' ? 'CHỜ NỀN' : 'CALIB';
         } else {
             const score = Number(frame.motion_score) || 0;
-            const isPet = frame.presence_status === 'pet_moving' || frame.target_class === 'pet';
             const isMoving = Boolean(frame.presence_detected && (frame.presence_status === 'human_moving' || frame.presence_status === 'pet_moving')) || (score >= thresHigh);
-            if (isPet && isMoving) {
-                motionChipEl.className = 'motion-chip motion-pet';
-                motionChipEl.textContent = 'PET';
-            } else if (isMoving) {
+            if (isMoving) {
                 motionChipEl.className = 'motion-chip motion-active';
                 motionChipEl.textContent = currentLang === 'vi' ? 'ĐỘNG' : 'MOTION';
             } else {
@@ -2253,7 +2234,6 @@ async function requestCalibration() {
         latestDopplerSnapshot = null;
         if (domElements.optPresenceEmpty) domElements.optPresenceEmpty.className = 'presence-opt-pill';
         if (domElements.optPresenceMoving) domElements.optPresenceMoving.className = 'presence-opt-pill';
-        if (domElements.optPresencePet) domElements.optPresencePet.className = 'presence-opt-pill';
         if (domElements.presenceRegimeChip) {
             domElements.presenceRegimeChip.className = 'motion-chip';
             domElements.presenceRegimeChip.textContent = t('regime_calib');
@@ -4694,23 +4674,7 @@ function formatMultiPresenceBadge(d) {
     if (d.wave_detected || d.macro_activity === 'waving') {
         return { text: currentLang === 'vi' ? 'VẪY TAY' : 'WAVING', cls: 'motion-chip chip-waving' };
     }
-    if (d.presence_status === 'pet_moving' || d.target_class === 'pet') {
-        const pct = Math.round((Number(d.pet_confidence) || 0) * 100);
-        return {
-            text: currentLang === 'vi'
-                ? (pct > 0 ? `THÚ CƯNG ${pct}%` : 'THÚ CƯNG')
-                : (pct > 0 ? `PET ${pct}%` : 'PET'),
-            cls: 'motion-chip chip-pet'
-        };
-    }
-    if (d.presence_status === 'human_moving') {
-        const pct = Math.round((Number(d.human_confidence) || 0) * 100);
-        if (d.target_class === 'human' && pct > 0) {
-            return {
-                text: currentLang === 'vi' ? `CÓ NGƯỜI ${pct}%` : `HUMAN ${pct}%`,
-                cls: 'motion-chip chip-moving'
-            };
-        }
+    if (d.presence_status === 'human_moving' || d.presence_status === 'pet_moving') {
         return { text: currentLang === 'vi' ? 'CÓ DI CHUYỂN' : 'MOVING', cls: 'motion-chip chip-moving' };
     }
     if (d.motion_calibrated) {
@@ -4765,17 +4729,14 @@ function updateMultiTxWorkspaceDOM(msData) {
     if (enEl) enEl.textContent = `${Number(fusion?.energy_db || 0).toFixed(1)} dB`;
     if (moEl) moEl.textContent = Number(fusion?.motion_score || 0).toFixed(3);
     if (domEl) {
-        const hlTxt = Number(fusion?.high_low_ratio || 0) > 0
-            ? ` · H/L ${Number(fusion.high_low_ratio).toFixed(2)}x`
-            : '';
         if (fusion && fusion.dominant_mac && Number(fusion.energy_db || 0) >= 0.25) {
             const domIdx = txList.findIndex(t => t.mac && t.mac.toUpperCase() === fusion.dominant_mac.toUpperCase());
             const domItem = domIdx >= 0 ? txList[domIdx] : null;
             const prefix = domIdx >= 0 ? `TX${domIdx + 1}` : '';
             const dispName = fusion.dominant_name || (domItem ? resolveTxHostname(domItem, domIdx) : fusion.dominant_mac);
-            domEl.textContent = `${prefix ? prefix + ' · ' : ''}${dispName}${hlTxt}`;
+            domEl.textContent = `${prefix ? prefix + ' · ' : ''}${dispName}`;
         } else {
-            domEl.textContent = hlTxt ? `—${hlTxt}` : '—';
+            domEl.textContent = '—';
         }
     }
     const roleSelects = document.querySelectorAll('.pet-human-role-select');
@@ -4914,10 +4875,7 @@ function updateMultiTxWorkspaceDOM(msData) {
         const r = card._refs || {};
         const isFocused = (mk === focusLower) || (!focusLower && idx === 0);
         card.classList.toggle('focused-tx', isFocused);
-        if (r.nameEl) {
-            const roleTag = d.tx_role === 'high' ? ' [Cao]' : (d.tx_role === 'low' ? ' [Thấp]' : '');
-            r.nameEl.textContent = `${resolveTxHostname(d, idx)}${roleTag}`;
-        }
+        if (r.nameEl) r.nameEl.textContent = resolveTxHostname(d, idx);
         if (r.macEl) r.macEl.textContent = `${d.mac || ''}${d.ip ? ` · ${d.ip}` : ''}`;
         if (r.focusBtn) {
             r.focusBtn.classList.toggle('active', isFocused);
@@ -4935,16 +4893,7 @@ function updateMultiTxWorkspaceDOM(msData) {
         if (r.dopEl) r.dopEl.textContent = `${Number(d.doppler_energy_db || 0).toFixed(1)} dB`;
         if (r.velEl) r.velEl.textContent = `f₉₀: ${Number(d.doppler_hz || 0).toFixed(1)} Hz · ${Number(d.doppler_velocity_mps || 0).toFixed(2)} m/s`;
         if (r.moEl) r.moEl.textContent = Number(d.motion_score || 0).toFixed(3);
-        if (r.wEl) {
-            if (d.wave_detected) {
-                r.wEl.textContent = `VẪY (${Math.round((Number(d.wave_confidence) || 0) * 100)}%)`;
-            } else if (d.target_class && d.target_class !== 'none') {
-                const tcLbl = d.target_class === 'pet' ? 'Pet' : 'Người';
-                r.wEl.textContent = `${tcLbl} · ΔRSSI ${Number(d.rssi_drop_db || 0).toFixed(1)}dB`;
-            } else {
-                r.wEl.textContent = `Wave: ${Math.round((Number(d.wave_confidence) || 0) * 100)}%`;
-            }
-        }
+        if (r.wEl) r.wEl.textContent = d.wave_detected ? `VẪY (${Math.round((Number(d.wave_confidence) || 0) * 100)}%)` : `Wave: ${Math.round((Number(d.wave_confidence) || 0) * 100)}%`;
         if (r.distEl) r.distEl.textContent = d.has_data && Number(d.estimated_distance_m) > 0 ? `${Number(d.estimated_distance_m).toFixed(2)} m` : '— m';
         if (r.zoneEl) {
             const zm = getDistanceZoneMeta(d.distance_zone || 'unknown');

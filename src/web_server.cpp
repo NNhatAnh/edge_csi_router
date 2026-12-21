@@ -2883,6 +2883,25 @@ std::string WebServer::buildMultiSummaryJson() const {
     }
 
     const PetHumanClassifier::MultiTxResult ph_fused = PetHumanClassifier::fuseMultiTx(ph_inputs);
+    float fused_rssi_drop = 0.0f;
+    float fused_los_drop = 0.0f;
+    float fused_affected_ratio = 0.0f;
+    float fused_scatter = 0.0f;
+    float fused_spectral_spread = 0.0f;
+    float fused_accel = 0.0f;
+    for (const auto &s : snaps) {
+        if (!s.live || !s.motion_calibrated) continue;
+        const bool s_moving = (s.presence_status == "human_moving" || s.presence_status == "pet_moving");
+        if (any_moving && !s_moving) continue;
+        fused_rssi_drop = std::max(fused_rssi_drop, s.rssi_drop_db);
+        fused_los_drop = std::max(fused_los_drop, s.los_drop);
+        fused_affected_ratio = std::max(fused_affected_ratio, s.affected_tone_ratio);
+        fused_scatter = std::max(fused_scatter, s.csi_ratio_scatter);
+        fused_spectral_spread = std::max(fused_spectral_spread, s.doppler_spectral_spread);
+        if (std::abs(s.doppler_accel_mps2) > std::abs(fused_accel)) {
+            fused_accel = s.doppler_accel_mps2;
+        }
+    }
     const std::string fused_presence =
         any_moving ? ((!any_waving && ph_fused.target_class == "pet") ? "pet_moving" : "human_moving")
                    : (any_calibrated ? "empty_room" : "calibrating");
@@ -2940,6 +2959,12 @@ std::string WebServer::buildMultiSummaryJson() const {
        << ",\"human_confidence\":" << ph_fused.human_confidence
        << ",\"pet_confidence\":" << ph_fused.pet_confidence
        << ",\"high_low_ratio\":" << ph_fused.high_low_ratio
+       << ",\"rssi_drop_db\":" << fused_rssi_drop
+       << ",\"los_drop\":" << fused_los_drop
+       << ",\"affected_tone_ratio\":" << fused_affected_ratio
+       << ",\"csi_ratio_scatter\":" << fused_scatter
+       << ",\"doppler_spectral_spread\":" << fused_spectral_spread
+       << ",\"doppler_accel_mps2\":" << fused_accel
        << ",\"macro_activity\":\"" << fused_activity << "\""
        << ",\"energy_db\":" << max_energy_db
        << ",\"motion_score\":" << max_motion_score

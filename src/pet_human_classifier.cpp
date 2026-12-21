@@ -336,7 +336,7 @@ PetHumanClassifier::MultiTxResult PetHumanClassifier::fuseMultiTx(const std::vec
     MultiTxResult res;
     std::vector<const MultiTxInput *> active_links;
     for (const auto &in : inputs) {
-        if (in.motion_calibrated)
+        if (in.live && in.motion_calibrated)
             active_links.push_back(&in);
     }
     if (active_links.empty())

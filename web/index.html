@@ -277,14 +277,14 @@
                         <div class="pet-prob-section">
                             <div class="pet-prob-labels">
                                 <span class="pet-prob-human-lbl">Người: <strong id="pet-human-pct-lbl">0%</strong></span>
-                                <span class="pet-prob-thresh-note">Ngưỡng: Pet &le; 42% | Người &ge; 58%</span>
+                                <span class="pet-prob-thresh-note" id="pet-thresh-note">Ngưỡng: Pet &le; 42% | Người &ge; 58%</span>
                                 <span class="pet-prob-pet-lbl">Thú cưng: <strong id="pet-pet-pct-lbl">0%</strong></span>
                             </div>
                             <div class="pet-prob-track">
                                 <div class="pet-prob-fill-human" id="pet-prob-human-bar" style="width:0%"></div>
                                 <div class="pet-prob-fill-pet" id="pet-prob-pet-bar" style="width:0%"></div>
-                                <span class="pet-thresh-marker" style="left:42%" title="Ngưỡng chốt Thú cưng (42%)"></span>
-                                <span class="pet-thresh-marker" style="left:58%" title="Ngưỡng chốt Người (58%)"></span>
+                                <span class="pet-thresh-marker" id="pet-marker-low" style="left:42%" title="Ngưỡng chốt Thú cưng"></span>
+                                <span class="pet-thresh-marker" id="pet-marker-high" style="left:58%" title="Ngưỡng chốt Người"></span>
                             </div>
                         </div>
                     </div>
@@ -562,16 +562,13 @@
                             <span class="motion-chip" id="presence-regime-chip" data-i18n="presence_calibrating">ĐANG HIỆU CHUẨN</span>
                         </div>
                     </div>
-                    <!-- 3 Option Trạng Thái Vĩ Mô: Tĩnh lặng · Người · Thú cưng -->
+                    <!-- 2 Option Trạng Thái Vĩ Mô (Doppler 42 sóng & WaveDetector) -->
                     <div class="presence-state-tabs" id="presence-state-tabs" role="status" aria-live="polite">
                         <div class="presence-opt-pill" id="opt-presence-empty" data-state="empty_room" title="Tín hiệu ổn định · Không phát hiện chuyển động vĩ mô">
                             <span data-i18n="opt_empty_room">Tĩnh lặng</span>
                         </div>
-                        <div class="presence-opt-pill" id="opt-presence-moving" data-state="human_moving" title="Phát hiện người di chuyển (che khuất thân người + tán xạ rộng + Doppler liên tục)">
-                            <span data-i18n="opt_human_moving">Người</span>
-                        </div>
-                        <div class="presence-opt-pill" id="opt-presence-pet" data-state="pet_moving" title="Phát hiện thú cưng di chuyển (che khuất thấp + tán xạ hẹp + bùng phát nhanh)">
-                            <span data-i18n="opt_pet_moving">Thú cưng</span>
+                        <div class="presence-opt-pill" id="opt-presence-moving" data-state="human_moving" title="Phát hiện chuyển động / cử chỉ qua Doppler 42 sóng">
+                            <span data-i18n="opt_human_moving">Có di chuyển</span>
                         </div>
                     </div>
                     <div class="metric-value-row">
@@ -593,11 +590,6 @@
                         </div>
                         <div class="multi-fusion-actions">
                             <span class="motion-chip" id="fusion-presence-chip">CHỜ DỮ LIỆU</span>
-                            <select class="pet-human-role-select" id="pet-human-role-select" aria-label="Vai trò độ cao TX cho phân loại Người / Thú cưng" title="Gán vị trí cao/thấp cho TX1 & TX2 khi đặt 2 TX ở 2 độ cao">
-                                <option value="auto">Độ cao TX: Tự động</option>
-                                <option value="tx1_high_tx2_low">TX1 Cao · TX2 Thấp</option>
-                                <option value="tx1_low_tx2_high">TX1 Thấp · TX2 Cao</option>
-                            </select>
                             <div class="chart-mode-tabs" role="tablist" aria-label="Kiểu biểu đồ đa thiết bị">
                                 <button type="button" class="chart-mode-btn multi-chart-mode-btn active" data-mode="heatmap">Heatmap Doppler</button>
                                 <button type="button" class="chart-mode-btn multi-chart-mode-btn" data-mode="motion">Đường Doppler (dB)</button>
@@ -615,7 +607,7 @@
                             <strong class="fusion-kpi-val" id="fusion-motion-val">0.000</strong>
                         </div>
                         <div class="fusion-kpi-item">
-                            <span class="fusion-kpi-lbl">LUỒNG NỔI TRỘI · CAO/THẤP</span>
+                            <span class="fusion-kpi-lbl">LUỒNG NỔI TRỘI NHẤT</span>
                             <strong class="fusion-kpi-val" id="fusion-dominant-val">—</strong>
                         </div>
                         <div class="fusion-kpi-item fusion-kpi-wide">
