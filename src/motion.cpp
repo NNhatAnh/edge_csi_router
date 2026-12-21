@@ -53,6 +53,15 @@ constexpr float kExitMacroEnergyDb = 3.2f;
 constexpr size_t kMacroEnterCols = 3;
 constexpr size_t kMacroExitCols = 6;
 
+// Phục hồi Adaptive Quiet Floor khi nền thực tế tăng lên và khóa cứng presence_detected_
+constexpr size_t kFloorRecoveryWindowCols = 100;  // 8.0 s @ 0.08 s/cột
+constexpr float kFloorRecoveryMinGapDb = 2.0f;    // kích hoạt khi p15 vượt sàn > 2.0 dB
+constexpr float kFloorRecoveryStopGapDb = 0.5f;   // dừng khi sàn đã áp sát p25 trong vòng 0.5 dB
+constexpr float kFloorRecoveryMaxRelDb = 8.5f;    // từ chối phục hồi nếu năng lượng > 8.5 dB trên sàn
+constexpr float kFloorRecoveryMaxSpreadDb = 3.5f; // nền ổn định có p90 - p15 <= 3.5 dB
+constexpr double kFloorRecoveryAlpha = 0.03;      // tốc độ nâng chậm ~3%/cột
+constexpr double kFloorRecoveryMaxStepDb = 0.15;  // tối đa +0.15 dB/cột
+
 const std::array<int, 4> kBlockOrder = {0, 1, 3, 2};
 
 // Thiết kế bộ lọc Butterworth bậc 4 (2 tầng SOS) bằng biến đổi song tuyến
@@ -372,8 +381,10 @@ void MotionDetector::configureFrequencyAxis(double fs_hz) {
 
     if (changed) {
         trace_cols_.clear();
+        raw_low_hist_.clear();
         floor_calibrated_ = false;
         floor_adapt_cols_ = 0;
+        floor_recovery_active_ = false;
         macro_enter_cols_ = 0;
         macro_quiet_cols_ = 0;
         ++doppler_version_;
@@ -422,10 +433,12 @@ void MotionDetector::reset() {
     configureFrequencyAxis(kFs100);
 
     trace_cols_.clear();
+    raw_low_hist_.clear();
     ++doppler_version_;
     macro_enter_cols_ = 0;
     macro_quiet_cols_ = 0;
     floor_adapt_cols_ = 0;
+    floor_recovery_active_ = false;
 
     motion_calibrated_ = false;
     calibration_sample_stable_ = false;
@@ -1203,13 +1216,50 @@ bool MotionDetector::stepDopplerWindow() {
                 macro_enter_cols_ = 0;
             }
 
-            // Adaptive Quiet Floor (Leaky Baseline): khi phòng yên tĩnh kéo dài >= 2.0 s, tự bám nền chậm
+            raw_low_hist_.push_back(raw_low_db[ti]);
+            while (raw_low_hist_.size() > kFloorRecoveryWindowCols)
+                raw_low_hist_.pop_front();
+
+            // Adaptive Quiet Floor (Leaky Baseline):
+            // 1) Nhánh yên tĩnh chuẩn: bám nền 2 chiều khi phòng tĩnh kéo dài >= 2.0 s
             if (!presence_detected_ && bk_cur.energy_db <= 2.2f) {
+                floor_recovery_active_ = false;
                 if (++floor_adapt_cols_ >= 25) {
                     quiet_floor_db_ = std::clamp(0.985 * quiet_floor_db_ + 0.015 * raw_low_db[ti], -45.0, -24.0);
                 }
             } else {
                 floor_adapt_cols_ = 0;
+                // 2) Nhánh gỡ kẹt: nếu sàn bị ghim quá thấp khiến nền phẳng 2.2..8.5 dB giữ cứng presence_detected_
+                if (raw_low_hist_.size() >= kFloorRecoveryWindowCols &&
+                    bk_cur.energy_db <= kFloorRecoveryMaxRelDb &&
+                    (raw_low_db[ti] - quiet_floor_db_) <= kFloorRecoveryMaxRelDb) {
+                    std::vector<double> sorted_raw(raw_low_hist_.begin(), raw_low_hist_.end());
+                    std::sort(sorted_raw.begin(), sorted_raw.end());
+                    const size_t n_hist = sorted_raw.size();
+                    const double p15 = sorted_raw[(n_hist - 1) * 15 / 100];
+                    const double p25 = sorted_raw[(n_hist - 1) * 25 / 100];
+                    const double p90 = sorted_raw[(n_hist - 1) * 90 / 100];
+                    const double spread = p90 - p15;
+                    const bool is_stationary_raised =
+                        ((p90 - quiet_floor_db_) <= kFloorRecoveryMaxRelDb) &&
+                        (spread <= kFloorRecoveryMaxSpreadDb);
+                    if (is_stationary_raised &&
+                        (floor_recovery_active_ || (p15 - quiet_floor_db_) > kFloorRecoveryMinGapDb)) {
+                        floor_recovery_active_ = true;
+                        const double target_floor = std::clamp(p25, -45.0, -24.0);
+                        const double gap = target_floor - quiet_floor_db_;
+                        if (gap > kFloorRecoveryStopGapDb) {
+                            const double step = std::min(kFloorRecoveryMaxStepDb, kFloorRecoveryAlpha * gap);
+                            quiet_floor_db_ = std::clamp(quiet_floor_db_ + step, -45.0, -24.0);
+                        } else {
+                            floor_recovery_active_ = false;
+                        }
+                    } else {
+                        floor_recovery_active_ = false;
+                    }
+                } else {
+                    floor_recovery_active_ = false;
+                }
             }
         }
     }

@@ -125,10 +125,12 @@ class MotionDetector {
 
     // Rolling 17.6s trace buffer (for 10s heatmap + line plot + 10s peak KPIs)
     std::deque<DopplerCol> trace_cols_;
+    std::deque<double> raw_low_hist_;
     uint64_t doppler_version_ = 0;
     size_t macro_enter_cols_ = 0;
     size_t macro_quiet_cols_ = 0;
     size_t floor_adapt_cols_ = 0;
+    bool floor_recovery_active_ = false;
 
     // Output states
     bool motion_calibrated_ = false;
