@@ -40,8 +40,8 @@ struct Options {
     std::string daemon_host = "127.0.0.1";
     int daemon_port = 5243;
     std::string model = "/root/defall_multi/models/defallnet_v1.bin";
-    std::string model_v11;
-    std::string default_model = "v11";
+    std::string model_v121;
+    std::string default_model = "v121";
     std::string web_dir = "/root/defall_multi/web";
     bool gate = true;
     double gate_db = 4.5;
@@ -225,7 +225,7 @@ struct Capture {
     std::string json = "null";
     bool daemon_ok = false, running = false, multi = false, strict_80 = false;
     std::string session_id, target_mac, profile, stopped_trace;
-    std::string active_model = "v11";
+    std::string active_model = "v121";
     std::string links_model;
     std::vector<std::string> targets;
     std::vector<std::unique_ptr<Link>> links;
@@ -258,9 +258,9 @@ Ingest g_in;
 std::atomic<unsigned> g_gates{fall::Doppler | fall::Coherence};
 fall::FallDetector g_idle;
 fall::FallDetector g_idle_v10;
-fall::FallDetector g_idle_v11;
+fall::FallDetector g_idle_v121;
 bool g_has_v10 = false;
-bool g_has_v11 = false;
+bool g_has_v121 = false;
 
 class Events {
   public:
@@ -314,11 +314,11 @@ fall::FallConfig detectorConfig(const Options &o) {
 }
 
 std::string modelPathFor(const Options &o, const std::string &id) {
-    return (id == "v11" && !o.model_v11.empty()) ? o.model_v11 : o.model;
+    return (id == "v121" && !o.model_v121.empty()) ? o.model_v121 : o.model;
 }
 
 const fall::FallDetector &idleFor(const std::string &id) {
-    if (id == "v11" && g_has_v11) return g_idle_v11;
+    if (id == "v121" && g_has_v121) return g_idle_v121;
     if (id == "v10" && g_has_v10) return g_idle_v10;
     return g_idle;
 }
@@ -327,14 +327,14 @@ std::string availableModelsJsonLocked() {
     std::ostringstream oss;
     oss << ",\"active_model\":\"" << escapeJsonString(g_cap.active_model) << "\""
         << ",\"available_models\":["
-        << "{\"id\":\"v11\",\"name\":\"DeFallNet V1.1\",\"label\":\"DeFallNet V1.1 (Mới · 2.4 GHz BW20)\","
-        << "\"ready\":" << (g_has_v11 ? "true" : "false")
-        << ",\"tau\":" << (g_has_v11 ? g_idle_v11.model().config().tau : 0.50f)
-        << ",\"carrier_mhz\":2412,\"coherence_supported\":false,\"experimental_20mhz\":false},"
+        << "{\"id\":\"v121\",\"name\":\"Fall 1.2.1\",\"label\":\"Fall 1.2.1 (Mặc định · 2.4 GHz BW20)\","
+        << "\"ready\":" << (g_has_v121 ? "true" : "false")
+        << ",\"tau\":" << (g_has_v121 ? g_idle_v121.model121().limit() : 1.3098f)
+        << ",\"score_unit\":\"logit\",\"carrier_mhz\":2412,\"coherence_supported\":false,\"doppler_supported\":false,\"experimental_20mhz\":false},"
         << "{\"id\":\"v10\",\"name\":\"DeFallNet V1.0\",\"label\":\"DeFallNet V1.0 (Cũ · 5 GHz 80 MHz)\","
         << "\"ready\":" << (g_has_v10 ? "true" : "false")
         << ",\"tau\":" << (g_has_v10 ? g_idle_v10.model().config().tau : 0.40f)
-        << ",\"carrier_mhz\":5200,\"coherence_supported\":true,\"experimental_20mhz\":true}"
+        << ",\"score_unit\":\"prob\",\"carrier_mhz\":5200,\"coherence_supported\":true,\"doppler_supported\":true,\"experimental_20mhz\":true}"
         << "]";
     return oss.str();
 }
@@ -707,24 +707,24 @@ bool parseSharedFramesJson(const std::string &body,
     return true;
 }
 
-// Poll shared_100hz_ deltas from edge_csi_daemon (:5243) when DeFallNet V1.1 is active.
+// Poll shared_100hz_ deltas from edge_csi_daemon (:5243) when Fall 1.2.1 is active.
 void sharedIngestLoop(const Options &o) {
     std::vector<std::pair<double, std::array<float, fall::kCols>>> rows;
     while (g_running) {
         std::vector<std::pair<std::string, double>> targets;
         std::string sid;
-        bool active_v11 = false;
+        bool active_121 = false;
         {
             std::lock_guard<std::mutex> lk(g_cap.m);
-            active_v11 = (g_cap.active_model == "v11") && g_cap.running && g_cap.daemon_ok;
+            active_121 = (g_cap.active_model == "v121") && g_cap.running && g_cap.daemon_ok;
             sid = g_cap.session_id;
-            if (active_v11) {
+            if (active_121) {
                 for (const auto &link : g_cap.links) {
                     targets.emplace_back(link->mac, link->shared_since_t);
                 }
             }
         }
-        if (!active_v11 || targets.empty()) {
+        if (!active_121 || targets.empty()) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             continue;
         }
@@ -760,7 +760,7 @@ void sharedIngestLoop(const Options &o) {
                 continue;
 
             std::lock_guard<std::mutex> lk(g_cap.m);
-            if (g_cap.active_model != "v11" || !g_cap.running || g_cap.session_id != sid)
+            if (g_cap.active_model != "v121" || !g_cap.running || g_cap.session_id != sid)
                 break;
             auto it = std::find_if(g_cap.links.begin(), g_cap.links.end(),
                                    [&](const auto &link) { return link->mac == mac; });
@@ -865,7 +865,7 @@ void replayLoop(const Options &o) {
 std::string response(const std::string &status, const std::string &type, const std::string &body,
                      const std::string &cache = "no-store") {
     return "HTTP/1.1 " + status + "\r\nContent-Type: " + type + "\r\nContent-Length: " + std::to_string(body.size()) +
-           "\r\nCache-Control: " + cache + "\r\nConnection: close\r\n\r\n" + body;
+           "\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: " + cache + "\r\nConnection: close\r\n\r\n" + body;
 }
 
 std::string liveJson(const Options &o, Events &events, bool live, bool links_only) {
@@ -885,7 +885,7 @@ std::string liveJson(const Options &o, Events &events, bool live, bool links_onl
                << ",\"daemon_ok\":" << (g_cap.daemon_ok ? "true" : "false")
                << ",\"other_mac\":\"" << escapeJsonString(g_in.last_other_mac) << "\",\"capture\":" << g_cap.json
                << ",\"capture_mode\":\"" << (g_cap.multi ? "multi" : "single") << '"'
-               << ",\"input_20mhz_experimental\":" << (g_cap.active_model == "v11" ? "false" : "true")
+               << ",\"input_20mhz_experimental\":" << (g_cap.active_model == "v121" ? "false" : "true")
                << availableModelsJsonLocked()
                << ",\"merge_s\":" << o.merge_s << ",\"parser_stats\":{";
             const char *separator = "";
@@ -1000,9 +1000,9 @@ void handleClient(int fd, const Options &o, Events &events) {
         if (method == "POST") {
             if (head.find("\r\nx-fall-control: 1") == std::string::npos) {
                 out = response("403 Forbidden", "text/plain", "missing control header");
-            } else if (body == "model=v10" || body == "model=v11") {
+            } else if (body == "model=v10" || body == "model=v121") {
                 const std::string want = body.substr(6);
-                if ((want == "v11" && !g_has_v11) || (want == "v10" && !g_has_v10)) {
+                if ((want == "v121" && !g_has_v121) || (want == "v10" && !g_has_v10)) {
                     out = response("400 Bad Request", "text/plain", "requested model not loaded");
                 } else if (want != g_cap.active_model) {
                     g_cap.active_model = want;
@@ -1110,12 +1110,12 @@ bool parseArgs(int argc, char **argv, Options &o) {
                 o.daemon_port = std::atoi(v.c_str() + c + 1);
         } else if (a == "--model")
             o.model = next();
-        else if (a == "--model-v11")
-            o.model_v11 = next();
+        else if (a == "--model-v121" || a == "--model-v11")
+            o.model_v121 = next();
         else if (a == "--default-model") {
             const std::string dm = lower(next());
-            if (dm != "v10" && dm != "v11") {
-                std::fprintf(stderr, "--default-model requires v10 or v11\n");
+            if (dm != "v10" && dm != "v121") {
+                std::fprintf(stderr, "--default-model requires v10 or v121\n");
                 return false;
             }
             o.default_model = dm;
@@ -1151,8 +1151,8 @@ bool parseArgs(int argc, char **argv, Options &o) {
             o.replay_macs.push_back(std::move(mac));
         } else {
             std::fprintf(stderr,
-                         "usage: %s [--port 5245] [--daemon 127.0.0.1:5243] [--model PATH] [--model-v11 PATH] "
-                         "[--default-model v11|v10] [--gate DB | --no-gate] "
+                         "usage: %s [--port 5245] [--daemon 127.0.0.1:5243] [--model PATH] [--model-v121 PATH] "
+                         "[--default-model v121|v10] [--gate DB | --no-gate] "
                          "[--web DIR] [--merge-s S] [--drop-unpaired] "
                          "[--replay FILE [--replay-speed X] [--replay-loops N] [--mac MAC]...]\n",
                          argv[0]);
@@ -1176,10 +1176,10 @@ int main(int argc, char **argv) {
     std::signal(SIGINT, onSignal);
     std::signal(SIGTERM, onSignal);
 
-    if (o.model_v11.empty()) {
+    if (o.model_v121.empty()) {
         const size_t slash = o.model.find_last_of("/\\");
-        o.model_v11 = (slash != std::string::npos) ? (o.model.substr(0, slash + 1) + "defallnet_v11.bin")
-                                                   : "defallnet_v11.bin";
+        o.model_v121 = (slash != std::string::npos) ? (o.model.substr(0, slash + 1) + "fall_v121.bin")
+                                                    : "fall_v121.bin";
     }
     if (!o.replay.empty() && o.default_model != "v10") {
         // Standalone raw replay always uses V1.0 unless V1.0 file is absent
@@ -1188,15 +1188,15 @@ int main(int argc, char **argv) {
 
     {
         g_gates.store(o.gate ? fall::Doppler | fall::Coherence : fall::Coherence);
-        std::string err10, err11;
+        std::string err10, err121;
         g_has_v10 = g_idle_v10.init(o.model, detectorConfig(o), err10);
-        g_has_v11 = g_idle_v11.init(o.model_v11, detectorConfig(o), err11);
-        if (!g_has_v10 && !g_has_v11) {
+        g_has_v121 = g_idle_v121.init(o.model_v121, detectorConfig(o), err121);
+        if (!g_has_v10 && !g_has_v121) {
             std::fprintf(stderr, "[defall_multi] cannot load any model (%s: %s | %s: %s)\n",
-                         o.model.c_str(), err10.c_str(), o.model_v11.c_str(), err11.c_str());
+                         o.model.c_str(), err10.c_str(), o.model_v121.c_str(), err121.c_str());
             return 1;
         }
-        g_cap.active_model = (o.default_model == "v11" && g_has_v11) ? "v11" : (g_has_v10 ? "v10" : "v11");
+        g_cap.active_model = (o.default_model == "v121" && g_has_v121) ? "v121" : (g_has_v10 ? "v10" : "v121");
         if (!g_idle.init(modelPathFor(o, g_cap.active_model), detectorConfig(o), err10)) {
             std::fprintf(stderr, "[defall_multi] cannot init active model: %s\n", err10.c_str());
             return 1;
@@ -1224,8 +1224,8 @@ int main(int argc, char **argv) {
     }
     timeval tv{1, 0};
     ::setsockopt(srv, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-    std::printf("[defall_multi] active=%s (v10=%s v11=%s) on :%d, CSI %s:%d, Doppler gate %s\n",
-                g_cap.active_model.c_str(), g_has_v10 ? "ok" : "no", g_has_v11 ? "ok" : "no", o.port,
+    std::printf("[defall_multi] active=%s (v10=%s v121=%s) on :%d, CSI %s:%d, Doppler gate %s\n",
+                g_cap.active_model.c_str(), g_has_v10 ? "ok" : "no", g_has_v121 ? "ok" : "no", o.port,
                 o.daemon_host.c_str(), o.daemon_port, o.gate ? std::to_string(o.gate_db).c_str() : "off");
     std::fflush(stdout);
 

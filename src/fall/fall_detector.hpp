@@ -10,6 +10,7 @@
 #define FALL_FALL_DETECTOR_HPP
 
 #include "fall/defall_model.hpp"
+#include "fall/fall121_engine.hpp"
 #include "fall/stream_frontend.hpp"
 #include "fall/window_preprocess.hpp"
 
@@ -75,8 +76,10 @@ class FallDetector {
     FallDetector() = default;
     ~FallDetector();
     bool init(const std::string &model_path, const FallConfig &cfg, std::string &error);
-    bool ready() const { return model_.loaded(); }
+    bool ready() const { return is_121_ ? model_121_.loaded() : model_.loaded(); }
+    bool isFall121() const { return is_121_; }
     const DeFallModel &model() const { return model_; }
+    const Fall121Model &model121() const { return model_121_; }
 
     // Thread mode
     void start();
@@ -123,6 +126,9 @@ class FallDetector {
     void record(const WindowResult &r);
 
     DeFallModel model_;
+    Fall121Model model_121_;
+    Fall121Engine engine_121_;
+    bool is_121_ = false;
     FallConfig cfg_;
     unsigned previous_gates_ = 0;
     unsigned gates() const {

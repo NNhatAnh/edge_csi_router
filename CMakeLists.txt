@@ -47,6 +47,7 @@ set(FALL_SRC
   src/fall/window_preprocess.cpp
   src/fall/defall_features.cpp
   src/fall/defall_model.cpp
+  src/fall/fall121_engine.cpp
   src/fall/fall_detector.cpp
   src/fall/alarm_merge.cpp
 )

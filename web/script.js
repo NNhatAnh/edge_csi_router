@@ -5163,7 +5163,8 @@ function updateInspectorHeaderUI() {
         }
     }
 
-    const isFall = Boolean(info.dev && info.dev.wave_detected);
+    const macLower = (info.mac || '').toLowerCase();
+    const isFall = Boolean((info.dev && info.dev.wave_detected) || window.__fallModelAlarms?.has(macLower));
     const isMoving = Boolean(info.dev && (info.dev.presence_status === 'human_moving' || isFall));
     const accentHex = info.isPreviewOnly
         ? '#64748B'
@@ -5516,24 +5517,31 @@ function createRadarTxEntry(item) {
         const cur = nodeG._currentItem;
         if (!cur) return;
         openInspectorPanel();
-        if (cfrState.running) {
-            if (cur.inCapture) {
-                focusDeviceByMac(cur.mac, true);
-            } else {
-                previewNonCapturingDeviceByMac(cur.mac);
-            }
-            return;
-        }
-        if (!cur.inCapture) {
-            handleNewDeviceRadarAdd(cur.cli || cur);
-        } else {
+        if (cur.inCapture) {
             focusDeviceByMac(cur.mac, true);
+        } else {
+            previewNonCapturingDeviceByMac(cur.mac);
+        }
+    };
+
+    const toggleNodeTarget = () => {
+        const cur = nodeG._currentItem;
+        if (!cur) return;
+        if (cur.inCapture) {
+            removeTargetDeviceByMac(cur.mac);
+        } else {
+            handleNewDeviceRadarAdd(cur.cli || cur);
         }
     };
 
     nodeG.addEventListener('click', ev => {
         if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
         activateNode();
+    });
+    nodeG.addEventListener('dblclick', ev => {
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        if (typeof ev.preventDefault === 'function') ev.preventDefault();
+        toggleNodeTarget();
     });
     nodeG.addEventListener('keydown', ev => {
         if (ev.key === 'Enter' || ev.key === ' ') {
@@ -5678,7 +5686,7 @@ function renderRadarTopology() {
     let newCnt = 0;
     items.forEach(x => {
         if (!x.inCapture) newCnt++;
-        else if (x.tx && x.tx.wave_detected) fallCnt++;
+        else if ((x.tx && x.tx.wave_detected) || window.__fallModelAlarms?.has(x.mac_key)) fallCnt++;
         else if (x.tx && x.tx.presence_status === 'human_moving') movingCnt++;
         else staticCnt++;
     });
@@ -5739,7 +5747,7 @@ function renderRadarTopology() {
 
         let stateKey = 'still';
         if (!item.inCapture) stateKey = 'offline';
-        else if (item.tx && item.tx.wave_detected) stateKey = 'fall';
+        else if ((item.tx && item.tx.wave_detected) || window.__fallModelAlarms?.has(item.mac_key)) stateKey = 'fall';
         else if (item.tx && item.tx.presence_status === 'human_moving') stateKey = 'motion';
         const isSelected = Boolean(inspectorOpen && focusLower && item.mac_key === focusLower);
 

@@ -75,5 +75,102 @@
             frame.src = url.href;
         } else frame.contentWindow.postMessage('fall-show',service.origin);
     };
-    button.addEventListener('click', () => setView('fall_detection'));
+    button.addEventListener('click', () => {
+        badge.hidden = true;
+        setView('fall_detection');
+    });
+
+    // Global fall alert monitor: runs in parallel while the user is on any tab (e.g. motion detection).
+    const badge = document.createElement('span');
+    badge.textContent = '!';
+    badge.hidden = true;
+    badge.style.cssText = 'display:inline-block;margin-left:6px;padding:0 6px;border-radius:999px;background:#ff4d67;color:#fff;font-size:11px;font-weight:700;line-height:16px';
+    button.appendChild(badge);
+
+    const toast = document.createElement('div');
+    toast.id = 'fall-alert-toast';
+    toast.hidden = true;
+    toast.setAttribute('role', 'alert');
+    toast.style.cssText = 'position:fixed;top:16px;right:16px;z-index:9999;max-width:360px;background:#2b0d14;border:1px solid #ff4d67;color:#fff;padding:12px 14px;border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.45);font:13px/1.45 "Segoe UI",system-ui,sans-serif';
+    toast.innerHTML = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><strong style="color:#ff7b8e">CẢNH BÁO PHÁT HIỆN NGÃ</strong><button type="button" data-close style="background:none;border:0;color:#ffd0d7;cursor:pointer;font-size:16px;line-height:1">×</button></div><div data-msg style="margin:6px 0 8px"></div><div style="display:flex;gap:8px"><button type="button" data-view style="background:#ff4d67;border:0;color:#fff;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600">Mở tab Phát hiện ngã</button></div>';
+    document.body.appendChild(toast);
+    let hideTimer = 0;
+    toast.querySelector('[data-close]').onclick = () => { toast.hidden = true; };
+    toast.querySelector('[data-view]').onclick = () => {
+        toast.hidden = true;
+        badge.hidden = true;
+        setView('fall_detection');
+    };
+
+    function beepAlert() {
+        try {
+            const Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return;
+            const ctx = new Ctx();
+            const osc = ctx.createOscillator();
+            const gain = ctx.createGain();
+            osc.type = 'sine';
+            osc.frequency.value = 880;
+            gain.gain.setValueAtTime(0.08, ctx.currentTime);
+            gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.35);
+            osc.connect(gain);
+            gain.connect(ctx.destination);
+            osc.start();
+            osc.stop(ctx.currentTime + 0.36);
+        } catch {}
+    }
+
+    window.__fallModelAlarms = new Set();
+    const seenAlarms = new Set();
+    let seeded = false;
+    async function pollFallAlerts() {
+        try {
+            const res = await fetch(service.origin + '/api/fall/trace', {
+                cache: 'no-store',
+                signal: AbortSignal.timeout(2500)
+            });
+            if (res.ok) {
+                const d = await res.json();
+                const sid = d.session_id || '';
+                const links = Array.isArray(d.links) ? d.links : [];
+                const activeAlarms = new Set();
+                let newest = null;
+                for (const l of links) {
+                    const mac = (l.mac || '').toUpperCase();
+                    const snap = l.snapshot || {};
+                    const logit = snap.score_unit === 'logit' || d.active_model === 'v121';
+                    const alarms = Array.isArray(snap.alarms) ? snap.alarms : [];
+                    if (d.running && alarms.length && typeof snap.t === 'number') {
+                        const lastA = alarms[alarms.length - 1];
+                        if (typeof lastA.t === 'number' && (snap.t - lastA.t) >= -1 && (snap.t - lastA.t) < 10) {
+                            activeAlarms.add(mac.toLowerCase());
+                        }
+                    }
+                    for (const a of alarms) {
+                        const key = `${sid}:${mac}:${a.wall_ms ?? a.t}`;
+                        if (!seenAlarms.has(key)) {
+                            seenAlarms.add(key);
+                            if (seeded && d.running) newest = { mac, a, logit };
+                        }
+                    }
+                }
+                window.__fallModelAlarms = activeAlarms;
+                seeded = true;
+                if (newest) {
+                    const scoreStr = newest.logit ? newest.a.score.toFixed(2) : (newest.a.score * 100).toFixed(1) + '%';
+                    toast.querySelector('[data-msg]').textContent =
+                        `TX ${newest.mac} · Điểm ${scoreStr} · Lúc ${new Date(newest.a.wall_ms || Date.now()).toLocaleTimeString('vi-VN')}`;
+                    toast.hidden = false;
+                    if (!fallVisible) badge.hidden = false;
+                    clearTimeout(hideTimer);
+                    hideTimer = setTimeout(() => { toast.hidden = true; }, 12000);
+                    beepAlert();
+                }
+            }
+        } catch { /* fall service may be starting */ }
+        finally {
+            setTimeout(pollFallAlerts, 1200);
+        }
+    }
+    pollFallAlerts();
 })();

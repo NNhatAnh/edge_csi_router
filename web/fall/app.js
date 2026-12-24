@@ -7,7 +7,8 @@ function send(type){if(parent!==window) parent.postMessage(type,host.origin)}
 $('config').onclick=e=>{if(parent!==window){e.preventDefault();send('fall-config')}};
 let tracks=[], names={}, key='', activeModel='', running=false, frozen=false, focus=-1, cursor=null, origin=0, offline=false;
 const clock=t=>Math.max(0,t-origin).toFixed(1)+' s';
-const pct=v=>v==null?'—':(v*100).toFixed(1)+'%';
+const isLogitModel=s=>s?.score_unit==='logit'||activeModel==='v121';
+const fmtScore=(v,logit)=>v==null?'—':(logit?v.toFixed(2):(v*100).toFixed(1)+'%');
 const end=()=>Math.max(origin,...tracks.map(a=>a.snap.t));
 const near=(rows,t)=>rows.reduce((best,p)=>!best||Math.abs(p[0]-t)<Math.abs(best[0]-t)?p:best,null);
 function append(rows,points,t){
@@ -42,14 +43,15 @@ $('latest').onclick=()=>{cursor=null;frozen=false;render()};
 $('pause').onclick=()=>frozen?$('latest').click():inspect(end());
 $('span').onchange=()=>render();
 window.onresize=()=>render();
-function plot(c,rows,start,span,max,color,threshold){
+function plot(c,rows,start,span,max,color,threshold,minVal=0,logit=false){
     const w=c.clientWidth,h=c.clientHeight;
     if(w<60)return;
     const scale=window.devicePixelRatio||1;
     c.width=w*scale;c.height=h*scale;c.start=start;
     const g=c.getContext('2d');g.scale(scale,scale);
     const heat=c.className==='heat', score=c.className==='score';
-    const x=t=>39+(t-start)*(w-51)/span, y=v=>h-23-v/max*(h-36);
+    const range=Math.max(1e-6,max-minVal);
+    const x=t=>39+(t-start)*(w-51)/span, y=v=>h-23-(v-minVal)/range*(h-36);
     g.font='11px Segoe UI';g.fillStyle='#a7bad0';
     for(let j=0;j<=4;j++){
         const t=start+span*j/4;
@@ -57,8 +59,8 @@ function plot(c,rows,start,span,max,color,threshold){
         g.fillRect(x(t),12,.25,h-35);
     }
     for(let j=0;j<=2;j++){
-        const v=max*j/2;
-        g.textAlign='right';g.fillText(heat?Math.round(rows[0][2][Math.round((rows[0][2].length-1)*j/2)]):score?Math.round(v*100)+'%':v.toFixed(2),34,y(v)+3);
+        const v=minVal+range*j/2;
+        g.textAlign='right';g.fillText(heat?Math.round(rows[0][2][Math.round((rows[0][2].length-1)*j/2)]):score?(logit?v.toFixed(1):Math.round(v*100)+'%'):v.toFixed(2),34,y(v)+3);
         g.fillRect(39,y(v),w-51,.3);
     }
     g.save();g.beginPath();g.rect(39,6,w-50,h-27);g.clip();
@@ -89,7 +91,7 @@ function plot(c,rows,start,span,max,color,threshold){
                 prev=null;
                 g.textAlign='center';
                 g.fillStyle=flags&2?'#a7bad0':'#ffc36e';
-                g.fillText(flags&2?'×':'–',x(t),y(0)-3);
+                g.fillText(flags&2?'×':'–',x(t),y(minVal)-3);
             }
         }else{
             if(prev&&t-prev[0]<.1){g.strokeStyle=color;g.lineWidth=1.5;g.beginPath();g.moveTo(x(prev[0]),y(prev[1]));g.lineTo(x(t),y(v));g.stroke()}
@@ -124,22 +126,29 @@ function render(){
         q('.head strong').textContent=offline?'Mất kết nối':alarm?'CẢNH BÁO NGÃ':frozen?'Xem lại':stale?'Chờ CSI':!running?'Xem lại':!s.last?.valid?'Chờ cửa sổ':s.last.gated?'Yên tĩnh':'Đang đánh giá';
         const outputs=el.querySelectorAll('output');
         outputs[0].textContent=r&&Math.abs(r[0]-mark)<(cursor == null ? 0.6 : 0.15)?r[1].toFixed(3)+' dB':'—';
+        const logit=isLogitModel(s);
         let label='Chưa có điểm';
-        if(p&&Math.abs(p[0]-mark)<.9){
-            if(Number.isFinite(p[2]))label=pct(p[2])+' · '+p[4]+'/3 phiếu';
+        if(p&&Math.abs(p[0]-mark)<(logit?3.0:.9)){
+            if(Number.isFinite(p[2]))label=logit?(fmtScore(p[2],true)+' (ngưỡng '+s.tau.toFixed(2)+')'):(fmtScore(p[2],false)+' · '+p[4]+'/3 phiếu');
             else if(p[3]&2)label='Doppler thấp · bỏ qua';
             else if(s.last?.reason==='min_packets'&&Math.abs(s.last.t_end-p[0])<.01)
                 label='Thiếu gói · '+s.last.packets+'/200 trong 5 giây';
-            else label='Cửa sổ không hợp lệ';
+            else label=logit?'Chưa đủ dữ liệu':'Cửa sổ không hợp lệ';
         }
         outputs[1].textContent=label;
         plot(q('.signal'),a.rms,start,span,Math.ceil(peak*10)/10,color);
-        plot(q('.score'),a.pred,start,span,1,color,s.tau);
+        if(logit){
+            let lo=-2,hi=3;
+            for(const row of a.pred)if(Number.isFinite(row[2])){lo=Math.min(lo,Math.floor(row[2]));hi=Math.max(hi,Math.ceil(row[2]+0.5))}
+            plot(q('.score'),a.pred,start,span,hi,color,s.tau,lo,true);
+        }else{
+            plot(q('.score'),a.pred,start,span,1,color,s.tau,0,false);
+        }
         q('section').hidden=!a.heat.length;
         if(a.heat.length)plot(q('.heat'),a.heat,start,span,1,color);
         q('.stats').innerHTML=['Cửa sổ hợp lệ','Suy luận','Cảnh báo'].map((label,j)=>'<div>'+label+'<b>'+Number([s.stats.valid_windows,s.stats.inferences,s.stats.alarms][j])+'</b></div>').join('');
         q('summary').textContent='Lịch sử cảnh báo · '+alarms.length;
-        q('.events').textContent=alarms.slice().reverse().map(b=>clock(b.t)+' · '+pct(b.score)).join('  |  ')||'Chưa có cảnh báo';
+        q('.events').textContent=alarms.slice().reverse().map(b=>clock(b.t)+' · '+fmtScore(b.score,logit)).join('  |  ')||'Chưa có cảnh báo';
     }
 }
 window.onmessage=e=>{
@@ -159,10 +168,12 @@ function applyModelState(state){
     if(!state)return;
     const mid=state.active_model||state.model_id||'';
     if(mid)activeModel=mid;
-    const name=state.model||(mid==='v11'?'DeFallNet V1.1':'DeFallNet V1.0');
+    const name=state.model||(mid==='v121'?'Fall 1.2.1':'DeFallNet V1.0');
     $('modelTitle').textContent=name;
     document.title='Phát hiện ngã · '+name;
-    if(typeof state.tau==='number')$('threshKey').textContent='┄ Ngưỡng '+Math.round(state.tau*100)+'%';
+    if(typeof state.tau==='number'){
+        $('threshKey').textContent=isLogitModel(state)?('┄ Ngưỡng '+state.tau.toFixed(2)):('┄ Ngưỡng '+Math.round(state.tau*100)+'%');
+    }
     const sel=$('modelSelect');
     if(Array.isArray(state.available_models)&&state.available_models.length){
         sel.replaceChildren();
@@ -176,14 +187,14 @@ function applyModelState(state){
         sel.disabled=modelSwitching;
         if(mid)sel.value=mid;
     }
-    $('footerNote').textContent=mid==='v11'
-        ?'Đang chạy DeFallNet V1.1 (2.4 GHz BW20 · ngưỡng 50% · lấy đầu vào shared_100hz_).'
+    $('footerNote').textContent=mid==='v121'
+        ?'Đang chạy Fall 1.2.1 (2.4 GHz BW20 · ngưỡng logit 1.31 · đầu vào shared_100hz_).'
         :'Đang chạy DeFallNet V1.0 (5 GHz / 80 MHz · ngưỡng 40% · đầu vào 2.4 GHz / 20 MHz chỉ thử nghiệm).';
 }
 async function switchModel(val){
     modelSwitching=true;
     $('modelSelect').disabled=true;
-    $('gateStatus').textContent='Đang chuyển sang '+(val==='v11'?'DeFallNet V1.1':'DeFallNet V1.0')+'…';
+    $('gateStatus').textContent='Đang chuyển sang '+(val==='v121'?'Fall 1.2.1':'DeFallNet V1.0')+'…';
     try{
         const res=await fetch('/api/fall/model',{method:'POST',headers:{'X-Fall-Control':'1'},
             body:'model='+encodeURIComponent(val),cache:'no-store',signal:AbortSignal.timeout(4000)});
@@ -218,10 +229,17 @@ async function syncGates(name){
         if(request!==gateRequest)return;
         applyModelState(state);
         const cohOk=state.coherence_supported!==false;
+        const dopOk=state.doppler_supported!==false;
         for(const b of controls){
             if(b.id==='coherence'&&!cohOk){
                 b.setAttribute('aria-checked','false');
-                b.querySelector('span').textContent='Tắt theo V1.1';
+                b.querySelector('span').textContent='Tắt theo 1.2.1';
+                b.disabled=true;
+                continue;
+            }
+            if(b.id==='doppler'&&!dopOk){
+                b.setAttribute('aria-checked','false');
+                b.querySelector('span').textContent='SNR nội bộ';
                 b.disabled=true;
                 continue;
             }
@@ -233,7 +251,7 @@ async function syncGates(name){
         }
         $('gateStatus').textContent=cohOk
             ?'Tất cả TX · Áp dụng từ cửa sổ tiếp theo. Khởi động lại dịch vụ sẽ khôi phục mặc định.'
-            :'Đang dùng V1.1 (không áp dụng ngưỡng tĩnh Coherence 5 GHz). Đổi model áp dụng ngay không ngắt thu CSI.';
+            :'Đang dùng Fall 1.2.1 (tự phát hiện đỉnh SNR >= 3.0). Đổi model áp dụng ngay không ngắt thu CSI.';
     }catch{
         if(request!==gateRequest)return;
         controls.forEach(b=>b.disabled=true);

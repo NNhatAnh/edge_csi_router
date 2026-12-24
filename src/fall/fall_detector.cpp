@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <sstream>
 
 namespace fall {
@@ -123,11 +124,23 @@ FallDetector::~FallDetector() { stop(); }
 
 bool FallDetector::init(const std::string &model_path, const FallConfig &cfg, std::string &error) {
     cfg_ = cfg;
+    is_121_ = false;
+    char magic[4]{};
+    {
+        std::ifstream f(model_path, std::ios::binary);
+        if (f.read(magic, 4) && std::string(magic, 4) == "F121")
+            is_121_ = true;
+    }
+    if (is_121_) {
+        engine_121_.setModel(&model_121_);
+        engine_121_.resetAll();
+        return model_121_.load(model_path, error);
+    }
     return model_.load(model_path, error);
 }
 
 void FallDetector::start() {
-    if (!model_.loaded() || running_.exchange(true))
+    if (!ready() || running_.exchange(true))
         return;
     worker_ = std::thread([this] { run(); });
 }
@@ -221,6 +234,7 @@ void FallDetector::resetStream() {
     shared_seg_ = 0;
     has_latest_ = has_next_ = false;
     decisions_ = Decisions{};
+    engine_121_.resetAll();
     rate_times_.clear();
 }
 
@@ -273,6 +287,46 @@ void FallDetector::pushSyncShared100Hz(double t, const std::array<float, kCols> 
     }
     if (!has_latest_ || t - latest_t_ > kNewSessionGapS)
         newSession(t);
+    if (is_121_) {
+        has_latest_ = true;
+        latest_t_ = t;
+        rate_times_.push_back(t);
+        while (rate_times_.front() < t - 2.0)
+            rate_times_.pop_front();
+        const double span = rate_times_.back() - rate_times_.front();
+        uint64_t pkt_idx = 0;
+        {
+            std::lock_guard<std::mutex> sl(s_mutex_);
+            pkt_idx = ++packets_;
+            stream_t_ = t;
+            rate_hz_ = span > 0.2 ? static_cast<double>(rate_times_.size() - 1) / span : 0.0;
+            if ((pkt_idx % 2) == 0) {
+                double acc = 0.0;
+                for (float v : row)
+                    acc += static_cast<double>(v) * v;
+                filtered_.emplace_back(t, static_cast<float>(std::sqrt(acc / kCols)));
+                while (!filtered_.empty() && filtered_.front().first < stream_t_ - 70.0)
+                    filtered_.pop_front();
+            }
+        }
+        std::vector<Fall121Engine::Decision> decs;
+        engine_121_.push(t, row, decs);
+        for (const auto &d : decs) {
+            WindowResult r;
+            r.start = d.peak_router_t - 5.0;
+            r.end = d.eval_router_t;
+            r.valid = d.valid;
+            r.reason = d.valid ? "" : "not_ready";
+            r.packets = 195;
+            r.prob_raw = d.score;
+            r.score = d.score;
+            r.votes = d.hit ? 1 : 0;
+            r.alarm = d.alarm;
+            r.infer_ms = d.infer_ms;
+            record(r);
+        }
+        return;
+    }
     if (has_latest_ && t - latest_t_ > cfg_.max_gap_s) {
         decisions_.reset();
         {
@@ -644,17 +698,26 @@ std::string FallDetector::snapshotJson(double trace_s) const {
     }
     std::lock_guard<std::mutex> sl(s_mutex_);
     const DecisionConfig &dc = model_.config();
-    const bool is_v11 = (model_.modelVersion() >= 2);
+    const bool is_v11 = !is_121_ && (model_.modelVersion() >= 2);
+    const char *mid = is_121_ ? "v121" : (is_v11 ? "v11" : "v10");
+    const char *mname = is_121_ ? "Fall 1.2.1" : (is_v11 ? "DeFallNet V1.1" : "DeFallNet V1.0");
+    const double tau_val = is_121_ ? static_cast<double>(model_121_.limit()) : static_cast<double>(dc.tau);
+    const bool coh_sup = !is_121_ && model_.supportsCoherenceGate();
+    const bool dop_sup = !is_121_;
     std::ostringstream o;
-    o << "{\"enabled\":" << (model_.loaded() ? "true" : "false") << ",\"running\":" << (running_ ? "true" : "false")
-      << ",\"model_id\":\"" << (is_v11 ? "v11" : "v10") << "\""
-      << ",\"model\":\"" << (is_v11 ? "DeFallNet V1.1" : "DeFallNet V1.0") << "\""
-      << ",\"carrier_hz\":" << num(model_.carrierHz(), 0)
-      << ",\"coherence_supported\":" << (model_.supportsCoherenceGate() ? "true" : "false")
-      << ",\"tau\":" << num(dc.tau, 2) << ",\"gate_coh_db\":" << num(dc.gate_coh_db, 2)
-      << ",\"rule\":\"" << dc.rule_m << "/" << dc.rule_n << "\",\"refractory_s\":" << num(dc.refractory_s, 1)
-      << ",\"coherence_gate\":" << ((model_.supportsCoherenceGate() && (gates() & Coherence)) ? "true" : "false")
-      << ",\"doppler_gate\":" << ((gates() & Doppler) ? "true" : "false") << ",\"doppler_gate_db\":" << num(cfg_.gate_db, 1);
+    o << "{\"enabled\":" << (ready() ? "true" : "false") << ",\"running\":" << (running_ ? "true" : "false")
+      << ",\"model_id\":\"" << mid << "\""
+      << ",\"model\":\"" << mname << "\""
+      << ",\"score_unit\":\"" << (is_121_ ? "logit" : "prob") << "\""
+      << ",\"carrier_hz\":" << num(is_121_ ? 2.412e9 : model_.carrierHz(), 0)
+      << ",\"coherence_supported\":" << (coh_sup ? "true" : "false")
+      << ",\"doppler_supported\":" << (dop_sup ? "true" : "false")
+      << ",\"tau\":" << num(tau_val, is_121_ ? 4 : 2) << ",\"gate_coh_db\":" << num(dc.gate_coh_db, 2)
+      << ",\"rule\":\"" << (is_121_ ? "peak" : (std::to_string(dc.rule_m) + "/" + std::to_string(dc.rule_n)))
+      << "\",\"refractory_s\":" << num(is_121_ ? Fall121Engine::kSilentS : dc.refractory_s, 1)
+      << ",\"coherence_gate\":" << ((coh_sup && (gates() & Coherence)) ? "true" : "false")
+      << ",\"doppler_gate\":" << ((dop_sup && (gates() & Doppler)) ? "true" : "false")
+      << ",\"doppler_gate_db\":" << num(cfg_.gate_db, 1);
     if (has_last_) {
         o << ",\"last\":{\"t_end\":" << num(last_.end, 3) << ",\"valid\":" << (last_.valid ? "true" : "false")
           << ",\"reason\":\"" << last_.reason << "\",\"packets\":" << last_.packets
