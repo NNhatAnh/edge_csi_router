@@ -124,3 +124,12 @@ __pycache__/
 AGENTS.md
 scratch/
 
+# Internal test suites & local router monitoring scripts
+tests/
+tools/monitor_router_perf.py
+
+# Draw.io lock / backup temp files
+*.bkp
+.~*
+.$*
+

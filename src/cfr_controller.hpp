@@ -15,11 +15,15 @@ struct CaptureTargetConfig {
     std::string mac;
     std::string ip;
     int bandwidth = 0;
+    std::string iface;
 };
 
 struct CaptureTargetStatus {
     std::string mac;
     std::string ip;
+    std::string iface;
+    std::string band;
+    size_t channel_index = 0;
     int bandwidth = 0;
     int requested_bandwidth = 0;
     bool bandwidth_fallback = false;
@@ -28,6 +32,16 @@ struct CaptureTargetStatus {
     int disconnect_count = 0;
     std::string sta_cfr_path;
     std::string error;
+};
+
+struct ActiveRadioInfo {
+    std::string iface;
+    std::string phy;
+    std::string hw;
+    std::string mac_dev;
+    std::string band;
+    float center_freq_mhz = 5210.0f;
+    std::vector<std::string> target_macs;
 };
 
 struct CaptureConfig {
@@ -51,10 +65,11 @@ struct CaptureConfig {
 struct CFRCaptureStatus {
     bool running = false;
     std::string capture_mode = "single"; // "single" | "multi"
-    size_t max_multi_targets = 2;
+    size_t max_multi_targets = 10;
     std::string target_mac;
     std::string target_ip;
     std::vector<CaptureTargetStatus> targets;
+    std::vector<ActiveRadioInfo> radios;
     std::string iface;
     std::string phy = "phy00";
     std::string hw = "ath12k_hw2";
@@ -89,7 +104,15 @@ struct CFRCaptureStatus {
 
 class CFRController {
   public:
-    static constexpr size_t kMaxMultiTargets = 2;
+    static constexpr size_t kMaxMultiTargets = 10;
+
+    struct RelayReadResult {
+        int status = 0; // >0: bytes read, 0: timeout/retry, <0: read error
+        size_t bytes = 0;
+        size_t channel_index = 0;
+        std::string iface;
+        std::string hw;
+    };
 
     CFRController();
     ~CFRController();
@@ -106,7 +129,9 @@ class CFRController {
     bool isCapturingLive() const;
     bool isStrict80Mhz() const { return strict_80mhz_fast_.load(std::memory_order_relaxed); }
     int getRelayFd() const;
+    size_t getActiveChannelCount() const;
     ssize_t readRelay(uint8_t *buf, size_t max_bytes, int timeout_ms);
+    RelayReadResult readRelayAny(uint8_t *buf, size_t max_bytes, int timeout_ms);
     void onRawBytesRead(const uint8_t *buf, size_t len);
     void renewLease();
 
@@ -126,6 +151,7 @@ class CFRController {
     static std::string getHwFromIface(const std::string &iface);
     static std::string getMacDevFromIface(const std::string &iface);
     static float getFrequencyFromIface(const std::string &iface);
+    static std::string inferBandNameFromFreq(float freq_mhz);
     static void summarizeTargetBandwidths(const std::vector<CaptureTargetStatus> &targets,
                                         int &out_bw, int &out_req_bw,
                                         bool &out_fallback, std::string &out_bw_list);
@@ -144,6 +170,22 @@ class CFRController {
     std::string pci_path_;
     int pid_ = -1;
     int relay_fd_ = -1;
+    struct RadioChannel {
+        std::string iface;
+        std::string phy;
+        std::string hw;
+        std::string mac_dev;
+        std::string pci_path;
+        std::string band;
+        float center_freq_mhz = 5210.0f;
+        std::string enable_cfr_path;
+        std::string relay_path;
+        int relay_fd = -1;
+        bool hw_enabled = false;
+        std::vector<size_t> target_indices;
+    };
+    std::vector<RadioChannel> channels_;
+    size_t poll_cursor_ = 0;
     bool lock_owned_ = false;
     std::chrono::steady_clock::time_point start_time_;
     std::chrono::steady_clock::time_point last_lease_at_;
@@ -188,13 +230,23 @@ class CFRController {
     mutable std::string cached_iface_for_bw_;
     mutable std::chrono::steady_clock::time_point last_bw_query_time_{};
 
+    static std::string findAth12kPciPathFor(const std::string &phy, const std::string &hw,
+                                            std::string &out_mac_dev);
+    static std::string resolveEnableCfrPath(const std::string &phy, const std::string &hw,
+                                            const std::string &pci_path, const std::string &mac_dev);
+    bool resolveTargetIfaceLocked(const std::string &mac_upper,
+                                  const std::string &hint_iface,
+                                  bool strict_station_presence,
+                                  std::string &out_iface,
+                                  std::string &out_sta_cfr_path) const;
     void refreshFrequencyCacheLocked(const std::string &iface) const;
     void checkProcessAliveLocked();
     void checkTargetConnectionLocked();
     void checkSafetyGuardLocked();
     bool isTargetStationConnectedLocked() const;
-    bool isStationConnectedLocked(const std::string &mac) const;
+    bool isStationConnectedLocked(const std::string &mac, const std::string &iface_hint = "") const;
     bool stopCaptureLocked();
+    void cleanupOpenedChannelsLocked();
     bool acquireSpoolLockLocked(std::string &err);
     void releaseSpoolLockLocked();
     bool isAnyExternalCfrActiveLocked(std::string &reason) const;

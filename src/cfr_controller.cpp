@@ -348,6 +348,115 @@ void CFRController::releaseSpoolLockLocked() {
     lock_owned_ = false;
 }
 
+std::string CFRController::inferBandNameFromFreq(float freq_mhz) {
+    if (freq_mhz < 3000.0f) return "2.4 GHz";
+    if (freq_mhz >= 5925.0f) return "6 GHz";
+    return "5 GHz";
+}
+
+std::string CFRController::findAth12kPciPathFor(const std::string &phy,
+                                                const std::string &hw,
+                                                std::string &out_mac_dev) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::string hw_link = "/sys/kernel/debug/ieee80211/" + phy + "/" + hw;
+    if (fs::exists(hw_link, ec)) {
+        fs::path resolved = fs::canonical(hw_link, ec);
+        if (!ec && !resolved.empty()) {
+            out_mac_dev = resolved.filename().string();
+            return resolved.parent_path().string();
+        }
+    }
+    return findAth12kPciPath();
+}
+
+std::string CFRController::resolveEnableCfrPath(const std::string &phy,
+                                                const std::string &hw,
+                                                const std::string &pci_path,
+                                                const std::string &mac_dev) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    std::string path = "/sys/kernel/debug/ieee80211/" + phy + "/" + hw + "/enable_cfr";
+    if (!fs::exists(path, ec) && !pci_path.empty() && !mac_dev.empty()) {
+        path = pci_path + "/" + mac_dev + "/enable_cfr";
+    }
+    return path;
+}
+
+bool CFRController::resolveTargetIfaceLocked(const std::string &mac_upper,
+                                             const std::string &hint_iface,
+                                             bool strict_station_presence,
+                                             std::string &out_iface,
+                                             std::string &out_sta_cfr_path) const {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const std::string mac_l = toLower(mac_upper);
+    auto probeIface = [&](const std::string &cand_iface, std::string &found_path) -> bool {
+        if (cand_iface.empty()) return false;
+        const std::string phy = getPhyFromIface(cand_iface);
+        const std::string sta_dir = "/sys/kernel/debug/ieee80211/" + phy +
+                                    "/netdev:" + cand_iface + "/stations/" + mac_l;
+        const std::string p_link0 = sta_dir + "/link-0/cfr_capture";
+        if (fs::exists(p_link0, ec)) {
+            found_path = p_link0;
+            return true;
+        }
+        const std::string p_plain = sta_dir + "/cfr_capture";
+        if (fs::exists(p_plain, ec)) {
+            found_path = p_plain;
+            return true;
+        }
+        return false;
+    };
+
+    if (probeIface(hint_iface, out_sta_cfr_path)) {
+        out_iface = hint_iface;
+        return true;
+    }
+
+    const std::string base = "/sys/kernel/debug/ieee80211";
+    if (fs::is_directory(base, ec)) {
+        for (const auto &phy_entry : fs::directory_iterator(base, ec)) {
+            if (!phy_entry.is_directory(ec)) continue;
+            for (const auto &net_entry : fs::directory_iterator(phy_entry.path(), ec)) {
+                const std::string dname = net_entry.path().filename().string();
+                if (dname.rfind("netdev:", 0) != 0) continue;
+                const std::string cand = dname.substr(7);
+                if (probeIface(cand, out_sta_cfr_path)) {
+                    out_iface = cand;
+                    return true;
+                }
+            }
+        }
+    }
+
+    if (strict_station_presence) {
+        return false;
+    }
+
+    out_iface = hint_iface;
+    if (out_iface.empty()) {
+        if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.2-0", ec)) {
+            out_iface = "phy00.2-0";
+        } else if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.0-0", ec)) {
+            out_iface = "phy00.0-0";
+        } else {
+            out_iface = "phy00.1-0";
+        }
+    }
+    const std::string phy = getPhyFromIface(out_iface);
+    out_sta_cfr_path = "/sys/kernel/debug/ieee80211/" + phy + "/netdev:" + out_iface +
+                       "/stations/" + mac_l + "/link-0/cfr_capture";
+    if (!fs::exists(out_sta_cfr_path, ec)) {
+        std::string p2 = "/sys/kernel/debug/ieee80211/" + phy + "/netdev:" + out_iface +
+                         "/stations/" + mac_l + "/cfr_capture";
+        if (fs::exists(p2, ec)) {
+            out_sta_cfr_path = p2;
+        }
+    }
+    return true;
+}
+
 bool CFRController::isAnyExternalCfrActiveLocked(std::string &reason) const {
     if (lock_owned_) return false;
     namespace fs = std::filesystem;
@@ -357,16 +466,23 @@ bool CFRController::isAnyExternalCfrActiveLocked(std::string &reason) const {
         reason = "Phát hiện khóa /tmp/cfr_spool.lock đang hoạt động (PID " + std::to_string(owner_pid) + ").";
         return true;
     }
-    std::string enable_cfr_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/enable_cfr";
-    if (!fs::exists(enable_cfr_path, ec) && !pci_path_.empty()) {
-        enable_cfr_path = pci_path_ + "/" + mac_dev_ + "/enable_cfr";
+    auto checkChannel = [&](const std::string &phy, const std::string &hw,
+                            const std::string &pci, const std::string &mac_dev) -> bool {
+        const std::string p = resolveEnableCfrPath(phy, hw, pci, mac_dev);
+        char ch = '0';
+        if (readSysfsFirstChar(p, ch) && ch == '1') {
+            reason = "Thanh ghi enable_cfr trên " + phy + "/" + hw + " đang bật (=1) bởi công cụ khác.";
+            return true;
+        }
+        return false;
+    };
+    if (!channels_.empty()) {
+        for (const auto &c : channels_) {
+            if (checkChannel(c.phy, c.hw, c.pci_path, c.mac_dev)) return true;
+        }
+        return false;
     }
-    char ch = '0';
-    if (readSysfsFirstChar(enable_cfr_path, ch) && ch == '1') {
-        reason = "Thanh ghi enable_cfr trên " + phy_ + "/" + hw_ + " đang bật (=1) bởi công cụ khác.";
-        return true;
-    }
-    return false;
+    return checkChannel(phy_, hw_, pci_path_, mac_dev_);
 }
 
 void CFRController::cleanupDumpFiles(size_t keep_latest) {
@@ -408,7 +524,14 @@ void CFRController::cleanupDumpFiles(size_t keep_latest) {
 }
 
 void CFRController::checkProcessAliveLocked() {
-    if (running_ && relay_fd_ < 0) {
+    bool has_open_fd = (relay_fd_ >= 0);
+    for (const auto &ch : channels_) {
+        if (ch.relay_fd >= 0) {
+            has_open_fd = true;
+            break;
+        }
+    }
+    if (running_ && !has_open_fd) {
         std::string mac = target_mac_;
         stopCaptureLocked();
         last_error_ = "Kênh relay cfr_capture0 đã đóng. Đã dọn sạch thanh ghi CFR.";
@@ -434,7 +557,7 @@ void CFRController::checkSafetyGuardLocked() {
     }
 }
 
-bool CFRController::isStationConnectedLocked(const std::string &mac) const {
+bool CFRController::isStationConnectedLocked(const std::string &mac, const std::string &iface_hint) const {
     if (mac.empty())
         return true;
 
@@ -445,17 +568,19 @@ bool CFRController::isStationConnectedLocked(const std::string &mac) const {
     // 1. Kiểm tra debugfs của driver vô tuyến Linux mac80211 / ath12k
     const std::string base_debugfs = "/sys/kernel/debug/ieee80211";
     if (fs::is_directory(base_debugfs, ec)) {
-        if (!phy_.empty() && !iface_.empty()) {
-            std::string sta_dir = base_debugfs + "/" + phy_ + "/netdev:" + iface_ + "/stations/" + mac_lower;
+        const std::string check_iface = !iface_hint.empty() ? iface_hint : iface_;
+        const std::string check_phy = !iface_hint.empty() ? getPhyFromIface(iface_hint) : phy_;
+        if (!check_phy.empty() && !check_iface.empty()) {
+            std::string sta_dir = base_debugfs + "/" + check_phy + "/netdev:" + check_iface + "/stations/" + mac_lower;
             if (fs::exists(sta_dir, ec)) return true;
 
             std::string sta_link0 = sta_dir + "/link-0";
             if (fs::exists(sta_link0, ec)) return true;
         }
 
-        if (capture_mode_ != "multi") {
+        if (capture_mode_ != "multi" || iface_hint.empty()) {
             // Quét tìm trên bất kỳ netdev nào của phy này (đề phòng client roam băng tần ở single mode)
-            std::string phy_base = base_debugfs + "/" + (phy_.empty() ? "phy00" : phy_);
+            std::string phy_base = base_debugfs + "/" + (check_phy.empty() ? "phy00" : check_phy);
             if (fs::is_directory(phy_base, ec)) {
                 for (const auto &entry : fs::directory_iterator(phy_base, ec)) {
                     const std::string name = entry.path().filename().string();
@@ -474,10 +599,10 @@ bool CFRController::isStationConnectedLocked(const std::string &mac) const {
 
 bool CFRController::isTargetStationConnectedLocked() const {
     if (targets_.empty()) {
-        return isStationConnectedLocked(target_mac_);
+        return isStationConnectedLocked(target_mac_, iface_);
     }
     for (const auto &t : targets_) {
-        if (t.cfr_enabled && isStationConnectedLocked(t.mac)) {
+        if (t.cfr_enabled && isStationConnectedLocked(t.mac, t.iface)) {
             return true;
         }
     }
@@ -503,7 +628,7 @@ void CFRController::checkTargetConnectionLocked() {
     last_connection_check_ = now;
 
     if (targets_.empty()) {
-        if (!isStationConnectedLocked(target_mac_)) {
+        if (!isStationConnectedLocked(target_mac_, iface_)) {
             ++target_disconnect_count_;
             if (target_disconnect_count_ >= 2) {
                 std::string mac = target_mac_;
@@ -524,7 +649,7 @@ void CFRController::checkTargetConnectionLocked() {
     std::string last_lost_desc;
     for (auto &t : targets_) {
         if (!t.cfr_enabled) continue;
-        if (!isStationConnectedLocked(t.mac)) {
+        if (!isStationConnectedLocked(t.mac, t.iface)) {
             ++t.disconnect_count;
             std::cerr << "[CFR] Target station " << t.mac
                       << " connection check failed (" << t.disconnect_count << "/2)\n";
@@ -575,6 +700,33 @@ bool CFRController::startCapture(const std::string &mac,
     return startCapture(cfg);
 }
 
+void CFRController::cleanupOpenedChannelsLocked() {
+    for (const auto &t : targets_) {
+        if (t.cfr_enabled && !t.sta_cfr_path.empty()) {
+            writeSysfs(t.sta_cfr_path, "0 0 0 0", true);
+        }
+    }
+    for (auto &ch : channels_) {
+        if (ch.hw_enabled) {
+            if (!ch.enable_cfr_path.empty()) writeSysfs(ch.enable_cfr_path, "0");
+            if (!ch.pci_path.empty() && !ch.mac_dev.empty()) {
+                writeSysfs(ch.pci_path + "/" + ch.mac_dev + "/enable_cfr", "0");
+            }
+            ch.hw_enabled = false;
+        }
+        if (ch.relay_fd >= 0) {
+            close(ch.relay_fd);
+            ch.relay_fd = -1;
+        }
+    }
+    channels_.clear();
+    relay_fd_ = -1;
+    if (raw_stream_.is_open()) {
+        raw_stream_.close();
+    }
+    recording_active_ = false;
+}
+
 bool CFRController::startCapture(const CaptureConfig &cfg) {
     std::lock_guard<std::mutex> lock(mutex_);
 
@@ -585,7 +737,7 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     namespace fs = std::filesystem;
     std::error_code ec;
 
-    // 1. Chuẩn hóa danh sách target (hỗ trợ cả single payload cũ lẫn targets[] mới)
+    // 1. Chuẩn hóa danh sách target (hỗ trợ cả single payload cũ lẫn targets[] mới đa băng tần)
     std::vector<CaptureTargetConfig> req_targets;
     if (!cfg.targets.empty()) {
         for (const auto &t : cfg.targets) {
@@ -596,11 +748,16 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
                 if (ex.mac == u) { dup = true; break; }
             }
             if (!dup) {
-                req_targets.push_back({u, t.ip, (t.bandwidth >= 0 ? t.bandwidth : cfg.bandwidth)});
+                req_targets.push_back({
+                    u,
+                    t.ip,
+                    (t.bandwidth >= 0 ? t.bandwidth : cfg.bandwidth),
+                    !t.iface.empty() ? t.iface : cfg.iface
+                });
             }
         }
     } else if (!cfg.mac.empty()) {
-        req_targets.push_back({toUpper(cfg.mac), cfg.ip, cfg.bandwidth});
+        req_targets.push_back({toUpper(cfg.mac), cfg.ip, cfg.bandwidth, cfg.iface});
     }
 
     if (req_targets.empty()) {
@@ -610,120 +767,111 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
 
     std::string req_mode = (cfg.capture_mode == "multi" || req_targets.size() > 1) ? "multi" : "single";
     if (req_mode == "multi" && req_targets.size() > kMaxMultiTargets) {
-        last_error_ = "Chế độ đa thiết bị hiện hỗ trợ tối đa " +
-                      std::to_string(kMaxMultiTargets) + " thiết bị cùng băng tần.";
+        last_error_ = "Chế độ đa thiết bị hỗ trợ tối đa " +
+                      std::to_string(kMaxMultiTargets) + " thiết bị (tổng 2.4 GHz + 5 GHz).";
         return false;
     }
 
-    std::string chosen_iface = cfg.iface;
-    const std::string primary_mac_lower = toLower(req_targets.front().mac);
-
-    if (chosen_iface.empty()) {
-        const std::string base = "/sys/kernel/debug/ieee80211/phy00";
-        if (fs::is_directory(base, ec)) {
-            for (const auto &entry : fs::directory_iterator(base, ec)) {
-                const std::string dirname = entry.path().filename().string();
-                if (dirname.find("netdev:") == 0) {
-                    const std::string p_link0 = entry.path().string() +
-                                                "/stations/" + primary_mac_lower +
-                                                "/link-0/cfr_capture";
-                    const std::string p_plain = entry.path().string() +
-                                                "/stations/" + primary_mac_lower +
-                                                "/cfr_capture";
-                    if (fs::exists(p_link0, ec) || fs::exists(p_plain, ec)) {
-                        chosen_iface = dirname.substr(7);
-                        break;
-                    }
-                }
-            }
-        }
-        if (chosen_iface.empty()) {
-            if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.2-0", ec)) {
-                chosen_iface = "phy00.2-0";
-            } else if (fs::exists("/sys/kernel/debug/ieee80211/phy00/netdev:phy00.0-0", ec)) {
-                chosen_iface = "phy00.0-0";
-            } else {
-                chosen_iface = "phy00.1-0";
-            }
-        }
-    }
-
-    capture_mode_ = req_mode;
-    phy_ = getPhyFromIface(chosen_iface);
-    hw_ = getHwFromIface(chosen_iface);
-    mac_dev_ = getMacDevFromIface(chosen_iface);
-    pci_path_ = findAth12kPciPath();
-    iface_ = chosen_iface;
-    target_mac_ = req_targets.front().mac;
-    target_ip_ = req_targets.front().ip;
-
-    // Kiểm tra và dựng đường dẫn sta_cfr_path cho từng target trên iface_
+    // 2. Xác định interface thực tế và sta_cfr_path cho từng target, đồng thời gom nhóm theo radio (phy, hw)
     targets_.clear();
-    for (const auto &rt : req_targets) {
+    channels_.clear();
+    poll_cursor_ = 0;
+
+    for (size_t i = 0; i < req_targets.size(); ++i) {
+        const auto &rt = req_targets[i];
+        std::string resolved_iface;
+        std::string sta_cfr_path;
+        if (!resolveTargetIfaceLocked(rt.mac, rt.iface, (req_mode == "multi"), resolved_iface, sta_cfr_path)) {
+            targets_.clear();
+            channels_.clear();
+            last_error_ = "Thiết bị " + rt.mac + " không còn kết nối trên băng tần 2.4 GHz hoặc 5 GHz.";
+            return false;
+        }
+
+        const std::string t_phy = getPhyFromIface(resolved_iface);
+        const std::string t_hw = getHwFromIface(resolved_iface);
+        size_t ch_idx = channels_.size();
+        for (size_t j = 0; j < channels_.size(); ++j) {
+            if (channels_[j].phy == t_phy && channels_[j].hw == t_hw) {
+                ch_idx = j;
+                break;
+            }
+        }
+        if (ch_idx == channels_.size()) {
+            RadioChannel ch;
+            ch.iface = resolved_iface;
+            ch.phy = t_phy;
+            ch.hw = t_hw;
+            ch.mac_dev = getMacDevFromIface(resolved_iface);
+            ch.pci_path = findAth12kPciPathFor(t_phy, t_hw, ch.mac_dev);
+            ch.center_freq_mhz = getFrequencyFromIface(resolved_iface);
+            ch.band = inferBandNameFromFreq(ch.center_freq_mhz);
+            ch.enable_cfr_path = resolveEnableCfrPath(t_phy, t_hw, ch.pci_path, ch.mac_dev);
+            ch.relay_path = "/sys/kernel/debug/ieee80211/" + t_phy + "/" + t_hw + "/cfr_capture0";
+            channels_.push_back(std::move(ch));
+        }
+
         CaptureTargetStatus st;
         st.mac = rt.mac;
         st.ip = rt.ip;
+        st.iface = resolved_iface;
+        st.band = channels_[ch_idx].band;
+        st.channel_index = ch_idx;
         st.bandwidth = rt.bandwidth;
         st.requested_bandwidth = rt.bandwidth;
         st.bandwidth_fallback = false;
-        const std::string mac_l = toLower(rt.mac);
-        std::string p1 = "/sys/kernel/debug/ieee80211/" + phy_ + "/netdev:" + iface_ +
-                         "/stations/" + mac_l + "/link-0/cfr_capture";
-        if (!fs::exists(p1, ec)) {
-            std::string p2 = "/sys/kernel/debug/ieee80211/" + phy_ + "/netdev:" + iface_ +
-                             "/stations/" + mac_l + "/cfr_capture";
-            if (fs::exists(p2, ec)) {
-                p1 = p2;
-            }
-        }
-        if (req_mode == "multi" && !fs::exists(p1, ec)) {
-            last_error_ = "Thiết bị " + rt.mac + " không kết nối cùng băng tần (" + iface_ + ").";
-            return false;
-        }
-        st.sta_cfr_path = p1;
+        st.sta_cfr_path = std::move(sta_cfr_path);
+        channels_[ch_idx].target_indices.push_back(targets_.size());
         targets_.push_back(std::move(st));
     }
 
-    std::string hw_link = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_;
-    if (fs::exists(hw_link, ec)) {
-        fs::path resolved = fs::canonical(hw_link, ec);
-        if (!ec && !resolved.empty()) {
-            mac_dev_ = resolved.filename().string();
-            pci_path_ = resolved.parent_path().string();
-        }
-    }
+    const RadioChannel &primary_ch = channels_.front();
+    capture_mode_ = req_mode;
+    iface_ = primary_ch.iface;
+    phy_ = primary_ch.phy;
+    hw_ = primary_ch.hw;
+    mac_dev_ = primary_ch.mac_dev;
+    pci_path_ = primary_ch.pci_path;
+    target_mac_ = req_targets.front().mac;
+    target_ip_ = req_targets.front().ip;
 
-    // Kiểm tra xem có tiến trình ngoài đang chiếm CFR hoặc enable_cfr != 0 không
+    // 3. Kiểm tra thanh ghi ngoài / spool lock trên TẤT CẢ các radio sẽ mở
     std::string ext_reason;
     if (isAnyExternalCfrActiveLocked(ext_reason)) {
+        targets_.clear();
+        channels_.clear();
         last_error_ = ext_reason;
         DriverAuditLogger::instance().log("CFR", "START_CONFLICT", target_mac_, ext_reason);
         return false;
     }
     if (!acquireSpoolLockLocked(ext_reason)) {
+        targets_.clear();
+        channels_.clear();
         last_error_ = ext_reason;
         DriverAuditLogger::instance().log("CFR", "LOCK_CONFLICT", target_mac_, ext_reason);
         return false;
     }
 
-    int primary_bw = targets_.front().bandwidth;
+    // 4. Kiểm tra/chuẩn hóa băng thông khả dụng theo từng target & băng tần riêng
     for (auto &t : targets_) {
-        std::vector<int> avail = getAvailableBandwidths(iface_, t.mac);
+        std::vector<int> avail = getAvailableBandwidths(t.iface, t.mac);
         if (cfg.strict_80mhz && std::find(avail.begin(), avail.end(), 2) == avail.end()) {
             releaseSpoolLockLocked();
+            targets_.clear();
+            channels_.clear();
             last_error_ = "Chế độ Dataset/DeFallNet yêu cầu trạm " + t.mac + " hoạt động ở 80 MHz (5 GHz).";
             return false;
         }
         if (!avail.empty() && std::find(avail.begin(), avail.end(), t.bandwidth) == avail.end()) {
             int adjusted = avail.back();
             std::cout << "[CFR] Requested BW code " << t.bandwidth << " not supported for "
-                      << t.mac << " on " << iface_
+                      << t.mac << " on " << t.iface
                       << ". Auto-adjusting to max available: " << adjusted << '\n';
             t.bandwidth = adjusted;
             t.bandwidth_fallback = (t.bandwidth < t.requested_bandwidth);
         }
     }
-    primary_bw = targets_.front().bandwidth;
+    const int primary_bw = targets_.front().bandwidth;
 
     profile_ = (cfg.profile == "dataset") ? "dataset" : "demo";
     bandwidth_ = primary_bw;
@@ -739,7 +887,8 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     filter_mac_ = cfg.filter_mac;
     lease_sec_ = std::max(0, cfg.lease_sec);
 
-    std::cout << "[CFR] Preparing direct cfr_capture0 (" << capture_mode_ << ", targets=" << targets_.size()
+    std::cout << "[CFR] Preparing direct cfr_capture0 (" << capture_mode_
+              << ", targets=" << targets_.size() << ", radios=" << channels_.size()
               << "): profile=" << profile_ << " Station=" << target_mac_
               << " IFACE=" << iface_ << " PHY=" << phy_ << " HW=" << hw_
               << " BW=" << bandwidth_ << " cfr_period=" << period_
@@ -748,48 +897,54 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
 
     DriverAuditLogger::instance().log("CFR", "START_REQUEST", target_mac_,
         "mode=" + capture_mode_ + " count=" + std::to_string(targets_.size()) +
+        " radios=" + std::to_string(channels_.size()) +
         " profile=" + profile_ + " iface=" + iface_ + " bw=" + std::to_string(bandwidth_) +
         " period=" + std::to_string(period_) + " probe_ms=" + std::to_string(probe_interval_ms_));
 
-    if (!pci_path_.empty()) {
-        writeSysfs(pci_path_ + "/set_fw_recovery", "1");
-    }
-    writeSysfs("/sys/kernel/debug/ath12k/pci-0000:01:00.0/set_fw_recovery", "1");
     refreshFrequencyCacheLocked(iface_);
-
-    // Giữ tối đa 1 session cũ trên /tmp để bảo vệ RAM
     cleanupDumpFiles(1);
 
-    std::string enable_cfr_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/enable_cfr";
-    if (!fs::exists(enable_cfr_path, ec)) {
-        enable_cfr_path = pci_path_ + "/" + mac_dev_ + "/enable_cfr";
-    }
-    char en_ch = '0';
-    const bool was_enabled = fs::exists(enable_cfr_path, ec) &&
-                             readSysfsFirstChar(enable_cfr_path, en_ch) && en_ch == '1';
-    if (was_enabled) {
-        for (const auto &t : targets_) {
-            if (!t.sta_cfr_path.empty() && fs::exists(t.sta_cfr_path, ec)) {
-                writeSysfs(t.sta_cfr_path, "0 0 0 0", true);
+    // 5. Dọn trước nếu có enable_cfr mồ côi & mở cfr_capture0 cho TỪNG radio
+    bool any_was_enabled = false;
+    for (const auto &ch : channels_) {
+        if (!ch.pci_path.empty()) {
+            writeSysfs(ch.pci_path + "/set_fw_recovery", "1");
+        }
+        char en_ch = '0';
+        if (fs::exists(ch.enable_cfr_path, ec) &&
+            readSysfsFirstChar(ch.enable_cfr_path, en_ch) && en_ch == '1') {
+            any_was_enabled = true;
+            for (size_t idx : ch.target_indices) {
+                const auto &t = targets_[idx];
+                if (!t.sta_cfr_path.empty() && fs::exists(t.sta_cfr_path, ec)) {
+                    writeSysfs(t.sta_cfr_path, "0 0 0 0", true);
+                }
             }
         }
+    }
+    writeSysfs("/sys/kernel/debug/ath12k/pci-0000:01:00.0/set_fw_recovery", "1");
+    if (any_was_enabled) {
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        writeSysfs(enable_cfr_path, "0");
+        for (const auto &ch : channels_) {
+            writeSysfs(ch.enable_cfr_path, "0");
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(15));
     }
 
-    // Mở TRỰC TIẾP cfr_capture0 (O_RDONLY | O_NONBLOCK) & xả sạch byte tồn đọng trước khi bật enable_cfr
-    const std::string relay_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/cfr_capture0";
-    const int rfd = open(relay_path.c_str(), O_RDONLY | O_NONBLOCK);
-    if (rfd < 0) {
-        releaseSpoolLockLocked();
-        last_error_ = "Không mở được kênh relay trực tiếp " + relay_path + ": " + std::strerror(errno);
-        DriverAuditLogger::instance().log("CFR", "RELAY_OPEN_FAIL", target_mac_, last_error_);
-        return false;
+    for (auto &ch : channels_) {
+        const int rfd = open(ch.relay_path.c_str(), O_RDONLY | O_NONBLOCK);
+        if (rfd < 0) {
+            last_error_ = "Không mở được kênh relay trực tiếp " + ch.relay_path + ": " + std::strerror(errno);
+            DriverAuditLogger::instance().log("CFR", "RELAY_OPEN_FAIL", target_mac_, last_error_);
+            cleanupOpenedChannelsLocked();
+            releaseSpoolLockLocked();
+            return false;
+        }
+        drainRelayFd(rfd);
+        ch.relay_fd = rfd;
     }
-    drainRelayFd(rfd);
 
-    // Chuẩn bị phiên ghi raw.bin + SHA-256 nếu bật record_raw
+    // 6. Chuẩn bị phiên ghi raw.bin + SHA-256 nếu bật record_raw
     session_id_ = makeSessionId(profile_);
     session_dir_ = std::string(kSessionsRoot) + "/" + session_id_;
     raw_file_path_ = session_dir_ + "/raw.bin";
@@ -807,7 +962,7 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
         if (statvfs("/tmp", &vfs) == 0) {
             const uint64_t avail_bytes = static_cast<uint64_t>(vfs.f_bavail) * static_cast<uint64_t>(vfs.f_frsize);
             if (avail_bytes < kMinFreeTmpBytes) {
-                close(rfd);
+                cleanupOpenedChannelsLocked();
                 releaseSpoolLockLocked();
                 last_error_ = "Dung lượng RAM trống /tmp dưới 32 MB, không đủ ghi raw.bin an toàn.";
                 return false;
@@ -816,7 +971,7 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
         fs::create_directories(session_dir_, ec);
         raw_stream_.open(raw_file_path_, std::ios::binary | std::ios::trunc);
         if (!raw_stream_.is_open()) {
-            close(rfd);
+            cleanupOpenedChannelsLocked();
             releaseSpoolLockLocked();
             last_error_ = "Không thể tạo file ghi thô " + raw_file_path_;
             return false;
@@ -826,18 +981,20 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
         last_captured_size_ = 0;
     }
 
-    if (!writeSysfs(enable_cfr_path, "1")) {
-        last_error_ = "Failed to write 1 to " + enable_cfr_path;
-        if (raw_stream_.is_open()) raw_stream_.close();
-        recording_active_ = false;
-        close(rfd);
-        releaseSpoolLockLocked();
-        return false;
+    // 7. Bật enable_cfr=1 trên từng radio, chờ 50ms, rồi bật từng station
+    for (auto &ch : channels_) {
+        if (!writeSysfs(ch.enable_cfr_path, "1")) {
+            last_error_ = "Failed to write 1 to " + ch.enable_cfr_path;
+            cleanupOpenedChannelsLocked();
+            releaseSpoolLockLocked();
+            return false;
+        }
+        ch.hw_enabled = true;
     }
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    // Bật tuần tự cfr_capture cho từng thiết bị trong targets_
     size_t enabled_count = 0;
+    std::vector<size_t> channel_enabled_counts(channels_.size(), 0);
     std::string partial_err;
     for (auto &t : targets_) {
         const int initial_bw = t.bandwidth;
@@ -848,9 +1005,11 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
             t.cfr_enabled = true;
             t.connected = true;
             ++enabled_count;
+            if (t.channel_index < channel_enabled_counts.size()) {
+                ++channel_enabled_counts[t.channel_index];
+            }
         } else if (!cfg.strict_80mhz) {
             bool fallback_ok = false;
-            // Khi driver từ chối bw=2 (ví dụ phymode 9 / link_sta->bandwidth < 2), thử bậc trung gian 40 MHz rồi mới về 20 MHz
             std::vector<int> candidates;
             if (initial_bw >= 2) candidates.push_back(1);
             if (initial_bw >= 1) candidates.push_back(0);
@@ -864,6 +1023,9 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
                     t.cfr_enabled = true;
                     t.connected = true;
                     ++enabled_count;
+                    if (t.channel_index < channel_enabled_counts.size()) {
+                        ++channel_enabled_counts[t.channel_index];
+                    }
                     fallback_ok = true;
                     DriverAuditLogger::instance().log("CFR", "BW_FALLBACK", t.mac,
                         "requested_bw=" + std::to_string(t.requested_bandwidth) +
@@ -884,18 +1046,37 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
     }
 
     if (enabled_count == 0) {
-        writeSysfs(enable_cfr_path, "0");
-        if (raw_stream_.is_open()) raw_stream_.close();
-        recording_active_ = false;
-        close(rfd);
+        cleanupOpenedChannelsLocked();
         releaseSpoolLockLocked();
         last_error_ = partial_err.empty() ? "Failed to enable cfr_capture for all targets" : partial_err;
         return false;
     }
+
+    // Nếu một radio có tất cả target đều lỗi cfr_capture thì đóng gọn radio đó để không lãng phí ring buffer
+    for (size_t ci = 0; ci < channels_.size(); ++ci) {
+        if (channel_enabled_counts[ci] == 0) {
+            auto &ch = channels_[ci];
+            if (ch.hw_enabled && !ch.enable_cfr_path.empty()) {
+                writeSysfs(ch.enable_cfr_path, "0");
+                ch.hw_enabled = false;
+            }
+            if (ch.relay_fd >= 0) {
+                close(ch.relay_fd);
+                ch.relay_fd = -1;
+            }
+        }
+    }
+
     std::string bw_list;
     summarizeTargetBandwidths(targets_, bandwidth_, requested_bandwidth_, bandwidth_fallback_, bw_list);
 
-    relay_fd_ = rfd;
+    relay_fd_ = -1;
+    for (const auto &ch : channels_) {
+        if (ch.relay_fd >= 0) {
+            relay_fd_ = ch.relay_fd;
+            break;
+        }
+    }
     pid_ = static_cast<int>(getpid());
     running_ = true;
     start_time_ = std::chrono::steady_clock::now();
@@ -905,11 +1086,13 @@ bool CFRController::startCapture(const CaptureConfig &cfg) {
 
     DriverAuditLogger::instance().log("CFR", "START_COMPLETE", target_mac_,
         "mode=" + capture_mode_ + " enabled=" + std::to_string(enabled_count) + "/" + std::to_string(targets_.size()) +
+        " radios=" + std::to_string(channels_.size()) +
         " direct_fd=" + std::to_string(relay_fd_) + " bw=" + std::to_string(bandwidth_) +
         (targets_.size() > 1 ? (" targets_bw=" + bw_list) : "") +
         " profile=" + profile_);
 
-    std::cout << "[CFR] Direct cfr_capture0 started (FD=" << relay_fd_
+    std::cout << "[CFR] Direct cfr_capture0 started (radios=" << channels_.size()
+              << ", primary_FD=" << relay_fd_
               << ", mode=" << capture_mode_ << ", enabled=" << enabled_count
               << "/" << targets_.size() << ", profile=" << profile_
               << ", primary_MAC=" << target_mac_ << ")\n";
@@ -945,30 +1128,102 @@ int CFRController::getRelayFd() const {
     return relay_fd_;
 }
 
-ssize_t CFRController::readRelay(uint8_t *buf, size_t max_bytes, int timeout_ms) {
-    int fd = -1;
+size_t CFRController::getActiveChannelCount() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t count = 0;
+    for (const auto &ch : channels_) {
+        if (ch.relay_fd >= 0) ++count;
+    }
+    return count;
+}
+
+CFRController::RelayReadResult CFRController::readRelayAny(uint8_t *buf, size_t max_bytes, int timeout_ms) {
+    struct FdSlot {
+        size_t channel_index;
+        int fd;
+        std::string iface;
+        std::string hw;
+    };
+    std::vector<FdSlot> slots;
+    size_t cursor = 0;
+    size_t total_channels = 0;
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!running_ || relay_fd_ < 0) return 0;
-        fd = relay_fd_;
+        if (!running_) return {};
+        total_channels = channels_.size();
+        for (size_t i = 0; i < channels_.size(); ++i) {
+            if (channels_[i].relay_fd >= 0) {
+                slots.push_back({i, channels_[i].relay_fd, channels_[i].iface, channels_[i].hw});
+            }
+        }
+        if (slots.empty() && relay_fd_ >= 0) {
+            slots.push_back({0, relay_fd_, iface_, hw_});
+            total_channels = 1;
+        }
+        cursor = poll_cursor_;
+    }
+    if (slots.empty()) return {};
+
+    std::vector<struct pollfd> pfds(slots.size());
+    for (size_t i = 0; i < slots.size(); ++i) {
+        pfds[i].fd = slots[i].fd;
+        pfds[i].events = POLLIN;
+        pfds[i].revents = 0;
+    }
+    const int pret = poll(pfds.data(), pfds.size(), timeout_ms);
+    if (pret <= 0) return {};
+
+    const size_t nslots = slots.size();
+    for (size_t step = 0; step < nslots; ++step) {
+        const size_t i = (cursor + step) % nslots;
+        if (pfds[i].revents & (POLLERR | POLLNVAL)) {
+            RelayReadResult err_res;
+            err_res.status = -1;
+            err_res.channel_index = slots[i].channel_index;
+            err_res.iface = slots[i].iface;
+            err_res.hw = slots[i].hw;
+            return err_res;
+        }
     }
 
-    struct pollfd pfd {};
-    pfd.fd = fd;
-    pfd.events = POLLIN;
-    const int pret = poll(&pfd, 1, timeout_ms);
-    if (pret <= 0) return 0;
-    if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
-    if (!(pfd.revents & POLLIN)) return 0;
+    for (size_t step = 0; step < nslots; ++step) {
+        const size_t i = (cursor + step) % nslots;
+        if (!(pfds[i].revents & POLLIN)) continue;
+        const ssize_t n = read(slots[i].fd, buf, max_bytes);
+        if (n < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) continue;
+            RelayReadResult err_res;
+            err_res.status = -1;
+            err_res.channel_index = slots[i].channel_index;
+            err_res.iface = slots[i].iface;
+            err_res.hw = slots[i].hw;
+            return err_res;
+        }
+        if (n > 0) {
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+                poll_cursor_ = (i + 1) % nslots;
+            }
+            if (total_channels <= 1) {
+                onRawBytesRead(buf, static_cast<size_t>(n));
+            }
+            RelayReadResult ok;
+            ok.status = 1;
+            ok.bytes = static_cast<size_t>(n);
+            ok.channel_index = slots[i].channel_index;
+            ok.iface = slots[i].iface;
+            ok.hw = slots[i].hw;
+            return ok;
+        }
+    }
+    return {};
+}
 
-    const ssize_t n = read(fd, buf, max_bytes);
-    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
-        return 0;
-    }
-    if (n > 0) {
-        onRawBytesRead(buf, static_cast<size_t>(n));
-    }
-    return n;
+ssize_t CFRController::readRelay(uint8_t *buf, size_t max_bytes, int timeout_ms) {
+    RelayReadResult r = readRelayAny(buf, max_bytes, timeout_ms);
+    if (r.status < 0) return -1;
+    if (r.status == 0) return 0;
+    return static_cast<ssize_t>(r.bytes);
 }
 
 void CFRController::onRawBytesRead(const uint8_t *buf, size_t len) {
@@ -1088,7 +1343,12 @@ bool CFRController::isRunning() {
 
 bool CFRController::isCapturingLive() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return running_ && relay_fd_ >= 0 && !target_mac_.empty();
+    if (!running_ || target_mac_.empty()) return false;
+    if (relay_fd_ >= 0) return true;
+    for (const auto &ch : channels_) {
+        if (ch.relay_fd >= 0) return true;
+    }
+    return false;
 }
 
 std::string CFRController::getCaptureIface() const {
@@ -1188,6 +1448,13 @@ bool CFRController::stopCaptureLocked() {
                 "pid=" + std::to_string(ext_pid));
             return true;
         }
+        for (auto &ch : channels_) {
+            if (ch.relay_fd >= 0) {
+                close(ch.relay_fd);
+                ch.relay_fd = -1;
+            }
+        }
+        channels_.clear();
         if (relay_fd_ >= 0) {
             close(relay_fd_);
             relay_fd_ = -1;
@@ -1202,7 +1469,8 @@ bool CFRController::stopCaptureLocked() {
     }
 
     DriverAuditLogger::instance().log("CFR", "STOP_BEGIN", target_mac_,
-        "iface=" + iface_ + " pid=" + std::to_string(pid_));
+        "iface=" + iface_ + " radios=" + std::to_string(channels_.size()) +
+        " pid=" + std::to_string(pid_));
 
     // =========================================================================
     // NGUYÊN TẮC BẢO VỆ DRIVER ATH12K & KERNEL KHI DỪNG:
@@ -1236,34 +1504,84 @@ bool CFRController::stopCaptureLocked() {
     // 2. Chờ 50ms để DMA và ngắt phần cứng của chip Wi-Fi hoàn tất các frame dở dang
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    // 3. Tắt enable_cfr trên card vô tuyến TIẾP THEO để tắt hoàn toàn CFR engine
-    std::string hw_enable_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/enable_cfr";
-    if (fs::exists(hw_enable_path, ec)) {
-        writeSysfs(hw_enable_path, "0");
-    }
-    if (!pci_path_.empty() && !mac_dev_.empty()) {
-        std::string pci_enable_path = pci_path_ + "/" + mac_dev_ + "/enable_cfr";
-        if (fs::exists(pci_enable_path, ec)) {
-            writeSysfs(pci_enable_path, "0");
+    // 3. Tắt enable_cfr trên TẤT CẢ các radio đang mở TIẾP THEO để tắt hoàn toàn CFR engine
+    if (!channels_.empty()) {
+        for (auto &ch : channels_) {
+            if (!ch.enable_cfr_path.empty() && fs::exists(ch.enable_cfr_path, ec)) {
+                writeSysfs(ch.enable_cfr_path, "0");
+            }
+            if (!ch.pci_path.empty() && !ch.mac_dev.empty()) {
+                std::string pci_enable_path = ch.pci_path + "/" + ch.mac_dev + "/enable_cfr";
+                if (fs::exists(pci_enable_path, ec)) {
+                    writeSysfs(pci_enable_path, "0");
+                }
+            }
+            ch.hw_enabled = false;
+        }
+    } else {
+        std::string hw_enable_path = "/sys/kernel/debug/ieee80211/" + phy_ + "/" + hw_ + "/enable_cfr";
+        if (fs::exists(hw_enable_path, ec)) {
+            writeSysfs(hw_enable_path, "0");
+        }
+        if (!pci_path_.empty() && !mac_dev_.empty()) {
+            std::string pci_enable_path = pci_path_ + "/" + mac_dev_ + "/enable_cfr";
+            if (fs::exists(pci_enable_path, ec)) {
+                writeSysfs(pci_enable_path, "0");
+            }
         }
     }
 
     // 4. Chờ 50ms để relayfs channel xả hết buffer còn đọng và unmap an toàn
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
 
-    // 5. Xả nốt byte cuối trên relay_fd_ rồi đóng FD trực tiếp, đóng raw.bin & nhả /tmp/cfr_spool.lock
-    if (relay_fd_ >= 0) {
+    // 5. Xả nốt byte cuối trên các relay_fd đang mở rồi đóng FD trực tiếp, đóng raw.bin & nhả /tmp/cfr_spool.lock
+    const bool single_channel = (channels_.size() <= 1);
+    auto drainChannelFd = [&](int fd) {
+        if (fd < 0) return;
         uint8_t tail_buf[8192];
-        for (int iter = 0; iter < 64; ++iter) {
-            const ssize_t n = read(relay_fd_, tail_buf, sizeof(tail_buf));
-            if (n <= 0) break;
-            raw_sha256_.update(tail_buf, static_cast<size_t>(n));
-            raw_bytes_ += static_cast<uint64_t>(n);
-            if (recording_active_ && raw_stream_.is_open()) {
-                raw_stream_.write(reinterpret_cast<const char *>(tail_buf), n);
+        if (single_channel) {
+            for (int iter = 0; iter < 64; ++iter) {
+                const ssize_t n = read(fd, tail_buf, sizeof(tail_buf));
+                if (n <= 0) break;
+                raw_sha256_.update(tail_buf, static_cast<size_t>(n));
+                raw_bytes_ += static_cast<uint64_t>(n);
+                if (recording_active_ && raw_stream_.is_open()) {
+                    raw_stream_.write(reinterpret_cast<const char *>(tail_buf), n);
+                }
+            }
+        } else {
+            // Dual-band: tách từng bản ghi nguyên vẹn khi xả tail để không cắt ngang record giữa 2 radio
+            CSIParser tail_parser;
+            std::vector<CSIData> dummy_frames;
+            std::vector<uint8_t> aligned;
+            for (int iter = 0; iter < 64; ++iter) {
+                const ssize_t n = read(fd, tail_buf, sizeof(tail_buf));
+                if (n <= 0) break;
+                if (recording_active_ && raw_stream_.is_open()) {
+                    tail_parser.feed(tail_buf, static_cast<size_t>(n), dummy_frames, &aligned);
+                    if (!aligned.empty()) {
+                        raw_sha256_.update(aligned.data(), aligned.size());
+                        raw_bytes_ += static_cast<uint64_t>(aligned.size());
+                        raw_stream_.write(reinterpret_cast<const char *>(aligned.data()),
+                                          static_cast<std::streamsize>(aligned.size()));
+                    }
+                }
             }
         }
-        close(relay_fd_);
+        close(fd);
+    };
+
+    if (!channels_.empty()) {
+        for (auto &ch : channels_) {
+            if (ch.relay_fd >= 0) {
+                drainChannelFd(ch.relay_fd);
+                ch.relay_fd = -1;
+            }
+        }
+        channels_.clear();
+        relay_fd_ = -1;
+    } else if (relay_fd_ >= 0) {
+        drainChannelFd(relay_fd_);
         relay_fd_ = -1;
     }
 
@@ -1276,7 +1594,6 @@ bool CFRController::stopCaptureLocked() {
         final_sha256_ = raw_sha256_.finalHex();
     }
     if (record_raw_ && !raw_file_path_.empty()) {
-        namespace fs = std::filesystem;
         std::error_code f_ec;
         if (fs::exists(raw_file_path_, f_ec)) {
             last_captured_file_ = raw_file_path_;
@@ -1308,6 +1625,22 @@ CFRCaptureStatus CFRController::getStatus() {
     status.target_mac = target_mac_;
     status.target_ip = target_ip_;
     status.targets = targets_;
+    for (const auto &ch : channels_) {
+        if (ch.relay_fd < 0) continue;
+        ActiveRadioInfo ri;
+        ri.iface = ch.iface;
+        ri.phy = ch.phy;
+        ri.hw = ch.hw;
+        ri.mac_dev = ch.mac_dev;
+        ri.band = ch.band;
+        ri.center_freq_mhz = ch.center_freq_mhz;
+        for (size_t idx : ch.target_indices) {
+            if (idx < targets_.size()) {
+                ri.target_macs.push_back(targets_[idx].mac);
+            }
+        }
+        status.radios.push_back(std::move(ri));
+    }
     status.iface = iface_;
     status.phy = phy_;
     status.hw = hw_;

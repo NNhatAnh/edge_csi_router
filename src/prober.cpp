@@ -1548,7 +1548,7 @@ void ActiveProber::run() {
                     if (sent) {
                         std::lock_guard<std::mutex> lock(mutex_);
                         pending_pings_.push_back({icmp_seq, target_ip, now_ns});
-                        if (pending_pings_.size() > 512) {
+                        if (pending_pings_.size() > 2048) {
                             const std::string dropped_ip = pending_pings_.front().target_ip;
                             pending_pings_.erase(pending_pings_.begin());
                             recordTimeoutLocked(dropped_ip, now_ns);

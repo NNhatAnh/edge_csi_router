@@ -183,8 +183,7 @@ const i18n = {
         v_guide_ready: 'Sẵn sàng thực hiện cử chỉ...',
         // Views
         views: {
-            overview: { title: 'Wi-Fi Sensing', kicker: 'ROUTER TELEMETRY / CSI MONITOR', chart: 'Biến thiên mức độ chuyển động (Motion Score)' },
-            gesture_v: { title: 'Demo công nghệ Wi-Fi Sensing', kicker: 'GESTURE TELEMETRY', chart: 'Biến thiên cử chỉ & Nhận diện' }
+            overview: { title: 'Wi-Fi Sensing', kicker: 'ROUTER TELEMETRY / RADAR & DOPPLER MONITOR', chart: 'Biến thiên mức độ chuyển động (Motion Score)' }
         }
     },
     en: {
@@ -367,8 +366,7 @@ const i18n = {
         v_guide_ready: 'Ready for gesture execution...',
         // Views
         views: {
-            overview: { title: 'Wi-Fi Sensing', kicker: 'ROUTER TELEMETRY / CSI MONITOR', chart: 'Motion Score Activity' },
-            gesture_v: { title: 'V-Gesture Recognition', kicker: 'GESTURE TELEMETRY', chart: 'Confidence Score & Trajectory' }
+            overview: { title: 'Wi-Fi Sensing', kicker: 'ROUTER TELEMETRY / RADAR & DOPPLER MONITOR', chart: 'Motion Score Activity' }
         }
     }
 };
@@ -412,7 +410,61 @@ const colors = ['#00e5ff', '#ff2a85', '#8b5cf6', '#0072ce', '#38bdf8'];
 const canvas = document.getElementById('signal-chart');
 const context = canvas.getContext('2d');
 const emptyOverlay = document.getElementById('chart-empty');
+const energyCanvas = document.getElementById('energy-line-chart');
+const energyContext = energyCanvas ? energyCanvas.getContext('2d') : null;
+const energyEmptyOverlay = document.getElementById('energy-chart-empty');
 const chainSelect = document.getElementById('chain-select');
+
+// Custom device aliases (MAC lowercase -> custom name, e.g. "Phòng ngủ")
+const DEVICE_ALIAS_STORAGE_KEY = 'edge_csi_device_aliases';
+let deviceAliases = (() => {
+    try {
+        const raw = localStorage.getItem(DEVICE_ALIAS_STORAGE_KEY);
+        const parsed = raw ? JSON.parse(raw) : {};
+        return (parsed && typeof parsed === 'object') ? parsed : {};
+    } catch (_) {
+        return {};
+    }
+})();
+let radarAutoFocusEnabled = true;
+let lastAutoFocusSwitchAt = 0;
+let activeRenameMac = '';
+
+function getDeviceAlias(mac) {
+    if (!mac) return '';
+    const v = deviceAliases[String(mac).trim().toLowerCase()];
+    return typeof v === 'string' ? v.trim() : '';
+}
+
+function setDeviceAlias(mac, alias) {
+    if (!mac) return;
+    const key = String(mac).trim().toLowerCase();
+    const clean = String(alias || '').trim();
+    if (clean) {
+        deviceAliases[key] = clean;
+    } else {
+        delete deviceAliases[key];
+    }
+    try {
+        localStorage.setItem(DEVICE_ALIAS_STORAGE_KEY, JSON.stringify(deviceAliases));
+    } catch (_) {}
+}
+
+function getDeviceDisplayName(mac, fallbackName = '') {
+    const alias = getDeviceAlias(mac);
+    if (alias) return alias;
+    if (fallbackName && fallbackName !== '*') return fallbackName;
+    if (mac && currentProberConfig && Array.isArray(currentProberConfig.clients)) {
+        const hit = currentProberConfig.clients.find(c => c.mac && c.mac.toLowerCase() === String(mac).toLowerCase());
+        if (hit && hit.hostname && hit.hostname !== '*') return hit.hostname;
+    }
+    return mac || 'Thiết bị';
+}
+
+function getDeviceShortTag(mac, fallbackTag = 'TX') {
+    const alias = getDeviceAlias(mac);
+    return alias || fallbackTag;
+}
 const calibrateButton = document.getElementById('calibrate-button');
 
 const domElements = {
@@ -510,8 +562,11 @@ let currentProberConfig = {
     clients: []
 };
 
-const MAX_MULTI_TARGETS_DEFAULT = 2;
-const TX_PALETTE = ['#00e5ff', '#f97316', '#22c55e', '#ec4899', '#a78bfa', '#eab308'];
+const MAX_MULTI_TARGETS_DEFAULT = 10;
+const TX_PALETTE = [
+    '#00e5ff', '#f97316', '#22c55e', '#ec4899', '#a78bfa',
+    '#eab308', '#38bdf8', '#f43f5e', '#14b8a6', '#c084fc'
+];
 
 let activeView = 'overview';
 let overviewChartMode = 'heatmap'; // 'heatmap' | 'motion'
@@ -526,12 +581,255 @@ let lastDomUpdateAt = 0;
 
 let selectedMultiTargets = []; // [{ mac, ip, iface, band, hostname, bandwidth }]
 function inferBandFromClientOrIface(band, iface) {
-    if (band === '2.4GHz' || band === '5GHz' || band === '6GHz') return band;
+    const b = String(band || '').trim().toLowerCase();
+    if (b === '2.4ghz' || b === '2.4 ghz' || b === '2.4g' || b.includes('2.4')) return '2.4GHz';
+    if (b === '6ghz' || b === '6 ghz' || b === '6g' || b.startsWith('6')) return '6GHz';
+    if (b === '5ghz' || b === '5 ghz' || b === '5g' || b.startsWith('5')) return '5GHz';
     if (iface && iface.includes('.1-')) return '2.4GHz';
     if (iface && (iface.includes('.0-') || iface.includes('.2-'))) return '5GHz';
     return '';
 }
+
+function getBandDisplayMeta(bandStr) {
+    const b = inferBandFromClientOrIface(bandStr, '');
+    if (b === '2.4GHz') return { label: '2.4 GHz', cls: 'band-2g' };
+    if (b === '6GHz') return { label: '6 GHz', cls: 'band-6g' };
+    if (b === '5GHz') return { label: '5 GHz', cls: 'band-5g' };
+    return { label: bandStr || 'Wi-Fi', cls: 'band-generic' };
+}
+
+const radarSlotOrder = new Map();
+const radarTxMap = new Map();
+const radarLinkMap = new Map();
+let radarBackdropSig = '';
+let radarSvgRouterG = null;
+let radarTooltipMac = '';
 let focusedMultiMac = '';
+let inspectedPreviewMac = '';
+let inspectorOpen = false;
+let inspectorRelayoutTimerA = null;
+let inspectorRelayoutTimerB = null;
+
+function openInspectorPanel() {
+    const splitEl = document.getElementById('radar-doppler-split');
+    const panelEl = document.getElementById('inspector-panel');
+    inspectorOpen = true;
+    if (panelEl) {
+        panelEl.hidden = false;
+        panelEl.setAttribute('aria-hidden', 'false');
+    }
+    if (splitEl) {
+        splitEl.setAttribute('data-panel-open', 'true');
+        splitEl.classList.remove('inspector-closed');
+    }
+    clearTimeout(inspectorRelayoutTimerA);
+    clearTimeout(inspectorRelayoutTimerB);
+    requestAnimationFrame(() => {
+        renderRadarTopology();
+        resizeCanvas();
+        drawCurrent();
+    });
+    inspectorRelayoutTimerA = setTimeout(() => {
+        renderRadarTopology();
+        resizeCanvas();
+        drawCurrent();
+    }, 120);
+    inspectorRelayoutTimerB = setTimeout(() => {
+        renderRadarTopology();
+        resizeCanvas();
+        drawCurrent();
+    }, 340);
+}
+
+function closeInspectorPanel() {
+    const splitEl = document.getElementById('radar-doppler-split');
+    const panelEl = document.getElementById('inspector-panel');
+    inspectorOpen = false;
+    if (panelEl) {
+        panelEl.setAttribute('aria-hidden', 'true');
+    }
+    if (splitEl) {
+        splitEl.setAttribute('data-panel-open', 'false');
+        splitEl.classList.add('inspector-closed');
+    }
+    renderRadarTopology();
+    clearTimeout(inspectorRelayoutTimerA);
+    clearTimeout(inspectorRelayoutTimerB);
+    inspectorRelayoutTimerA = setTimeout(() => {
+        renderRadarTopology();
+    }, 120);
+    inspectorRelayoutTimerB = setTimeout(() => {
+        renderRadarTopology();
+    }, 340);
+}
+
+const SVG_NS = 'http://www.w3.org/2000/svg';
+function svgEl(tag, attrs = {}) {
+    const el = document.createElementNS(SVG_NS, tag);
+    for (const [k, v] of Object.entries(attrs)) {
+        if (v !== undefined && v !== null) el.setAttribute(k, String(v));
+    }
+    return el;
+}
+
+const RADAR_STATE_META = {
+    still: { label: 'Không chuyển động', color: '#22D3EE', halo: 'url(#halo-still)' },
+    motion: { label: 'Có chuyển động', color: '#F59E0B', halo: 'url(#halo-motion)' },
+    fall: { label: 'Phát hiện ngã', color: '#EF4444', halo: 'url(#halo-fall)' },
+    offline: { label: 'Xung quanh', color: '#64748B', halo: 'url(#halo-offline)' }
+};
+
+function computeRadarLayoutMetrics() {
+    const stage = document.getElementById('radar-stage');
+    const rect = stage && typeof stage.getBoundingClientRect === 'function'
+        ? stage.getBoundingClientRect()
+        : { width: 960, height: 640 };
+    const W = Math.max(320, Math.round(rect.width || 960));
+    const H = Math.max(300, Math.round(rect.height || 640));
+    const cx = Math.round(W / 2);
+    const cy = Math.round(H / 2) + 4;
+    const fullR = Math.ceil(Math.hypot(W / 2, H / 2));
+
+    const padX = W < 680 ? 86 : 112;
+    const padY = H < 560 ? 82 : 96;
+    const availRx = Math.max(105, (W / 2) - padX);
+    const availRy = Math.max(96, (H / 2) - padY);
+    const txRy = Math.round(availRy * 0.88);
+    const txRx = Math.round(Math.max(Math.min(availRx, txRy), Math.min(availRx * 0.82, Math.min(availRx, txRy * 2.05))));
+    return { W, H, cx, cy, fullR, txRx, txRy };
+}
+
+function renderRadarBackdropAndRouter(m) {
+    const svg = document.getElementById('radar-svg');
+    const ringsLayer = document.getElementById('radar-rings-layer');
+    const sweepLayer = document.getElementById('radar-sweep-layer');
+    const sweepRotor = document.getElementById('radar-sweep-rotor');
+    const routerLayer = document.getElementById('radar-router-layer');
+    if (!svg || !ringsLayer || !sweepRotor || !routerLayer) return;
+
+    const sig = `${m.W}x${m.H}`;
+    if (sig !== radarBackdropSig) {
+        radarBackdropSig = sig;
+        const { W, H, cx, cy, fullR, txRx, txRy } = m;
+
+        svg.setAttribute('viewBox', `0 0 ${W} ${H}`);
+        if (sweepLayer) sweepLayer.setAttribute('transform', `translate(${cx}, ${cy})`);
+
+        const sweepGrad = document.getElementById('sweep-radial-fade');
+        if (sweepGrad) {
+            sweepGrad.setAttribute('cx', '0');
+            sweepGrad.setAttribute('cy', '0');
+            sweepGrad.setAttribute('r', String(fullR));
+        }
+
+        // 1. Expansive full-canvas concentric rings, axes & subtle compass ticks (exact radar_ui_sim)
+        const ringChildren = [];
+        ringChildren.push(svgEl('line', {
+            x1: 0, y1: cy, x2: W, y2: cy,
+            stroke: 'rgba(34, 211, 238, 0.085)', 'stroke-width': 1, 'stroke-dasharray': '4 7'
+        }));
+        ringChildren.push(svgEl('line', {
+            x1: cx, y1: 0, x2: cx, y2: H,
+            stroke: 'rgba(34, 211, 238, 0.085)', 'stroke-width': 1, 'stroke-dasharray': '4 7'
+        }));
+        ringChildren.push(svgEl('line', {
+            x1: cx - fullR, y1: cy - fullR, x2: cx + fullR, y2: cy + fullR,
+            stroke: 'rgba(34, 211, 238, 0.04)', 'stroke-width': 1
+        }));
+        ringChildren.push(svgEl('line', {
+            x1: cx + fullR, y1: cy - fullR, x2: cx - fullR, y2: cy + fullR,
+            stroke: 'rgba(34, 211, 238, 0.04)', 'stroke-width': 1
+        }));
+
+        const baseStep = Math.max(76, Math.min(128, Math.round(Math.min(W, H) * 0.145)));
+        const ringCount = Math.max(5, Math.ceil(fullR / baseStep));
+        const tickRingR = Math.round(Math.min(Math.max(txRx, txRy) * 1.18, fullR * 0.88));
+
+        for (let i = 1; i <= ringCount; i++) {
+            const r = i * baseStep;
+            const fade = Math.max(0.25, Math.min(1, 1 - (r / (fullR * 1.25))));
+            const strokeOpacity = (0.16 * fade).toFixed(3);
+            ringChildren.push(svgEl('circle', {
+                cx, cy, r,
+                fill: 'none',
+                stroke: `rgba(34, 211, 238, ${strokeOpacity})`,
+                'stroke-width': 1,
+                'stroke-dasharray': i % 3 === 0 ? '4 6' : 'none'
+            }));
+        }
+
+        const tickPath = [];
+        for (let deg = 0; deg < 360; deg += 5) {
+            const rad = (deg * Math.PI) / 180;
+            const major = deg % 30 === 0;
+            const r1 = tickRingR;
+            const r2 = tickRingR + (major ? 8 : 4);
+            const x1 = (cx + Math.cos(rad) * r1).toFixed(1);
+            const y1 = (cy + Math.sin(rad) * r1).toFixed(1);
+            const x2 = (cx + Math.cos(rad) * r2).toFixed(1);
+            const y2 = (cy + Math.sin(rad) * r2).toFixed(1);
+            tickPath.push(`M${x1},${y1}L${x2},${y2}`);
+        }
+        ringChildren.push(svgEl('path', {
+            d: tickPath.join(' '),
+            stroke: 'rgba(34, 211, 238, 0.19)',
+            'stroke-width': 1
+        }));
+        ringsLayer.replaceChildren(...ringChildren);
+
+        // 2. Full-canvas Radar Sweep Wedge centered at (0, 0) inside translated sweepLayer
+        const sweepChildren = [];
+        [
+            { deg: 56, opacity: 0.48 },
+            { deg: 30, opacity: 0.56 },
+            { deg: 12, opacity: 0.68 }
+        ].forEach(slice => {
+            const rad = (-slice.deg * Math.PI) / 180;
+            const x = (Math.cos(rad) * fullR).toFixed(2);
+            const y = (Math.sin(rad) * fullR).toFixed(2);
+            sweepChildren.push(svgEl('path', {
+                d: `M 0 0 L ${x} ${y} A ${fullR} ${fullR} 0 0 1 ${fullR} 0 Z`,
+                fill: 'url(#sweep-radial-fade)',
+                opacity: slice.opacity
+            }));
+        });
+        sweepChildren.push(svgEl('line', {
+            x1: 0, y1: 0, x2: fullR, y2: 0,
+            stroke: 'url(#sweep-edge-grad)',
+            'stroke-width': 1.6,
+            filter: 'url(#glow-soft)'
+        }));
+        sweepRotor.replaceChildren(...sweepChildren);
+    }
+
+    // 3. Ensure Central Router RX SVG hub (exact radar_ui_sim)
+    if (!radarSvgRouterG) {
+        const g = svgEl('g', { class: 'router-node', id: 'router-rx-node' });
+        g.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 58, fill: 'url(#router-ambient-grad)' }));
+        g.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 41, class: 'router-outer-ring' }));
+        g.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 32, class: 'router-core' }));
+
+        const iconG = svgEl('g', { class: 'router-icon', transform: 'translate(-15, -15) scale(1.25)' });
+        iconG.appendChild(svgEl('rect', { x: 2, y: 14, width: 20, height: 7, rx: 2 }));
+        iconG.appendChild(svgEl('path', { d: 'M6 17.5h.01M10 17.5h.01' }));
+        iconG.appendChild(svgEl('path', { d: 'M15 14v-4M19 14v-6' }));
+        iconG.appendChild(svgEl('path', { d: 'M12.2 7.2a4.5 4.5 0 0 1 5.6 0' }));
+        iconG.appendChild(svgEl('path', { d: 'M9.8 4.8a8 8 0 0 1 10.4 0' }));
+        g.appendChild(iconG);
+
+        g.appendChild(svgEl('rect', { x: -76, y: 40, width: 152, height: 38, rx: 7, class: 'router-badge-bg' }));
+        const titleT = svgEl('text', { x: 0, y: 56, class: 'router-title-text' });
+        titleT.textContent = 'VNPT Wi-Fi 8 Router';
+        const subT = svgEl('text', { x: 0, y: 71, class: 'router-sub-text', id: 'radar-router-sub-svg' });
+        subT.textContent = 'RX · Thu CSI';
+        g.appendChild(titleT);
+        g.appendChild(subT);
+
+        routerLayer.replaceChildren(g);
+        radarSvgRouterG = { group: g, titleText: titleT, subText: subT };
+    }
+    radarSvgRouterG.group.setAttribute('transform', `translate(${m.cx}, ${m.cy})`);
+}
 let multiSummaryData = null;
 let multiDopplerMap = {};
 let multiMotionHistory = {};
@@ -539,6 +837,11 @@ let multiLastRenderKey = '';
 let userModeSwitchAt = 0;
 let lastDopplerSig = '';
 let lastRenderedMultiSig = '';
+let dopplerPollTimer = null;
+let dopplerFetchInFlight = false;
+let lastRenderedDopplerEndT = -1;
+let lastRenderedDopplerReady = false;
+let chartTabsInitialized = false;
 
 function scheduleRender() {
     if (!renderRequested) {
@@ -610,14 +913,15 @@ function updateStabilityUI(frame, isNewFrame) {
     if (hasScore) {
         domElements.stabilityScoreVal.textContent = Math.round(score);
 
-        // Update Analog Gauge Needle Rotation (-90deg at 0 to +90deg at 100)
+        // Update Analog Gauge Needle Rotation (-90deg at 0 to +90deg at 100) + Arc fill
+        const clampedScore = Math.min(100, Math.max(0, score));
         if (domElements.stabilityNeedle) {
-            const clampedScore = Math.min(100, Math.max(0, score));
             const angle = -90 + (clampedScore / 100) * 180;
-            domElements.stabilityNeedle.style.transform = `rotate(${angle.toFixed(1)}deg)`;
-
-            const needleColorCls = score >= 85 ? 'needle-high' : score >= 70 ? 'needle-med' : score >= 50 ? 'needle-warn' : 'needle-low';
-            domElements.stabilityNeedle.className = `gauge-needle ${needleColorCls}`;
+            domElements.stabilityNeedle.setAttribute('transform', `rotate(${angle.toFixed(1)} 90 84)`);
+        }
+        const arcEl = document.getElementById('dp-gauge-arc');
+        if (arcEl) {
+            arcEl.setAttribute('stroke-dashoffset', String(Math.round(220 * (1 - clampedScore / 100))));
         }
 
         // 1. Rating Label & Top Chip
@@ -784,8 +1088,11 @@ function updateStabilityUI(frame, isNewFrame) {
     } else {
         domElements.stabilityScoreVal.textContent = '—';
         if (domElements.stabilityNeedle) {
-            domElements.stabilityNeedle.style.transform = 'rotate(-90deg)';
-            domElements.stabilityNeedle.className = 'gauge-needle';
+            domElements.stabilityNeedle.setAttribute('transform', 'rotate(-90 90 84)');
+        }
+        const arcEl = document.getElementById('dp-gauge-arc');
+        if (arcEl) {
+            arcEl.setAttribute('stroke-dashoffset', '220');
         }
         if (domElements.stabilityRatingLabel) {
             domElements.stabilityRatingLabel.textContent = currentLang === 'vi' ? 'Chờ dữ liệu' : 'Waiting for data';
@@ -831,7 +1138,8 @@ function updatePresenceUI(frame) {
         }
     }
 
-    if (domElements.presenceValue && domElements.presenceDetailChip && domElements.presenceCaption) {
+    if (domElements.presenceValue && domElements.presenceCaption) {
+        const presCard = document.getElementById('inspector-presence-card');
         if (status === 'human_moving') {
             const isWave = macroActivity === 'waving' || Boolean(frame.wave_detected);
             const dopHz = Number(frame.doppler_hz) || 0;
@@ -840,36 +1148,45 @@ function updatePresenceUI(frame) {
             domElements.presenceValue.textContent = isWave
                 ? (currentLang === 'vi' ? 'Vẫy tay!' : 'Waving!')
                 : (currentLang === 'vi' ? 'Có di chuyển' : 'Moving');
-            domElements.presenceDetailChip.className = 'motion-chip motion-active';
-            domElements.presenceDetailChip.textContent = isWave
-                ? 'WAVE'
-                : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : `DFS ${dopScore.toFixed(2)}`);
+            if (domElements.presenceDetailChip) {
+                domElements.presenceDetailChip.className = 'motion-chip motion-active';
+                domElements.presenceDetailChip.textContent = isWave
+                    ? 'WAVE'
+                    : (dopVel > 0.05 ? `${dopVel.toFixed(2)} m/s` : `DFS ${dopScore.toFixed(2)}`);
+            }
             if (isWave) {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
-                    ? `Phát hiện vẫy tay (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`
-                    : `Hand-wave detected (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`;
+                    ? `Vẫy tay (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`
+                    : `Hand-wave (Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz)`;
             } else if (Math.abs(dopHz) >= 4) {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
-                    ? `Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`
-                    : `Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz (${dopVel.toFixed(2)} m/s)`;
+                    ? `Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz · ${dopVel.toFixed(2)} m/s`
+                    : `Doppler ${dopHz >= 0 ? '+' : ''}${dopHz.toFixed(0)} Hz · ${dopVel.toFixed(2)} m/s`;
             } else {
                 domElements.presenceCaption.textContent = currentLang === 'vi'
-                    ? `Tín hiệu xáo động · Motion ${motionScore.toFixed(2)}`
-                    : `Disturbed signal · Motion ${motionScore.toFixed(2)}`;
+                    ? `Xáo động CSI · Motion ${motionScore.toFixed(2)}`
+                    : `Disturbed CSI · Motion ${motionScore.toFixed(2)}`;
             }
+            if (presCard) presCard.classList.add('is-alert');
         } else if (status === 'empty_room') {
             const dopEnergy = Number(frame.doppler_energy_db) || 0;
             domElements.presenceValue.textContent = t('presence_empty');
-            domElements.presenceDetailChip.className = 'motion-chip motion-quiet';
-            domElements.presenceDetailChip.textContent = Boolean(frame.doppler_ready)
-                ? `${dopEnergy.toFixed(1)} dB`
-                : 'QUIET';
+            if (domElements.presenceDetailChip) {
+                domElements.presenceDetailChip.className = 'motion-chip motion-quiet';
+                domElements.presenceDetailChip.textContent = Boolean(frame.doppler_ready)
+                    ? `${dopEnergy.toFixed(1)} dB`
+                    : 'QUIET';
+            }
             domElements.presenceCaption.textContent = t('caption_empty');
+            if (presCard) presCard.classList.remove('is-alert');
         } else {
             domElements.presenceValue.textContent = t('presence_calibrating');
-            domElements.presenceDetailChip.className = 'motion-chip';
-            domElements.presenceDetailChip.textContent = 'WAIT';
+            if (domElements.presenceDetailChip) {
+                domElements.presenceDetailChip.className = 'motion-chip';
+                domElements.presenceDetailChip.textContent = 'WAIT';
+            }
             domElements.presenceCaption.textContent = t('caption_calibrating');
+            if (presCard) presCard.classList.remove('is-alert');
         }
     }
 }
@@ -1604,49 +1921,25 @@ function initV6Controls() {
 
 async function setView(view) {
     const viewDict = i18n[currentLang]?.views || i18n.vi.views;
-    if (!viewDict[view]) return;
-    const previousView = activeView;
-    activeView = view;
+    const targetView = viewDict[view] ? view : 'overview';
+    activeView = targetView;
     document.querySelectorAll('.tab-btn').forEach(button => {
-        button.classList.toggle('active', button.dataset.view === view);
+        button.classList.toggle('active', button.dataset.view === targetView);
     });
-    document.getElementById('page-title').textContent = viewDict[view].title;
+    const titleEl = document.getElementById('page-title');
+    if (titleEl) titleEl.textContent = viewDict[targetView].title;
 
     const cfrPanel = document.getElementById('cfr-panel');
-    const proberPanel = document.getElementById('prober-panel');
-    const metricGrid = document.querySelector('.metric-grid');
-    const chartPanel = document.getElementById('chart-panel');
-    const gestureVPanel = document.getElementById('gesture-v-panel');
-
-    const overviewTechPanel = document.getElementById('overview-tech-panel');
+    const radarSplit = document.getElementById('radar-doppler-split');
     const multiWorkspace = document.getElementById('multi-tx-workspace');
-    if (view === 'gesture_v') {
-        if (cfrState.running) {
-            await stopCfrCapture(false);
-        }
-        if (cfrPanel) { cfrPanel.hidden = true; cfrPanel.style.display = 'none'; }
-        if (proberPanel) { proberPanel.hidden = true; proberPanel.style.display = 'none'; }
-        if (multiWorkspace) { multiWorkspace.hidden = true; multiWorkspace.style.display = 'none'; }
-        if (metricGrid) { metricGrid.hidden = true; metricGrid.style.display = 'none'; }
-        if (chartPanel) { chartPanel.hidden = true; chartPanel.style.display = 'none'; }
-        if (overviewTechPanel) { overviewTechPanel.hidden = true; overviewTechPanel.style.display = 'none'; }
-        if (gestureVPanel) { gestureVPanel.hidden = false; gestureVPanel.style.display = 'flex'; }
+    if (cfrPanel) { cfrPanel.hidden = false; cfrPanel.style.display = ''; }
+    if (radarSplit) { radarSplit.hidden = false; radarSplit.style.display = ''; }
+    if (multiWorkspace) { multiWorkspace.hidden = false; multiWorkspace.style.display = ''; }
 
-        // Nhúng cổng 8082 với thiết bị đang chọn ở tab Tổng quan (không cần chọn lại trong 8082)
-        enterGestureView();
-    } else {
-        if (previousView === 'gesture_v') await leaveGestureView();
-        if (cfrPanel) { cfrPanel.hidden = false; cfrPanel.style.display = ''; }
-        if (proberPanel) { proberPanel.hidden = false; proberPanel.style.display = ''; }
-        if (metricGrid) { metricGrid.hidden = false; metricGrid.style.display = ''; }
-        if (chartPanel) { chartPanel.hidden = false; chartPanel.style.display = ''; }
-        if (overviewTechPanel) { overviewTechPanel.hidden = false; overviewTechPanel.style.display = ''; }
-        if (gestureVPanel) { gestureVPanel.hidden = true; gestureVPanel.style.display = 'none'; }
-        syncMultiWorkspaceVisibility();
-        updateOverviewChartHeader();
-        if (overviewChartMode === 'heatmap' || overviewChartMode === 'motion') {
-            pollDopplerHeatmap();
-        }
+    syncMultiWorkspaceVisibility();
+    updateOverviewChartHeader();
+    if (overviewChartMode === 'heatmap' || overviewChartMode === 'motion') {
+        pollDopplerHeatmap();
     }
 
     const chainCtrl = document.getElementById('chain-control');
@@ -1657,36 +1950,6 @@ async function setView(view) {
 document.querySelectorAll('.tab-btn').forEach(button => {
     button.addEventListener('click', () => setView(button.dataset.view));
 });
-
-// Lắng nghe thay đổi trên bộ chọn thiết bị của Tab Demo Wi-Fi Sensing
-const gestureDeviceSelect = document.getElementById('gesture-device-select');
-if (gestureDeviceSelect) {
-    gestureDeviceSelect.addEventListener('change', () => {
-        const mac = gestureDeviceSelect.value;
-        if (!mac || !currentProberConfig || !Array.isArray(currentProberConfig.clients)) return;
-        const c = currentProberConfig.clients.find(item => item.mac && item.mac.toLowerCase() === mac.toLowerCase());
-        if (c) {
-            currentProberConfig.target_ip = c.ip || c.mac;
-            cfrState.targetMac = c.mac;
-            cfrState.targetIp = c.ip || '';
-            v6State.mac = c.mac;
-            v6State.ip = c.ip || '';
-            v6State.hostname = c.hostname || '';
-            syncTargetDeviceToV6(c.mac, c.ip || '', c.hostname || '');
-            renderProberUI(currentProberConfig, true);
-            if (activeView === 'gesture_v') {
-                enterGestureView();
-            }
-        }
-    });
-}
-
-const gestureRefreshBtn = document.getElementById('gesture-refresh-btn');
-if (gestureRefreshBtn) {
-    gestureRefreshBtn.addEventListener('click', () => {
-        fetchProberData(true);
-    });
-}
 
 chainSelect.addEventListener('change', scheduleRender);
 calibrateButton.addEventListener('click', requestCalibration);
@@ -1977,14 +2240,13 @@ function acceptFrame(frame) {
         if (motionHistory.length > 180) motionHistory.shift();
     }
 
-    if (activeView === 'gesture_v' && isNewFrame) {
-        renderV(frame);
-        updateGestureVUI(frame);
-    }
-
     if (now - lastDomUpdateAt >= 100 || isNewFrame && !lastDomUpdateAt) {
         lastDomUpdateAt = now;
-        updateDomMetrics(frame, isNewFrame, now);
+        renderRadarTopology();
+        if (!(cfrState.running && inspectedPreviewMac)) {
+            updateDomMetrics(frame, isNewFrame, now);
+            updateInspectorHeaderUI();
+        }
     }
 
     const isMultiView = (cfrState && cfrState.capture_mode === 'multi') && activeView === 'overview';
@@ -2077,7 +2339,10 @@ function connectStream(forceReconnect = false) {
             if (!focusedMultiMac && ms.devices.length > 0) {
                 focusedMultiMac = ms.devices[0].mac || '';
             }
+            maybeAutoFocusMovingTx(ms);
             updateMultiTxWorkspaceDOM(ms);
+            renderRadarTopology();
+            updateInspectorHeaderUI();
             if (overviewChartMode !== 'heatmap') {
                 scheduleRender();
             }
@@ -2095,13 +2360,22 @@ function connectStream(forceReconnect = false) {
 }
 
 function resizeCanvas() {
-    const bounds = canvas.getBoundingClientRect();
     const ratio = Math.max(1, window.devicePixelRatio || 1);
-    const width = Math.max(300, Math.floor(bounds.width * ratio));
-    const height = Math.max(180, Math.floor(bounds.height * ratio));
+    const bounds = canvas.getBoundingClientRect();
+    const width = Math.max(300, Math.floor((bounds.width || 560) * ratio));
+    const height = Math.max(160, Math.floor((bounds.height || 210) * ratio));
     if (canvas.width !== width || canvas.height !== height) {
         canvas.width = width;
         canvas.height = height;
+    }
+    if (energyCanvas) {
+        const eb = energyCanvas.getBoundingClientRect();
+        const ew = Math.max(300, Math.floor((eb.width || 560) * ratio));
+        const eh = Math.max(120, Math.floor((eb.height || 148) * ratio));
+        if (energyCanvas.width !== ew || energyCanvas.height !== eh) {
+            energyCanvas.width = ew;
+            energyCanvas.height = eh;
+        }
     }
     scheduleRender();
 }
@@ -2152,8 +2426,16 @@ let heatmapOffscreenImg = null;
 
 function updateDopplerKpiUI(mon) {
     const m = mon?.metrics;
-    if (!m) return;
     const pkLbl = currentLang === 'vi' ? 'Đỉnh 10s' : '10s peak';
+    if (!m) {
+        if (domElements.dkpiF90) domElements.dkpiF90.textContent = '0.0 Hz';
+        if (domElements.dkpiF90Pk) domElements.dkpiF90Pk.textContent = `${pkLbl}: 0.0 Hz`;
+        if (domElements.dkpiEnergy) domElements.dkpiEnergy.textContent = '0.0 dB';
+        if (domElements.dkpiEnergyPk) domElements.dkpiEnergyPk.textContent = `${pkLbl}: 0.0 dB`;
+        if (domElements.dkpiVel) domElements.dkpiVel.textContent = '0.00 m/s';
+        if (domElements.dkpiVelPk) domElements.dkpiVelPk.textContent = `${currentLang === 'vi' ? 'Đỉnh' : 'Peak'}: 0.00`;
+        return;
+    }
     if (domElements.dkpiF90) domElements.dkpiF90.textContent = `${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz`;
     if (domElements.dkpiF90Pk) {
         const hasRaw = Number.isFinite(Number(m.doppler_f90_raw_hz));
@@ -2163,7 +2445,7 @@ function updateDopplerKpiUI(mon) {
     if (domElements.dkpiEnergy) domElements.dkpiEnergy.textContent = `${Number(m.energy_db || 0).toFixed(1)} dB`;
     if (domElements.dkpiEnergyPk) domElements.dkpiEnergyPk.textContent = `${pkLbl}: ${Number(m.energy_peak_db || 0).toFixed(1)} dB`;
     if (domElements.dkpiVel) domElements.dkpiVel.textContent = `${Number(m.velocity_mps || 0).toFixed(2)} m/s`;
-    if (domElements.dkpiVelPk) domElements.dkpiVelPk.textContent = `${pkLbl}: ${Number(m.velocity_peak_mps || 0).toFixed(2)} m/s`;
+    if (domElements.dkpiVelPk) domElements.dkpiVelPk.textContent = `${currentLang === 'vi' ? 'Đỉnh' : 'Peak'}: ${Number(m.velocity_peak_mps || 0).toFixed(2)}`;
     if (domElements.dkpiAcc) domElements.dkpiAcc.textContent = `${Number(m.accel_mps2 || 0).toFixed(1)} m/s²`;
     if (domElements.dkpiAccPk) domElements.dkpiAccPk.textContent = `${pkLbl}: ${Number(m.accel_peak_mps2 || 0).toFixed(1)} m/s²`;
     if (domElements.dkpiRms) domElements.dkpiRms.textContent = `${Number(m.rms_db || 0).toFixed(2)} dB`;
@@ -2402,106 +2684,221 @@ function drawDopplerHeatmap(mon, width, height) {
     drawDopplerHeatmapOn(context, mon, width, height, latestFrame?.motion_calibration_frames || 0);
 }
 
-function drawCurrent() {
-    if (cfrState && cfrState.capture_mode === 'multi' && activeView === 'overview') {
-        drawMultiTxCanvases();
-        return;
+function drawEnergyThresholdChartOn(targetCtx, values, width, height, thresholdDb = 6.0) {
+    if (!targetCtx) return;
+    targetCtx.clearRect(0, 0, width, height);
+    if (!values || values.length === 0) return;
+
+    const ratio = Math.max(1, window.devicePixelRatio || 1);
+    const left = 52 * ratio;
+    const right = 14 * ratio;
+    const top = 16 * ratio;
+    const bottom = 26 * ratio;
+    const plotW = Math.max(40, width - left - right);
+    const plotH = Math.max(40, height - top - bottom);
+
+    const dataMax = Math.max(30.0, ...values.map(v => Number(v) || 0));
+    const maxDb = Math.ceil(dataMax / 5) * 5;
+    const minDb = 0.0;
+    const xAt = idx => left + (values.length === 1 ? plotW / 2 : (idx / (values.length - 1)) * plotW);
+    const yAt = val => top + ((maxDb - Math.max(minDb, Math.min(maxDb, val))) / (maxDb - minDb)) * plotH;
+
+    // Horizontal grid
+    targetCtx.strokeStyle = 'rgba(129, 150, 181, 0.14)';
+    targetCtx.lineWidth = 1 * ratio;
+    for (let i = 0; i <= 4; ++i) {
+        const gy = top + (plotH * i) / 4;
+        targetCtx.beginPath();
+        targetCtx.moveTo(left, gy);
+        targetCtx.lineTo(left + plotW, gy);
+        targetCtx.stroke();
     }
+
+    // Threshold line (6.0 dB)
+    const thy = yAt(thresholdDb);
+    targetCtx.save();
+    targetCtx.strokeStyle = 'rgba(239, 68, 68, 0.78)';
+    targetCtx.lineWidth = 1.4 * ratio;
+    targetCtx.setLineDash([6 * ratio, 4 * ratio]);
+    targetCtx.beginPath();
+    targetCtx.moveTo(left, thy);
+    targetCtx.lineTo(left + plotW, thy);
+    targetCtx.stroke();
+    targetCtx.setLineDash([]);
+    targetCtx.fillStyle = '#fca5a5';
+    targetCtx.font = `bold ${9.5 * ratio}px "DM Mono", monospace`;
+    targetCtx.textAlign = 'right';
+    targetCtx.textBaseline = 'bottom';
+    targetCtx.fillText(`Ngưỡng: ${thresholdDb.toFixed(1)} dB`, left + plotW, thy - 3 * ratio);
+    targetCtx.restore();
+
+    // Draw curve colored cyan below threshold and red above threshold
+    targetCtx.save();
+    targetCtx.lineWidth = 2.4 * ratio;
+    targetCtx.lineJoin = 'round';
+    targetCtx.lineCap = 'round';
+    for (let i = 1; i < values.length; ++i) {
+        const v0 = Number(values[i - 1]) || 0;
+        const v1 = Number(values[i]) || 0;
+        const x0 = xAt(i - 1), y0 = yAt(v0);
+        const x1 = xAt(i), y1 = yAt(v1);
+        const isAlert = v0 >= thresholdDb || v1 >= thresholdDb;
+        targetCtx.strokeStyle = isAlert ? '#ef4444' : '#00e5ff';
+        targetCtx.beginPath();
+        targetCtx.moveTo(x0, y0);
+        targetCtx.lineTo(x1, y1);
+        targetCtx.stroke();
+    }
+    targetCtx.restore();
+
+    // Current value point + pill
+    const lastVal = Number(values[values.length - 1]) || 0;
+    const lx = xAt(values.length - 1);
+    const ly = yAt(lastVal);
+    const isLastAlert = lastVal >= thresholdDb;
+    targetCtx.save();
+    targetCtx.fillStyle = isLastAlert ? '#ef4444' : '#00e5ff';
+    targetCtx.strokeStyle = '#ffffff';
+    targetCtx.lineWidth = 1.5 * ratio;
+    targetCtx.beginPath();
+    targetCtx.arc(lx, ly, 4 * ratio, 0, Math.PI * 2);
+    targetCtx.fill();
+    targetCtx.stroke();
+
+    const badgeTxt = `${lastVal.toFixed(1)} dB`;
+    targetCtx.font = `bold ${10 * ratio}px "DM Mono", monospace`;
+    const bw = targetCtx.measureText(badgeTxt).width + 12 * ratio;
+    const bh = 18 * ratio;
+    const bx = Math.max(left, Math.min(left + plotW - bw, lx - bw - 8 * ratio));
+    const by = Math.max(top, Math.min(top + plotH - bh, ly - bh / 2));
+    targetCtx.fillStyle = isLastAlert ? '#450a0a' : '#082032';
+    targetCtx.strokeStyle = isLastAlert ? '#ef4444' : '#00e5ff';
+    targetCtx.lineWidth = 1 * ratio;
+    targetCtx.fillRect(bx, by, bw, bh);
+    targetCtx.strokeRect(bx, by, bw, bh);
+    targetCtx.fillStyle = '#ffffff';
+    targetCtx.textAlign = 'center';
+    targetCtx.textBaseline = 'middle';
+    targetCtx.fillText(badgeTxt, bx + bw / 2, by + bh / 2);
+    targetCtx.restore();
+
+    // Axis labels
+    targetCtx.fillStyle = '#8a96a8';
+    targetCtx.font = `${10 * ratio}px "DM Mono", monospace`;
+    targetCtx.textAlign = 'right';
+    targetCtx.textBaseline = 'middle';
+    targetCtx.fillText(`${maxDb} dB`, left - 6 * ratio, top + 4 * ratio);
+    targetCtx.fillText(`${Math.round(maxDb / 2)} dB`, left - 6 * ratio, top + plotH / 2);
+    targetCtx.fillText('0 dB', left - 6 * ratio, top + plotH);
+
+    targetCtx.textBaseline = 'alphabetic';
+    targetCtx.textAlign = 'left';
+    targetCtx.fillText('-10 s', left, height - 6 * ratio);
+    targetCtx.textAlign = 'right';
+    targetCtx.fillStyle = '#67e8f9';
+    targetCtx.fillText('Live', left + plotW, height - 6 * ratio);
+}
+
+function getInspectedDopplerBundle() {
+    if (cfrState && cfrState.running && inspectedPreviewMac) {
+        return { isMulti: false, mon: null, dev: null, energyVals: [], isPreviewOnly: true };
+    }
+    const isMulti = cfrState && cfrState.capture_mode === 'multi';
+    if (isMulti) {
+        const txList = getMultiTxListSnapshot(multiSummaryData);
+        const focusKey = (focusedMultiMac || txList[0]?.mac || '').toLowerCase();
+        const mon = focusKey ? (multiDopplerMap[focusKey] || null) : latestDopplerSnapshot;
+        const dev = txList.find(d => (d.mac_key || d.mac || '').toLowerCase() === focusKey) || txList[0] || null;
+        let energyVals = [];
+        if (mon && mon.ready && Array.isArray(mon.energy_db) && mon.energy_db.length >= 2) {
+            energyVals = mon.energy_db.map(pt => Number(pt[1]) || 0);
+        } else if (focusKey && Array.isArray(multiMotionHistory[focusKey]) && multiMotionHistory[focusKey].length > 0) {
+            energyVals = multiMotionHistory[focusKey].map(pt => (Number(pt.db) > 0 ? Number(pt.db) : (Number(pt.score) || 0) * 25.0));
+        }
+        return { isMulti: true, mon, dev, energyVals };
+    }
+    const mon = latestDopplerSnapshot;
+    const stftVals = (mon && mon.ready && Array.isArray(mon.energy_db) && mon.energy_db.length >= 2)
+        ? mon.energy_db.map(pt => Number(pt[1]) || 0)
+        : [];
+    const energyVals = stftVals.length > 0
+        ? stftVals
+        : motionHistory.map(entry => (entry.isDb ? entry.score : entry.score * 25.0));
+    return { isMulti: false, mon, dev: latestFrame, energyVals };
+}
+
+function drawCurrent() {
+    if (activeView !== 'overview') return;
     const width = canvas.width;
     const height = canvas.height;
     context.clearRect(0, 0, width, height);
 
-    if (activeView === 'overview' && overviewChartMode === 'heatmap') {
-        if (latestDopplerSnapshot || (latestFrame && Array.isArray(latestFrame.chains) && latestFrame.chains.length > 0)) {
-            emptyOverlay.hidden = true;
-            const mon = latestDopplerSnapshot || { ready: false, end_t: 10, metrics: {} };
-            drawDopplerHeatmap(mon, width, height);
-            const m = mon.metrics || {};
-            const fsHz = Number(mon.doppler_fs_hz || 100);
-            const rawTop = (Array.isArray(mon.freqs_hz) && mon.freqs_hz.length)
-                ? Number(mon.freqs_hz[mon.freqs_hz.length - 1])
-                : (fsHz >= 200 ? 109 : 45);
-            const effCap = (Number(mon.max_frequency_hz) > 0) ? Math.min(rawTop, Number(mon.max_frequency_hz)) : rawTop;
-            const fHi = effCap.toFixed(0);
-            const fftSz = Number(mon.doppler_fft_size || (fsHz >= 200 ? 256 : 128));
-            setLegend([
-                { name: `STFT ${fftSz}-pt @ ${fsHz}Hz (2.5–${fHi} Hz · f₉₀: ${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz)`, color: '#f97316' },
-                { name: `v(t): ${Number(m.velocity_mps || 0).toFixed(2)} m/s · Năng lượng: ${Number(m.energy_db || 0).toFixed(1)} dB`, color: '#ffffff' }
-            ]);
-            return;
+    const { isMulti, mon, dev, energyVals, isPreviewOnly } = getInspectedDopplerBundle();
+    const hasSignal = !isPreviewOnly && Boolean((mon && (mon.ready || (Array.isArray(mon.doppler_t) && mon.doppler_t.length > 0))) ||
+        (dev && (dev.has_data || (Array.isArray(dev.chains) && dev.chains.length > 0))) ||
+        energyVals.length > 0);
+
+    // 1. Render secondary Energy dB Threshold Chart (#energy-line-chart)
+    if (energyCanvas && energyContext) {
+        if (energyVals.length > 0) {
+            if (energyEmptyOverlay) energyEmptyOverlay.hidden = true;
+            drawEnergyThresholdChartOn(energyContext, energyVals, energyCanvas.width, energyCanvas.height, 6.0);
+        } else {
+            energyContext.clearRect(0, 0, energyCanvas.width, energyCanvas.height);
+            if (energyEmptyOverlay) energyEmptyOverlay.hidden = false;
         }
     }
 
-    if (!latestFrame || !Array.isArray(latestFrame.chains) || latestFrame.chains.length === 0) {
+    // 2. Render primary chart (#signal-chart): STFT Heatmap or Doppler Energy Line
+    if (!hasSignal) {
+        const emptyTitle = emptyOverlay.querySelector('strong');
+        const emptyDesc = emptyOverlay.querySelector('small');
+        if (isPreviewOnly) {
+            if (emptyTitle) emptyTitle.textContent = 'Thiết bị này chưa bật luồng thu CSI';
+            if (emptyDesc) emptyDesc.textContent = 'Các thiết bị đang thu vẫn chạy bình thường. Bấm vào thiết bị đang thu trên Radar để xem lại tín hiệu.';
+        } else {
+            if (emptyTitle) emptyTitle.textContent = t('chart_empty_title');
+            if (emptyDesc) emptyDesc.textContent = t('chart_empty_desc');
+        }
         emptyOverlay.hidden = false;
         setLegend([]);
         return;
     }
     emptyOverlay.hidden = true;
 
-    const chainIndex = Math.min(Number(chainSelect ? chainSelect.value : 0) || 0, latestFrame.chains.length - 1);
-    const chain = latestFrame.chains[chainIndex] || latestFrame.chains[0];
-
-    if (activeView === 'overview') {
-        const isCalibrated = Boolean(latestFrame.motion_calibrated);
-
-        const stftLineValues = (latestDopplerSnapshot && latestDopplerSnapshot.ready && Array.isArray(latestDopplerSnapshot.energy_db) && latestDopplerSnapshot.energy_db.length >= 2)
-            ? latestDopplerSnapshot.energy_db.map(pt => Number(pt[1]) || 0)
-            : [];
-        const values = stftLineValues.length > 0
-            ? stftLineValues
-            : motionHistory.map(entry => entry.score);
-        if (values.length === 0) {
-            const ratio = Math.max(1, window.devicePixelRatio || 1);
-            const left = 62 * ratio;
-            const right = 16 * ratio;
-            const top = 20 * ratio;
-            const bottom = 34 * ratio;
-            const plotHeight = height - top - bottom;
-            context.strokeStyle = 'rgba(129, 150, 181, 0.16)';
-            context.lineWidth = 1 * ratio;
-            for (let i = 0; i <= 4; ++i) {
-                const y = top + (plotHeight * i) / 4;
-                context.beginPath();
-                context.moveTo(left, y);
-                context.lineTo(width - right, y);
-                context.stroke();
-            }
-            context.save();
-            context.fillStyle = 'rgba(143, 160, 183, 0.7)';
-            context.font = `${13 * ratio}px "DM Mono", monospace`;
-            context.textAlign = 'center';
-            context.textBaseline = 'middle';
-            context.fillText(
-                currentLang === 'vi'
-                    ? `Đang hiệu chuẩn 42 sóng Doppler (${Math.min(40, latestFrame.motion_calibration_frames || 0)}/40)...`
-                    : `Calibrating 42-tone Doppler (${Math.min(40, latestFrame.motion_calibration_frames || 0)}/40)...`,
-                (left + width - right) / 2,
-                top + plotHeight / 2
-            );
-            context.restore();
-        } else {
-            const isDb = Boolean(latestFrame.doppler_ready || stftLineValues.length > 0);
-            drawLineChart(values, '#00e5ff', width, height, isDb ? 'Doppler (dB)' : 'Motion score', false, []);
-        }
-
-        const isDb = Boolean(latestFrame.doppler_ready);
-        const legend = [
-            {
-                name: isDb
-                    ? `Năng lượng Doppler: ${(Number(latestFrame.doppler_energy_db) || 0).toFixed(1)} dB · f₉₀: ${(Number(latestFrame.doppler_hz) || 0).toFixed(1)} Hz`
-                    : `Motion score: ${(Number(latestFrame.motion_score) || 0).toFixed(4)}`,
-                color: '#00e5ff'
-            }
-        ];
-        if (!isCalibrated) {
-            legend.push({
-                name: currentLang === 'vi' ? `Đang hiệu chuẩn 42 sóng (${Math.min(40, latestFrame.motion_calibration_frames || 0)}/40)` : `Calibrating 42 tones (${Math.min(40, latestFrame.motion_calibration_frames || 0)}/40)`,
-                color: '#8fa0b7'
-            });
-        }
-        setLegend(legend);
+    if (overviewChartMode === 'heatmap') {
+        const calFrames = isMulti
+            ? Number(dev?.motion_calibration_frames || 0)
+            : Number(latestFrame?.motion_calibration_frames || 0);
+        const snap = mon || { ready: false, end_t: 10, metrics: {} };
+        drawDopplerHeatmapOn(context, snap, width, height, calFrames);
+        const m = snap.metrics || {};
+        const fsHz = Number(snap.doppler_fs_hz || 100);
+        const rawTop = (Array.isArray(snap.freqs_hz) && snap.freqs_hz.length)
+            ? Number(snap.freqs_hz[snap.freqs_hz.length - 1])
+            : (fsHz >= 200 ? 109 : 45);
+        const effCap = (Number(snap.max_frequency_hz) > 0) ? Math.min(rawTop, Number(snap.max_frequency_hz)) : rawTop;
+        const fHi = effCap.toFixed(0);
+        const fftSz = Number(snap.doppler_fft_size || (fsHz >= 200 ? 256 : 128));
+        const energyShown = Number(m.energy_db ?? dev?.doppler_energy_db ?? 0);
+        const f90Shown = Number(m.doppler_f90_hz ?? dev?.doppler_hz ?? 0);
+        const velShown = Number(m.velocity_mps ?? dev?.doppler_velocity_mps ?? 0);
+        setLegend([
+            { name: `STFT ${fftSz}-pt @ ${fsHz}Hz (2.5–${fHi} Hz · f₉₀: ${f90Shown.toFixed(1)} Hz)`, color: '#f97316' },
+            { name: `v(t): ${velShown.toFixed(2)} m/s · Năng lượng: ${energyShown.toFixed(1)} dB`, color: '#ffffff' }
+        ]);
+        return;
     }
+
+    if (energyVals.length === 0) {
+        drawLineChart([0, 0], '#00e5ff', width, height, 'Doppler (dB)', false, []);
+    } else {
+        drawLineChart(energyVals, '#00e5ff', width, height, 'Doppler (dB)', false, [{ value: 6.0, color: 'rgba(239,68,68,0.75)', label: 'Ngưỡng' }]);
+    }
+    const lastDb = energyVals.length ? Number(energyVals[energyVals.length - 1]) : 0;
+    setLegend([
+        { name: `Năng lượng Doppler: ${lastDb.toFixed(1)} dB`, color: lastDb >= 6.0 ? '#ef4444' : '#00e5ff' }
+    ]);
 }
 
 function drawLineChartOn(targetCtx, values, color, width, height, label, overlay = false, references = [], fixedBounds = null, dashed = false) {
@@ -2627,12 +3024,12 @@ function setLegend(items) {
 // ============================================================================
 let cfrState = {
     running: false,
-    capture_mode: 'single', // 'single' | 'multi'
+    capture_mode: 'multi', // 'single' | 'multi'
     max_multi_targets: MAX_MULTI_TARGETS_DEFAULT,
     targets: [],
     profile: 'demo',
-    probe_interval_ms: 3,
-    probe_protocol: 'icmp',
+    probe_interval_ms: 20,
+    probe_protocol: 'mixed',
     record_raw: false,
     strict_80mhz: false,
     filter_mac: false,
@@ -2663,20 +3060,15 @@ const cfrElements = {
     statusText: document.getElementById('cfr-status-text'),
     startBtn: document.getElementById('cfr-start-btn'),
     stopBtn: document.getElementById('cfr-stop-btn'),
-    downloadBtn: document.getElementById('cfr-download-btn'),
-    stimulusBtn: document.getElementById('cfr-stimulus-btn'),
-    recordRawChk: document.getElementById('cfr-record-raw-chk'),
     bandwidthSelect: document.getElementById('cfr-bandwidth-select'),
     bandwidthDisplay: document.getElementById('cfr-bandwidth-display'),
     bwHint: document.getElementById('cfr-bw-hint'),
-    fileDisplay: document.getElementById('cfr-file-display'),
     targetDisplay: document.getElementById('cfr-target-display'),
     ifaceDisplay: document.getElementById('cfr-iface-display'),
     chipsetDisplay: document.getElementById('cfr-chipset-display'),
     pidDisplay: document.getElementById('cfr-pid-display'),
     uptimeDisplay: document.getElementById('cfr-uptime-display'),
     stimulusDisplay: document.getElementById('cfr-stimulus-display'),
-    rawShaDisplay: document.getElementById('cfr-raw-sha-display'),
     errorBanner: document.getElementById('cfr-error-banner')
 };
 
@@ -2775,6 +3167,45 @@ function updateAvailableBandwidths(targetClient, targetCard) {
     }
 }
 
+let uiLockNotice = { text: '', expiresAt: 0, timer: null };
+
+function clearCfrLockNotice() {
+    uiLockNotice.text = '';
+    uiLockNotice.expiresAt = 0;
+    if (uiLockNotice.timer) {
+        clearTimeout(uiLockNotice.timer);
+        uiLockNotice.timer = null;
+    }
+    const toast = document.getElementById('radar-lock-toast');
+    if (toast) toast.hidden = true;
+}
+
+function showCfrLockNotice(msg, durationMs = 6000) {
+    uiLockNotice.text = msg;
+    uiLockNotice.expiresAt = performance.now() + durationMs;
+    if (uiLockNotice.timer) clearTimeout(uiLockNotice.timer);
+
+    if (cfrElements.errorBanner) {
+        cfrElements.errorBanner.textContent = msg;
+        cfrElements.errorBanner.hidden = false;
+        cfrElements.errorBanner.classList.remove('is-notice-flash');
+        void cfrElements.errorBanner.offsetWidth;
+        cfrElements.errorBanner.classList.add('is-notice-flash');
+    }
+    const toast = document.getElementById('radar-lock-toast');
+    if (toast) {
+        toast.textContent = msg;
+        toast.hidden = false;
+    }
+
+    uiLockNotice.timer = setTimeout(() => {
+        if (performance.now() >= uiLockNotice.expiresAt) {
+            clearCfrLockNotice();
+            renderCfrUI();
+        }
+    }, durationMs + 30);
+}
+
 function renderCfrUI() {
     if (!cfrElements.badge) return;
 
@@ -2820,40 +3251,23 @@ function renderCfrUI() {
         }
     });
 
-    // Download button & file display
-    if (cfrElements.fileDisplay) {
-        if (cfrState.latest_file) {
-            const sizeMb = cfrState.latest_file_size ? (cfrState.latest_file_size / (1024 * 1024)).toFixed(1) + ' MB' : '';
-            cfrElements.fileDisplay.textContent = cfrState.latest_file + (sizeMb ? ` (${sizeMb})` : '');
-            cfrElements.fileDisplay.title = `${cfrState.latest_file} (${cfrState.latest_file_size} bytes)`;
-        } else {
-            cfrElements.fileDisplay.textContent = '—';
-            cfrElements.fileDisplay.title = t('cfr_no_file');
-        }
-    }
-
-    if (cfrElements.downloadBtn) {
-        const hasFile = Boolean(cfrState.latest_file);
-        cfrElements.downloadBtn.disabled = !hasFile;
-        cfrElements.downloadBtn.title = hasFile ? `${t('download_btn_title')}: ${cfrState.latest_file}` : t('cfr_no_file');
-    }
-
     // Target display
     if (cfrElements.targetDisplay) {
         if (cfrState.running && cfrState.capture_mode === 'multi' && Array.isArray(cfrState.targets) && cfrState.targets.length > 0) {
-            cfrElements.targetDisplay.textContent = cfrState.targets.map((t, i) => `TX${i + 1}:${t.mac}`).join(' · ');
+            cfrElements.targetDisplay.textContent = cfrState.targets.map((t, i) => getDeviceDisplayName(t.mac, `TX${i + 1}`)).join(' · ');
         } else if (cfrState.running && cfrState.target_mac) {
+            const namePart = getDeviceDisplayName(cfrState.target_mac, cfrState.target_mac);
             const ipPart = cfrState.target_ip ? ` (${cfrState.target_ip})` : '';
-            cfrElements.targetDisplay.textContent = `${cfrState.target_mac}${ipPart}`;
+            cfrElements.targetDisplay.textContent = `${namePart}${ipPart}`;
         } else if (cfrState.capture_mode === 'multi') {
             cfrElements.targetDisplay.textContent = selectedMultiTargets.length > 0
-                ? selectedMultiTargets.map((t, i) => `TX${i + 1}:${t.hostname || t.mac}`).join(' · ')
-                : `Chưa chọn thiết bị (2.4 GHz / 5 GHz · max ${cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT})`;
+                ? selectedMultiTargets.map((t, i) => getDeviceDisplayName(t.mac, t.hostname || `TX${i + 1}`)).join(' · ')
+                : `Chưa chọn thiết bị (bấm + trên Radar · max ${cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT})`;
         } else {
             if (currentProberConfig.target_ip && currentProberConfig.target_ip !== 'auto') {
                 const matched = Array.isArray(currentProberConfig.clients) ? currentProberConfig.clients.find(c => c.ip === currentProberConfig.target_ip) : null;
                 if (matched) {
-                    cfrElements.targetDisplay.textContent = `${matched.hostname || matched.ip} [${matched.mac}]`;
+                    cfrElements.targetDisplay.textContent = `${getDeviceDisplayName(matched.mac, matched.hostname || matched.ip)} [${matched.mac}]`;
                 } else {
                     cfrElements.targetDisplay.textContent = currentProberConfig.target_ip;
                 }
@@ -2864,11 +3278,19 @@ function renderCfrUI() {
     }
 
     if (cfrElements.ifaceDisplay) {
-        cfrElements.ifaceDisplay.textContent = cfrState.iface || (cfrState.running ? 'phy00.1-0' : '—');
+        if (Array.isArray(cfrState.radios) && cfrState.radios.length > 0) {
+            cfrElements.ifaceDisplay.textContent = cfrState.radios.map(r => r.iface).filter(Boolean).join(' + ');
+        } else {
+            cfrElements.ifaceDisplay.textContent = cfrState.iface || (cfrState.running ? 'phy00.1-0' : '—');
+        }
     }
 
     if (cfrElements.chipsetDisplay) {
-        cfrElements.chipsetDisplay.textContent = cfrState.hw ? `${cfrState.hw} (${cfrState.mac_dev || 'mac'})` : 'VNPT Gateway (Wi-Fi 7)';
+        if (Array.isArray(cfrState.radios) && cfrState.radios.length > 1) {
+            cfrElements.chipsetDisplay.textContent = cfrState.radios.map(r => `${r.hw} (${r.band})`).join(' + ');
+        } else {
+            cfrElements.chipsetDisplay.textContent = cfrState.hw ? `${cfrState.hw} (${cfrState.mac_dev || 'mac'})` : 'VNPT Gateway (Wi-Fi 7)';
+        }
     }
 
     if (cfrElements.pidDisplay) {
@@ -2885,12 +3307,7 @@ function renderCfrUI() {
         btn.disabled = cfrState.running;
         btn.title = cfrState.running
             ? (currentLang === 'vi' ? 'Dừng phiên thu hiện tại trước khi đổi sang Thu 1 / Đa thiết bị' : 'Stop capture before switching Single / Multi mode')
-            : (btn.dataset.captureMode === 'multi' ? 'Thu & XLTH đồng thời nhiều thiết bị cùng băng tần (2.4 GHz hoặc 5 GHz)' : 'Thu & xử lý 1 thiết bị');
-    });
-    document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
-        btn.classList.remove('unsupported');
-        btn.classList.toggle('active', btn.dataset.profile === cfrState.profile);
-        btn.disabled = cfrState.running;
+            : (btn.dataset.captureMode === 'multi' ? 'Thu & XLTH đồng thời tối đa 10 thiết bị (2.4 GHz + 5 GHz)' : 'Thu & xử lý 1 thiết bị');
     });
     document.querySelectorAll('#cfr-rate-chips .cfr-bw-chip').forEach(btn => {
         btn.classList.remove('unsupported');
@@ -2898,33 +3315,20 @@ function renderCfrUI() {
         const ms = parseInt(btn.dataset.ms, 10);
         btn.classList.toggle('active', ms === Number(cfrState.probe_interval_ms));
     });
-    if (cfrElements.recordRawChk) {
-        cfrElements.recordRawChk.checked = Boolean(cfrState.record_raw);
-        cfrElements.recordRawChk.disabled = cfrState.running;
-    }
-    if (cfrElements.stimulusBtn) {
-        cfrElements.stimulusBtn.disabled = !cfrState.stimulus_available;
-    }
     if (cfrElements.stimulusDisplay) {
         const st = cfrState.stimulus || {};
         const hz = Number(st.actual_hz || 0);
         const hzTxt = hz > 0 ? hz.toFixed(0) : (cfrState.running ? Math.round(1000 / Math.max(1, cfrState.probe_interval_ms)) : 0);
         cfrElements.stimulusDisplay.textContent = `${st.sent || 0} / ${st.replies || 0} / ${st.missed || 0} · ${hzTxt} Hz`;
     }
-    if (cfrElements.rawShaDisplay) {
-        const rb = Number(cfrState.raw_bytes) || 0;
-        const sizeStr = rb >= 1048576 ? `${(rb / 1048576).toFixed(2)} MB` : (rb >= 1024 ? `${(rb / 1024).toFixed(1)} KB` : `${rb} B`);
-        const shaShort = cfrState.sha256 ? cfrState.sha256.slice(0, 12) + '…' : '/api/cfr/raw';
-        cfrElements.rawShaDisplay.textContent = `${sizeStr} · ${shaShort}`;
-        if (cfrState.sha256) {
-            cfrElements.rawShaDisplay.title = `SHA-256: ${cfrState.sha256}\nStream URL: ${window.location.origin}/api/cfr/raw`;
-        }
-    }
 
     if (cfrElements.errorBanner) {
         const bwMap = { 0: '20 MHz', 1: '40 MHz', 2: '80 MHz', 3: '160 MHz', 4: '320 MHz' };
         if (cfrState.last_error && !cfrState.running) {
             cfrElements.errorBanner.textContent = `[Lỗi] ${cfrState.last_error}`;
+            cfrElements.errorBanner.hidden = false;
+        } else if (uiLockNotice.text && performance.now() < uiLockNotice.expiresAt) {
+            cfrElements.errorBanner.textContent = uiLockNotice.text;
             cfrElements.errorBanner.hidden = false;
         } else if (cfrState.running && cfrState.bandwidth_fallback) {
             const fbTargets = (cfrState.targets || []).filter(t => t.bandwidth_fallback);
@@ -2977,12 +3381,12 @@ async function fetchCfrStatus() {
             if (cfrState.running && cfrState.capture_mode === 'multi' && data.targets.length > 0) {
                 selectedMultiTargets = data.targets.map(t => {
                     const matchedCli = (currentProberConfig.clients || []).find(c => c.mac && c.mac.toUpperCase() === t.mac.toUpperCase());
-                    const resolvedIface = matchedCli?.iface || data.iface || '';
+                    const resolvedIface = t.iface || matchedCli?.iface || data.iface || '';
                     return {
                         mac: t.mac,
                         ip: t.ip || '',
                         iface: resolvedIface,
-                        band: inferBandFromClientOrIface(matchedCli?.band || '', resolvedIface),
+                        band: inferBandFromClientOrIface(t.band || matchedCli?.band || '', resolvedIface),
                         bandwidth: Number(t.bandwidth) || 0,
                         hostname: matchedCli?.hostname || ''
                     };
@@ -2992,9 +3396,9 @@ async function fetchCfrStatus() {
                 }
             }
         }
-        if (cfrState.running && data.profile) cfrState.profile = data.profile;
+        cfrState.profile = 'demo';
         if (cfrState.running && data.probe_interval_ms) cfrState.probe_interval_ms = Number(data.probe_interval_ms);
-        if (cfrState.running && typeof data.record_raw === 'boolean') cfrState.record_raw = data.record_raw;
+        cfrState.record_raw = false;
         cfrState.raw_bytes = Number(data.raw_bytes) || 0;
         cfrState.sha256 = data.sha256 || '';
         cfrState.stimulus = data.stimulus || cfrState.stimulus;
@@ -3002,6 +3406,7 @@ async function fetchCfrStatus() {
         cfrState.target_mac = data.target_mac || '';
         cfrState.target_ip = data.target_ip || '';
         cfrState.iface = data.iface || '';
+        cfrState.radios = Array.isArray(data.radios) ? data.radios : [];
         cfrState.phy = data.phy || 'phy00';
         cfrState.hw = data.hw || '';
         cfrState.mac_dev = data.mac_dev || '';
@@ -3027,6 +3432,8 @@ async function fetchCfrStatus() {
 
         syncMultiWorkspaceVisibility();
         renderCfrUI();
+        renderRadarTopology();
+        updateInspectorHeaderUI();
 
         if (prevRunning !== cfrState.running) {
             if (!cfrState.running) {
@@ -3075,7 +3482,7 @@ async function startCfrCapture(target = null) {
         const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
         if (!selectedMultiTargets || selectedMultiTargets.length === 0) {
             if (cfrElements.errorBanner) {
-                cfrElements.errorBanner.textContent = `Vui lòng chọn 1–${maxT} thiết bị cùng băng tần (2.4 GHz hoặc 5 GHz) ở danh sách bên dưới.`;
+                cfrElements.errorBanner.textContent = `Vui lòng chọn 1–${maxT} thiết bị trên 2.4 GHz và/hoặc 5 GHz ở danh sách bên dưới.`;
                 cfrElements.errorBanner.hidden = false;
             }
             if (proberElements.selectionBadge) {
@@ -3091,6 +3498,7 @@ async function startCfrCapture(target = null) {
         targetsPayload = selectedMultiTargets.slice(0, maxT).map(t => ({
             mac: t.mac,
             ip: t.ip || '',
+            iface: t.iface || '',
             bandwidth: (t.bandwidth !== undefined && t.bandwidth >= 0) ? t.bandwidth : defaultBw
         }));
         mac = targetsPayload[0].mac;
@@ -3146,12 +3554,11 @@ async function startCfrCapture(target = null) {
     } else if (cfrElements.bandwidthSelect) {
         bandwidth = parseInt(cfrElements.bandwidthSelect.value, 10) || 0;
     }
-    const profile = cfrState.profile || 'demo';
-    const isDataset = (profile === 'dataset');
-    const probeIntervalMs = Number(cfrState.probe_interval_ms) || (isDataset ? 3 : (isMultiMode ? 20 : 3));
-    const cfrPeriod = (isDataset || probeIntervalMs < 10) ? 0 : (isMultiMode ? (Number(cfrState.probe_interval_ms) || 20) : 10);
-    const probeProtocol = (isDataset || probeIntervalMs < 10) ? 'icmp' : 'mixed';
-    const recordRaw = Boolean(cfrState.record_raw);
+    const profile = 'demo';
+    const probeIntervalMs = Number(cfrState.probe_interval_ms) || (isMultiMode ? 20 : 3);
+    const cfrPeriod = (probeIntervalMs < 10) ? 0 : (isMultiMode ? (Number(cfrState.probe_interval_ms) || 20) : 10);
+    const probeProtocol = (probeIntervalMs < 10) ? 'icmp' : 'mixed';
+    const recordRaw = false;
     const autoProbe = true;
 
     try {
@@ -3167,8 +3574,8 @@ async function startCfrCapture(target = null) {
             probe_interval_ms: probeIntervalMs,
             probe_protocol: probeProtocol,
             record_raw: recordRaw,
-            strict_80mhz: isDataset,
-            filter_mac: isDataset || isMultiMode || (probeIntervalMs < 10),
+            strict_80mhz: false,
+            filter_mac: isMultiMode || (probeIntervalMs < 10),
             auto_probe: autoProbe
         };
         if (isMultiMode && targetsPayload.length > 0) {
@@ -3195,7 +3602,12 @@ async function startCfrCapture(target = null) {
             cfrState.target_ip = data.target_ip || ip;
             cfrState.targetMac = cfrState.target_mac;
             cfrState.targetIp = cfrState.target_ip;
+            if (!isMultiMode && currentProberConfig) {
+                currentProberConfig.target_ip = cfrState.target_ip || cfrState.target_mac || ip || mac;
+            }
+            clearCfrLockNotice();
             cfrState.iface = data.iface || iface;
+            cfrState.radios = Array.isArray(data.radios) ? data.radios : [];
             cfrState.hw = data.hw || '';
             cfrState.pid = data.pid || -1;
             cfrState.uptime_sec = 0;
@@ -3230,6 +3642,11 @@ async function stopCfrCapture(clearMaster = true) {
     if (clearMaster) {
         v6State.masterActive = false;
     }
+    const prevSingleMac = cfrState.target_mac || cfrState.targetMac || '';
+    const prevSingleIp = cfrState.target_ip || cfrState.targetIp || '';
+    const wasMulti = (cfrState.capture_mode === 'multi');
+    inspectedPreviewMac = '';
+    clearCfrLockNotice();
     if (cfrElements.stopBtn) cfrElements.stopBtn.disabled = true;
     try {
         const res = await fetch('/api/cfr', {
@@ -3256,10 +3673,25 @@ async function stopCfrCapture(clearMaster = true) {
             updateMultiTxWorkspaceDOM(null);
             scheduleRender();
             await fetchCfrStatus();
+            await loadProberStatus(true);
+            // Giữ nguyên thiết bị vừa thu thay vì bị /api/prober ghi đè hoặc mất lựa chọn sau khi Dừng thu
+            if (!wasMulti && prevSingleMac) {
+                const clients = Array.isArray(currentProberConfig?.clients) ? currentProberConfig.clients : [];
+                const stillOnline = clients.find(c => c.mac && c.mac.toLowerCase() === prevSingleMac.toLowerCase());
+                if (stillOnline) {
+                    cfrState.targetMac = stillOnline.mac;
+                    cfrState.targetIp = stillOnline.ip || prevSingleIp;
+                    if (currentProberConfig) {
+                        currentProberConfig.target_ip = stillOnline.ip || stillOnline.mac;
+                    }
+                    saveProberConfig();
+                }
+            }
             renderCfrUI();
             currentProberConfig.enabled = false;
-            renderProberUI(currentProberConfig);
-            await loadProberStatus(true);
+            renderProberUI(currentProberConfig, true);
+            renderRadarTopology();
+            updateInspectorHeaderUI();
         }
     } catch (err) {
         console.warn('Failed to stop CFR capture:', err);
@@ -3309,20 +3741,26 @@ function renderProberUI(data, isFullRender = true) {
         const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
         if (proberElements.selectionBadge) {
             if (selectedMultiTargets.length === 0) {
-                proberElements.selectionBadge.textContent = `Đa thiết bị (2.4 GHz / 5 GHz): Chưa chọn (0/${maxT})`;
+                proberElements.selectionBadge.textContent = `Đa thiết bị (2.4 GHz + 5 GHz): Chưa chọn (0/${maxT})`;
                 proberElements.selectionBadge.classList.remove('selected');
             } else {
-                const activeBand = inferBandFromClientOrIface(selectedMultiTargets[0].band, selectedMultiTargets[0].iface) || 'Wi-Fi';
+                const bandCounts = {};
+                selectedMultiTargets.forEach(t => {
+                    const b = inferBandFromClientOrIface(t.band, t.iface) || 'Wi-Fi';
+                    bandCounts[b] = (bandCounts[b] || 0) + 1;
+                });
+                const bandSummary = Object.entries(bandCounts).map(([b, cnt]) => `${b}: ${cnt}`).join(' · ');
                 proberElements.selectionBadge.classList.add('selected');
                 proberElements.selectionBadge.replaceChildren();
                 const prefix = document.createElement('span');
-                prefix.textContent = `Đã chọn ${selectedMultiTargets.length}/${maxT} TX (${activeBand}):`;
+                prefix.textContent = `Đã chọn ${selectedMultiTargets.length}/${maxT} TX (${bandSummary}):`;
                 proberElements.selectionBadge.appendChild(prefix);
                 selectedMultiTargets.forEach((t, idx) => {
                     const pill = document.createElement('span');
                     pill.className = 'sel-tx-pill';
+                    const bTag = inferBandFromClientOrIface(t.band, t.iface);
                     const lbl = document.createElement('span');
-                    lbl.textContent = `TX${idx + 1}: ${t.hostname || t.mac}`;
+                    lbl.textContent = `${getDeviceShortTag(t.mac, `TX${idx + 1}`)}${bTag ? ` [${bTag}]` : ''}: ${getDeviceDisplayName(t.mac, t.hostname || t.mac)}`;
                     pill.appendChild(lbl);
                     if (!cfrState.running) {
                         const rmBtn = document.createElement('button');
@@ -3379,6 +3817,8 @@ function renderProberUI(data, isFullRender = true) {
     if (isFullRender) {
         renderCardsTables(data.cards, data.clients, activeSingleIp);
     }
+    renderRadarTopology();
+    updateInspectorHeaderUI();
 
     let activeClient = null;
     let activeCard = null;
@@ -3477,12 +3917,15 @@ function renderCardsTables(cards, clients, currentTargetIp) {
         devBadge.textContent = card.iface;
 
         const bandTag = document.createElement('span');
-        if (card.band === '5GHz') {
+        if (card.band === '6GHz') {
+            bandTag.className = 'band-tag-6g';
+            bandTag.textContent = '6 GHz';
+        } else if (card.band === '5GHz') {
             bandTag.className = 'band-tag-5g';
-            bandTag.textContent = '5GHz';
+            bandTag.textContent = '5 GHz';
         } else if (card.band === '2.4GHz') {
             bandTag.className = 'band-tag-2g';
-            bandTag.textContent = '2.4GHz';
+            bandTag.textContent = '2.4 GHz';
         } else {
             bandTag.className = 'band-tag-generic';
             bandTag.textContent = card.band || 'Wi-Fi';
@@ -3525,21 +3968,7 @@ function renderCardsTables(cards, clients, currentTargetIp) {
         }
 
         const isMultiMode = (cfrState.capture_mode === 'multi');
-        let lockedBand = '';
-        if (isMultiMode && selectedMultiTargets.length > 0) {
-            lockedBand = inferBandFromClientOrIface(selectedMultiTargets[0].band, selectedMultiTargets[0].iface);
-        }
-        const cardBand = inferBandFromClientOrIface(card.band, card.iface);
-        const isLockedInMulti = isMultiMode && Boolean(lockedBand) && Boolean(cardBand) && (cardBand !== lockedBand);
-        if (isLockedInMulti) {
-            panel.classList.add('card-locked-single');
-        }
-        if (isLockedInMulti) {
-            const lockNote = document.createElement('span');
-            lockNote.className = 'card-multi-note';
-            lockNote.textContent = `Đã khóa (đang chọn ${lockedBand})`;
-            right.appendChild(lockNote);
-        }
+        const isLockedInMulti = false;
 
         header.append(left, right);
         panel.appendChild(header);
@@ -3593,19 +4022,24 @@ function renderCardsTables(cards, clients, currentTargetIp) {
 
                 if (isSelected) tr.classList.add('selected-row');
 
-                // 1. Selector input cell (radio ở single mode; checkbox đa chọn tối đa MAX_MULTI_TARGETS trên 5GHz ở multi mode)
+                // 1. Selector input cell (radio ở single mode; checkbox đa chọn tối đa MAX_MULTI_TARGETS trên 2.4 GHz + 5 GHz ở multi mode)
                 const tdSelect = document.createElement('td');
                 tdSelect.style.textAlign = 'center';
                 const input = document.createElement('input');
                 input.type = isMultiMode ? 'checkbox' : 'radio';
                 if (!isMultiMode) input.name = 'target-device-radio';
                 input.checked = isSelected;
-                input.disabled = isLockedInMulti || (isMultiMode && cfrState.running);
+                input.disabled = isLockedInMulti || cfrState.running;
 
                 const toggleSelection = () => {
                     if (isLockedInMulti) return;
+                    if (cfrState.running) {
+                        showCfrLockNotice('Đang thu CSI cho thiết bị hiện tại. Hãy nhấn [Dừng thu] trước khi chuyển hoặc bỏ chọn thiết bị.');
+                        input.checked = isSelected;
+                        return;
+                    }
                     if (isMultiMode) {
-                        if (cfrState.running || !c.mac) return;
+                        if (!c.mac) return;
                         const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
                         const existIdx = selectedMultiTargets.findIndex(t => t.mac.toUpperCase() === c.mac.toUpperCase());
                         if (existIdx >= 0) {
@@ -3615,8 +4049,7 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                         } else {
                             if (selectedMultiTargets.length >= maxT) {
                                 if (cfrElements.errorBanner) {
-                                    const activeBand = inferBandFromClientOrIface(selectedMultiTargets[0]?.band, selectedMultiTargets[0]?.iface) || 'băng tần đã chọn';
-                                    cfrElements.errorBanner.textContent = `Chế độ đa thiết bị hiện hỗ trợ chọn tối đa ${maxT} thiết bị trên ${activeBand}. Bỏ chọn 1 thiết bị trước khi thêm.`;
+                                    cfrElements.errorBanner.textContent = `Chế độ đa thiết bị hỗ trợ chọn tối đa ${maxT} thiết bị (tổng 2.4 GHz + 5 GHz). Bỏ chọn 1 thiết bị trước khi thêm.`;
                                     cfrElements.errorBanner.hidden = false;
                                 }
                                 input.checked = false;
@@ -3638,6 +4071,7 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                             input.checked = true;
                             tr.classList.add('selected-row');
                             if (cfrElements.errorBanner) cfrElements.errorBanner.hidden = true;
+    clearCfrLockNotice();
                         }
                         if (selectedMultiTargets.length > 0) {
                             focusedMultiMac = selectedMultiTargets[0].mac;
@@ -3696,11 +4130,6 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                         if (cfrElements.errorBanner && cfrElements.errorBanner.textContent.includes(t('prompt_select_device'))) {
                             cfrElements.errorBanner.hidden = true;
                         }
-
-                        // Nếu CFR đang chạy, tự động chuyển đổi luồng thu phần cứng sang thiết bị này ngay lập tức
-                        if (cfrState.running) {
-                            startCfrCapture(c);
-                        }
                     }
                     renderCfrUI();
                     saveProberConfig();
@@ -3723,13 +4152,15 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                 let capturingBadge = '';
                 if (isMultiMode && multiIdx >= 0) {
                     const col = TX_PALETTE[multiIdx % TX_PALETTE.length];
-                    capturingBadge += `<span class="multi-tx-index" style="background:${col};margin-left:6px;">TX${multiIdx + 1}</span>`;
+                    capturingBadge += `<span class="multi-tx-index" style="background:${col};margin-left:6px;">${escapeHtml(getDeviceShortTag(c.mac, `TX${multiIdx + 1}`))}</span>`;
                 }
                 if (isCapturingThis) {
                     tr.classList.add('capturing-row');
                     capturingBadge += `<span class="capturing-badge-inline"><span class="pulse-dot"></span>${t('badge_capturing')}</span>`;
                 }
-                tdDevice.innerHTML = `<span class="device-name-cell"><span class="device-name-text">${escapeHtml(c.hostname || 'Device')}</span>${capturingBadge}</span>`;
+                const dispName = getDeviceDisplayName(c.mac, c.hostname || 'Device');
+                const origHost = (getDeviceAlias(c.mac) && c.hostname && c.hostname !== dispName) ? ` <small style="color:#7e91aa">(${escapeHtml(c.hostname)})</small>` : '';
+                tdDevice.innerHTML = `<span class="device-name-cell"><span class="device-name-text">${escapeHtml(dispName)}${origHost}</span>${capturingBadge}</span>`;
 
                 // 3. IP Address cell
                 const tdIp = document.createElement('td');
@@ -3876,11 +4307,19 @@ function pruneDisconnectedTargets(data) {
 
 async function loadProberStatus(forceScan = false) {
     if (forceScan && isScanningNetwork) return;
+    const radarStageEl = document.getElementById('radar-stage');
+    const scanStartMs = forceScan ? performance.now() : 0;
     if (forceScan) {
         isScanningNetwork = true;
         if (proberElements.refreshBtn) {
             proberElements.refreshBtn.classList.add('loading');
             proberElements.refreshBtn.disabled = true;
+            const lbl = proberElements.refreshBtn.querySelector('.scan-refresh-label');
+            if (lbl) lbl.textContent = currentLang === 'vi' ? 'Đang quét...' : 'Scanning...';
+        }
+        if (radarStageEl) {
+            radarStageEl.classList.remove('scan-complete');
+            radarStageEl.classList.add('is-scanning');
         }
     }
     try {
@@ -3914,10 +4353,22 @@ async function loadProberStatus(forceScan = false) {
         console.warn('Cannot load prober status', e);
     } finally {
         if (forceScan) {
+            const elapsed = performance.now() - scanStartMs;
+            const remaining = Math.max(0, 950 - elapsed);
+            if (remaining > 0) {
+                await new Promise(resolve => setTimeout(resolve, remaining));
+            }
             isScanningNetwork = false;
             if (proberElements.refreshBtn) {
                 proberElements.refreshBtn.classList.remove('loading');
                 proberElements.refreshBtn.disabled = false;
+                const lbl = proberElements.refreshBtn.querySelector('.scan-refresh-label');
+                if (lbl) lbl.textContent = t('refresh_btn');
+            }
+            if (radarStageEl) {
+                radarStageEl.classList.remove('is-scanning');
+                radarStageEl.classList.add('scan-complete');
+                setTimeout(() => radarStageEl.classList.remove('scan-complete'), 500);
             }
         }
     }
@@ -3974,30 +4425,17 @@ document.querySelectorAll('.lang-btn').forEach(btn => {
 });
 
 window.addEventListener('resize', resizeCanvas);
-if ('ResizeObserver' in window) new ResizeObserver(resizeCanvas).observe(canvas);
+if ('ResizeObserver' in window) {
+    const ro = new ResizeObserver(resizeCanvas);
+    ro.observe(canvas);
+    if (energyCanvas) ro.observe(energyCanvas);
+}
 
 if (cfrElements.startBtn) {
     cfrElements.startBtn.addEventListener('click', () => startCfrCapture());
 }
 if (cfrElements.stopBtn) {
     cfrElements.stopBtn.addEventListener('click', () => stopCfrCapture());
-}
-if (cfrElements.downloadBtn) {
-    cfrElements.downloadBtn.addEventListener('click', () => {
-        window.location.href = '/api/cfr/download?file=raw';
-    });
-}
-if (cfrElements.stimulusBtn) {
-    cfrElements.stimulusBtn.addEventListener('click', () => {
-        window.location.href = '/api/cfr/download?file=stimulus';
-    });
-}
-if (cfrElements.recordRawChk) {
-    cfrElements.recordRawChk.addEventListener('change', () => {
-        if (cfrState.running) return;
-        cfrState.record_raw = Boolean(cfrElements.recordRawChk.checked);
-        renderCfrUI();
-    });
 }
 document.querySelectorAll('#cfr-capture-mode-chips .cfr-bw-chip').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -4063,35 +4501,14 @@ document.querySelectorAll('#cfr-capture-mode-chips .cfr-bw-chip').forEach(btn =>
         saveProberConfig();
     });
 });
-document.querySelectorAll('#cfr-profile-chips .cfr-bw-chip').forEach(btn => {
-    btn.addEventListener('click', () => {
-        if (cfrState.running) return;
-        const prof = btn.dataset.profile === 'dataset' ? 'dataset' : 'demo';
-        cfrState.profile = prof;
-        if (prof === 'dataset') {
-            cfrState.probe_interval_ms = 3;
-            cfrState.probe_protocol = 'icmp';
-            cfrState.record_raw = true;
-            if (cfrElements.bandwidthSelect && !cfrElements.bandwidthSelect.options[2]?.disabled) {
-                cfrElements.bandwidthSelect.value = '2';
-                cfrElements.bandwidthSelect.dispatchEvent(new Event('change'));
-            }
-        } else {
-            cfrState.probe_interval_ms = (cfrState.capture_mode === 'multi') ? 20 : 3;
-            cfrState.probe_protocol = (cfrState.capture_mode === 'multi') ? 'mixed' : 'icmp';
-            cfrState.record_raw = false;
-        }
-        renderCfrUI();
-    });
-});
 document.querySelectorAll('#cfr-rate-chips .cfr-bw-chip').forEach(btn => {
     btn.addEventListener('click', () => {
         const ms = parseInt(btn.dataset.ms, 10) || 3;
         cfrState.probe_interval_ms = ms;
-        cfrState.probe_protocol = (cfrState.profile === 'dataset' || ms < 10) ? 'icmp' : 'mixed';
+        cfrState.probe_protocol = (ms < 10) ? 'icmp' : 'mixed';
         renderCfrUI();
         if (cfrState.running) {
-            const effPeriod = (cfrState.profile === 'dataset' || ms < 10) ? 0 : (cfrState.capture_mode === 'multi' ? ms : 10);
+            const effPeriod = (ms < 10) ? 0 : (cfrState.capture_mode === 'multi' ? ms : 10);
             fetch('/api/cfr', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -4238,49 +4655,34 @@ function initSidebarQrTabs() {
     tabDoc.onclick = () => switchTab(false);
 }
 
-let dopplerPollTimer = null;
-let dopplerFetchInFlight = false;
-let lastRenderedDopplerEndT = -1;
-let lastRenderedDopplerReady = false;
-let chartTabsInitialized = false;
-
 function updateOverviewChartHeader() {
     if (activeView !== 'overview') return;
-    const kickerEl = document.getElementById('chart-kicker');
     const titleEl = document.getElementById('chart-title');
-    if (!kickerEl || !titleEl) return;
-    const viewDict = i18n[currentLang]?.views || i18n.vi.views;
-    if (overviewChartMode === 'heatmap') {
-        kickerEl.textContent = 'DOPPLER STFT HEATMAP';
-        titleEl.textContent = currentLang === 'vi'
-            ? 'Phổ Doppler thời gian thực (STFT · 2,5 – 45 Hz) & đường f₉₀'
-            : 'Real-Time Doppler Spectrum (STFT · 2.5 – 45 Hz) & f₉₀ Track';
-    } else {
-        kickerEl.textContent = viewDict.overview.kicker;
-        titleEl.textContent = currentLang === 'vi'
-            ? 'Biên độ năng lượng Doppler theo thời gian (10 giây)'
-            : 'Doppler Energy Over Time (10s Rolling)';
-    }
+    if (!titleEl) return;
+    titleEl.textContent = currentLang === 'vi'
+        ? 'Phổ Doppler thời gian thực (STFT · 2,5 – 45 Hz)'
+        : 'Real-Time Doppler Spectrum (STFT · 2.5 – 45 Hz)';
 }
 
 // ============================================================================
-// Multi-TX Workspace (1 Màn hình Tổng hợp + Lưới động Tx1..Txn)
+// Multi-TX Workspace + Radar Topology + Radiating Waves + Doppler Inspector
 // ============================================================================
 function syncMultiWorkspaceVisibility() {
     const ws = document.getElementById('multi-tx-workspace');
     const chartPanel = document.getElementById('chart-panel');
-    const showMulti = (activeView === 'overview' && cfrState.capture_mode === 'multi');
     if (ws) {
-        ws.hidden = !showMulti;
-        ws.style.display = showMulti ? 'flex' : 'none';
+        ws.hidden = true;
+        ws.style.display = 'none';
     }
     if (chartPanel && activeView === 'overview') {
-        chartPanel.hidden = showMulti;
-        chartPanel.style.display = showMulti ? 'none' : '';
+        chartPanel.hidden = false;
+        chartPanel.style.display = '';
     }
 }
 
 function resolveTxHostname(d, fallbackIdx) {
+    const alias = getDeviceAlias(d?.mac);
+    if (alias) return alias;
     if (d && d.hostname) return d.hostname;
     const macU = (d?.mac || '').toUpperCase();
     const matched = (macU && currentProberConfig && Array.isArray(currentProberConfig.clients))
@@ -4299,6 +4701,8 @@ function getMultiTxListSnapshot(msData) {
         mac: t.mac,
         mac_key: (t.mac || '').toLowerCase(),
         ip: t.ip || '',
+        iface: t.iface || '',
+        band: inferBandFromClientOrIface(t.band, t.iface),
         hostname: t.hostname || '',
         live: false,
         has_data: false,
@@ -4342,6 +4746,1030 @@ function formatMultiPresenceBadge(d) {
     };
 }
 
+function parseClientRssiNum(c) {
+    if (!c) return -65;
+    if (c.signal_dbm && c.signal_dbm !== '—') {
+        const m = String(c.signal_dbm).match(/-?\d+/);
+        if (m) {
+            const v = parseInt(m[0], 10);
+            return v < 0 ? v : (v - 95);
+        }
+    }
+    if (c.snr && c.snr !== '—') {
+        const m = String(c.snr).match(/\d+/);
+        if (m) return parseInt(m[0], 10) - 95;
+    }
+    return -65;
+}
+
+function getSignalQualityMeta(rssiDbm) {
+    const r = Number.isFinite(Number(rssiDbm)) ? Number(rssiDbm) : -65;
+    if (r >= -50) {
+        return {
+            label: 'Rất tốt',
+            tier: 'excellent',
+            normR: 0.08 + Math.max(0, Math.min(1, (-35 - r) / 15)) * 0.14
+        };
+    }
+    if (r >= -65) {
+        return {
+            label: 'Tốt',
+            tier: 'good',
+            normR: 0.28 + ((-50 - r) / 15) * 0.22
+        };
+    }
+    if (r >= -75) {
+        return {
+            label: 'Khá',
+            tier: 'fair',
+            normR: 0.54 + ((-65 - r) / 10) * 0.22
+        };
+    }
+    return {
+        label: 'Yếu',
+        tier: 'weak',
+        normR: 0.80 + Math.max(0, Math.min(1, (-75 - r) / 15)) * 0.20
+    };
+}
+
+function removeTargetDeviceByMac(mac) {
+    if (!mac) return false;
+    if (cfrState.running) {
+        showCfrLockNotice('Đang thu CSI. Hãy nhấn [Dừng thu] trước khi xóa thiết bị khỏi hàng.');
+        return false;
+    }
+
+    const macLower = mac.toLowerCase();
+    if (cfrState.capture_mode === 'multi') {
+        selectedMultiTargets = selectedMultiTargets.filter(
+            t => !(t.mac && t.mac.toLowerCase() === macLower)
+        );
+        if (multiSummaryData && Array.isArray(multiSummaryData.devices)) {
+            multiSummaryData.devices = multiSummaryData.devices.filter(
+                d => !((d.mac_key || d.mac || '').toLowerCase() === macLower)
+            );
+            if (multiSummaryData.devices.length === 0 && selectedMultiTargets.length === 0) {
+                multiSummaryData = null;
+            }
+        }
+        const nextMac = selectedMultiTargets.length > 0
+            ? selectedMultiTargets[0].mac
+            : (multiSummaryData?.devices?.[0]?.mac || '');
+        const nextIp = selectedMultiTargets.length > 0
+            ? (selectedMultiTargets[0].ip || selectedMultiTargets[0].mac)
+            : (multiSummaryData?.devices?.[0]?.ip || '');
+        focusedMultiMac = nextMac;
+        cfrState.targetMac = nextMac;
+        cfrState.targetIp = nextIp;
+        if (currentProberConfig) {
+            currentProberConfig.target_ip = nextIp;
+        }
+    } else {
+        if ((cfrState.targetMac || cfrState.target_mac || '').toLowerCase() === macLower) {
+            cfrState.targetMac = '';
+            cfrState.target_mac = '';
+            cfrState.targetIp = '';
+            cfrState.target_ip = '';
+        }
+        if (currentProberConfig) {
+            const curT = String(currentProberConfig.target_ip || '').toLowerCase();
+            const cliMatch = (currentProberConfig.clients || []).find(c => c.mac && c.mac.toLowerCase() === macLower);
+            if (curT === macLower || (cliMatch && cliMatch.ip && curT === String(cliMatch.ip).toLowerCase())) {
+                currentProberConfig.target_ip = '';
+            }
+        }
+        selectedMultiTargets = selectedMultiTargets.filter(
+            t => !(t.mac && t.mac.toLowerCase() === macLower)
+        );
+        focusedMultiMac = '';
+    }
+
+    if (cfrElements.errorBanner) cfrElements.errorBanner.hidden = true;
+    clearCfrLockNotice();
+    updateMultiTxWorkspaceDOM(multiSummaryData);
+    renderProberUI(currentProberConfig, true);
+    renderCfrUI();
+    renderRadarTopology();
+    updateInspectorHeaderUI();
+    saveProberConfig();
+    return true;
+}
+
+function getInspectedDeviceInfo() {
+    const clients = Array.isArray(currentProberConfig?.clients) ? currentProberConfig.clients : [];
+    const txList = getMultiTxListSnapshot(multiSummaryData);
+    const isMulti = cfrState.capture_mode === 'multi';
+
+    if (cfrState.running && inspectedPreviewMac) {
+        const pLower = inspectedPreviewMac.toLowerCase();
+        const pCli = clients.find(c => c.mac && c.mac.toLowerCase() === pLower) || null;
+        const mac = pCli?.mac || inspectedPreviewMac;
+        const rawName = pCli?.hostname || mac;
+        const alias = getDeviceAlias(mac);
+        const displayName = alias || rawName;
+        const band = inferBandFromClientOrIface(pCli?.band, pCli?.iface) || 'Wi-Fi';
+        const ip = pCli?.ip || '';
+        return { mac, ip, band, rawName, alias, displayName, fallbackTag: 'XEM', txIdx: -1, dev: null, cli: pCli, txList, isPreviewOnly: true };
+    }
+
+    let mac = '';
+    let dev = null;
+    if (isMulti) {
+        const focusLower = (focusedMultiMac || '').toLowerCase();
+        dev = txList.find(d => (d.mac_key || d.mac || '').toLowerCase() === focusLower) || txList[0] || null;
+        mac = dev?.mac || '';
+    } else {
+        mac = cfrState.target_mac || cfrState.targetMac || '';
+        if (!mac && currentProberConfig?.target_ip && currentProberConfig.target_ip !== 'auto') {
+            const hit = clients.find(c => c.ip === currentProberConfig.target_ip || (c.mac && c.mac.toUpperCase() === currentProberConfig.target_ip.toUpperCase()));
+            if (hit) mac = hit.mac;
+        }
+        dev = latestFrame ? {
+            mac,
+            ip: cfrState.target_ip || cfrState.targetIp || '',
+            band: latestFrame.distance_band || '',
+            presence_status: latestFrame.presence_status,
+            wave_detected: latestFrame.wave_detected,
+            doppler_energy_db: latestFrame.doppler_energy_db,
+            doppler_hz: latestFrame.doppler_hz,
+            doppler_velocity_mps: latestFrame.doppler_velocity_mps,
+            estimated_distance_m: latestFrame.estimated_distance_m,
+            link_stability_score: latestFrame.link_stability_score,
+            link_status_text: latestFrame.link_status_text,
+            rssi_comb_db: latestFrame.rssi_comb_db
+        } : null;
+    }
+
+    const cli = mac ? clients.find(c => c.mac && c.mac.toLowerCase() === mac.toLowerCase()) : null;
+    const txIdx = mac ? txList.findIndex(t => t.mac && t.mac.toLowerCase() === mac.toLowerCase()) : -1;
+    const fallbackTag = txIdx >= 0 ? `TX${txIdx + 1}` : 'TX1';
+    const rawName = cli?.hostname || dev?.hostname || mac || 'Chưa chọn thiết bị';
+    const alias = getDeviceAlias(mac);
+    const displayName = alias || rawName;
+    const band = inferBandFromClientOrIface(dev?.band || cli?.band, dev?.iface || cli?.iface) || 'Wi-Fi';
+    const ip = dev?.ip || cli?.ip || '';
+    return { mac, ip, band, rawName, alias, displayName, fallbackTag, txIdx, dev, cli, txList, isPreviewOnly: false };
+}
+
+function previewNonCapturingDeviceByMac(mac) {
+    if (!mac) return;
+    inspectedPreviewMac = mac;
+    updateDopplerKpiUI(null);
+    updateStabilityUI({ link_stability_score: 0 }, false);
+    if (domElements.presenceValue) domElements.presenceValue.textContent = 'Chưa thu CSI';
+    if (domElements.presenceCaption) domElements.presenceCaption.textContent = 'Các thiết bị đang thu vẫn chạy bình thường';
+    const presCard = document.getElementById('inspector-presence-card');
+    if (presCard) presCard.classList.remove('is-alert');
+    updateInspectorHeaderUI();
+    renderRadarTopology();
+    drawCurrent();
+    scheduleRender();
+}
+
+function focusDeviceByMac(mac, isUserManual = false) {
+    if (!mac) return;
+    inspectedPreviewMac = '';
+    const isMulti = (cfrState.capture_mode === 'multi');
+    if (isUserManual && radarAutoFocusEnabled) {
+        const txList = getMultiTxListSnapshot(multiSummaryData);
+        const curLower = (focusedMultiMac || '').toLowerCase();
+        if (txList.length > 1 && mac.toLowerCase() !== curLower) {
+            setRadarAutoFocus(false);
+        }
+    }
+    if (isMulti || !cfrState.running) {
+        focusedMultiMac = mac;
+        cfrState.targetMac = mac;
+        const cli = (currentProberConfig?.clients || []).find(c => c.mac && c.mac.toLowerCase() === mac.toLowerCase());
+        if (cli?.ip) cfrState.targetIp = cli.ip;
+    } else {
+        focusedMultiMac = mac;
+    }
+    const focusKey = mac.toLowerCase();
+    lastDopplerSig = '';
+    lastRenderedMultiSig = '';
+    const mon = isMulti ? (multiDopplerMap[focusKey] || null) : latestDopplerSnapshot;
+    latestDopplerSnapshot = mon;
+    updateDopplerKpiUI(mon);
+
+    const txItem = isMulti
+        ? getMultiTxListSnapshot(multiSummaryData).find(d => (d.mac_key || d.mac || '').toLowerCase() === focusKey)
+        : latestFrame;
+    if (txItem && (txItem.has_data || !isMulti)) {
+        updateDomMetrics({
+            ...txItem,
+            doppler_ready: Boolean(mon?.ready || Number(txItem.doppler_energy_db) > 0),
+            presence_detected: txItem.presence_status === 'human_moving'
+        }, false, performance.now());
+    } else {
+        updateStabilityUI({ link_stability_score: 0 }, false);
+        if (domElements.presenceValue) domElements.presenceValue.textContent = '—';
+        if (domElements.presenceCaption) domElements.presenceCaption.textContent = 'Đang nạp tín hiệu Doppler...';
+    }
+    connectStream(true);
+    pollDopplerHeatmap();
+    updateInspectorHeaderUI();
+    updateMultiTxWorkspaceDOM(multiSummaryData);
+    renderRadarTopology();
+    drawCurrent();
+    scheduleRender();
+}
+
+function setRadarAutoFocus(enabled) {
+    radarAutoFocusEnabled = Boolean(enabled);
+    const btn = document.getElementById('radar-autofocus-btn');
+    if (btn) {
+        btn.classList.toggle('active', radarAutoFocusEnabled);
+        btn.setAttribute('aria-pressed', radarAutoFocusEnabled ? 'true' : 'false');
+        btn.textContent = radarAutoFocusEnabled
+            ? '✓ Tự động lấy nét'
+            : '○ Tự động lấy nét';
+    }
+}
+
+function maybeAutoFocusMovingTx(msData) {
+    if (!radarAutoFocusEnabled || cfrState.capture_mode !== 'multi') return;
+    const devices = Array.isArray(msData?.devices) ? msData.devices : [];
+    if (devices.length === 0) return;
+
+    const movingList = devices.filter(d => d.presence_status === 'human_moving' || d.wave_detected);
+    if (movingList.length === 0) return;
+
+    movingList.sort((a, b) => (Number(b.doppler_energy_db) || 0) - (Number(a.doppler_energy_db) || 0));
+    const topMoving = movingList[0];
+    if (!topMoving?.mac) return;
+
+    const curLower = (focusedMultiMac || '').toLowerCase();
+    const curDev = devices.find(d => (d.mac_key || d.mac || '').toLowerCase() === curLower);
+    const curMoving = Boolean(curDev && (curDev.presence_status === 'human_moving' || curDev.wave_detected));
+    const now = performance.now();
+
+    if (curLower !== topMoving.mac.toLowerCase()) {
+        if (!curMoving || (now - lastAutoFocusSwitchAt > 1600 && (Number(topMoving.doppler_energy_db) || 0) > (Number(curDev?.doppler_energy_db) || 0) + 2.5)) {
+            lastAutoFocusSwitchAt = now;
+            focusedMultiMac = topMoving.mac;
+            cfrState.targetMac = topMoving.mac;
+            cfrState.targetIp = topMoving.ip || '';
+            connectStream(true);
+            pollDopplerHeatmap();
+        }
+    }
+}
+
+function handleNewDeviceRadarAdd(cli) {
+    if (!cli || !cli.mac) return;
+    if (cfrState.running) {
+        showCfrLockNotice(cfrState.capture_mode === 'multi'
+            ? 'Đang thu CSI đa thiết bị. Hãy nhấn [Dừng thu] trước khi chuyển hoặc thêm thiết bị khác.'
+            : 'Đang thu CSI cho thiết bị hiện tại. Hãy nhấn [Dừng thu] trước khi chuyển sang thiết bị khác.');
+        return;
+    }
+    clearCfrLockNotice();
+
+    const cliBand = inferBandFromClientOrIface(cli.band, cli.iface);
+    let maxBw = (cliBand === '2.4GHz') ? 0 : 2;
+    if (cli.supported_bandwidths && cli.supported_bandwidths.length > 0) {
+        maxBw = cli.supported_bandwidths[cli.supported_bandwidths.length - 1];
+    }
+
+    if (cfrState.capture_mode === 'multi') {
+        const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
+        const exist = selectedMultiTargets.some(t => t.mac && t.mac.toUpperCase() === cli.mac.toUpperCase());
+        if (!exist) {
+            if (selectedMultiTargets.length >= maxT) {
+                if (cfrElements.errorBanner) {
+                    cfrElements.errorBanner.textContent = `Tối đa ${maxT} thiết bị đồng thời. Hãy bỏ bớt 1 thiết bị trước khi thêm.`;
+                    cfrElements.errorBanner.hidden = false;
+                }
+                return;
+            }
+            selectedMultiTargets.push({
+                mac: cli.mac,
+                ip: cli.ip || '',
+                iface: cli.iface || '',
+                band: cliBand,
+                hostname: cli.hostname || '',
+                bandwidth: maxBw
+            });
+        }
+        focusedMultiMac = cli.mac;
+        cfrState.targetMac = cli.mac;
+        cfrState.targetIp = cli.ip || '';
+        currentProberConfig.target_ip = cli.ip || cli.mac;
+        cfrState.bandwidth = maxBw;
+        if (cfrElements.bandwidthSelect) cfrElements.bandwidthSelect.value = String(maxBw);
+        if (cfrElements.errorBanner) cfrElements.errorBanner.hidden = true;
+    clearCfrLockNotice();
+        updateAvailableBandwidths(cli, null);
+        updateMultiTxWorkspaceDOM(multiSummaryData);
+        renderProberUI(currentProberConfig, true);
+        renderCfrUI();
+        saveProberConfig();
+    } else {
+        currentProberConfig.target_ip = cli.ip || cli.mac;
+        cfrState.targetMac = cli.mac;
+        cfrState.targetIp = cli.ip || '';
+        cfrState.bandwidth = maxBw;
+        if (cfrElements.bandwidthSelect) cfrElements.bandwidthSelect.value = String(maxBw);
+        if (cfrElements.errorBanner) cfrElements.errorBanner.hidden = true;
+    clearCfrLockNotice();
+        updateAvailableBandwidths(cli, null);
+        renderProberUI(currentProberConfig, true);
+        renderCfrUI();
+        saveProberConfig();
+    }
+    renderRadarTopology();
+    updateInspectorHeaderUI();
+}
+
+function openDeviceRenameForm(mac) {
+    if (!mac) return;
+    activeRenameMac = mac;
+    const form = document.getElementById('inspector-rename-form');
+    const input = document.getElementById('inspector-rename-input');
+    if (!form || !input) return;
+    const currentAlias = getDeviceAlias(mac);
+    const cli = (currentProberConfig?.clients || []).find(c => c.mac && c.mac.toLowerCase() === mac.toLowerCase());
+    input.value = currentAlias || '';
+    input.placeholder = `Tên mới cho ${cli?.hostname || mac} (vd: Phòng ngủ)...`;
+    form.hidden = false;
+    input.focus();
+    input.select();
+}
+
+function updateInspectorHeaderUI() {
+    const info = getInspectedDeviceInfo();
+    const panelEl = document.getElementById('inspector-panel');
+    const titleEl = document.getElementById('inspector-device-title');
+    const bandEl = document.getElementById('dp-tx-band');
+    const subEl = document.getElementById('inspector-device-sub');
+    const renameBtn = document.getElementById('inspector-rename-btn');
+    const queueBtn = document.getElementById('inspector-queue-btn');
+    const statusPill = document.getElementById('inspector-status-pill');
+    const rateTag = document.getElementById('dp-rate-tag');
+    const pillsWrap = document.getElementById('inspector-device-pills');
+    const energyCard = document.getElementById('dkpi-energy-card');
+
+    const bandMeta = getBandDisplayMeta(info.band);
+    if (titleEl) {
+        if (info.mac) {
+            const prefix = info.alias ? '' : `${info.fallbackTag} · `;
+            titleEl.textContent = `${prefix}${info.displayName}`;
+        } else {
+            titleEl.textContent = 'Chưa chọn thiết bị';
+        }
+    }
+    if (bandEl) {
+        bandEl.textContent = info.mac ? bandMeta.label : '—';
+    }
+    if (subEl) {
+        if (info.mac) {
+            const rssiVal = info.cli ? parseClientRssiNum(info.cli) : Number(info.dev?.rssi_comb_db);
+            const rssiTxt = Number.isFinite(rssiVal) && rssiVal < 0 ? ` · RSSI: ${rssiVal} dBm` : '';
+            const origTag = info.alias && info.rawName && info.rawName !== info.alias ? `Gốc: ${info.rawName} · ` : '';
+            subEl.textContent = `${origTag}MAC: ${info.mac}${info.ip ? ` · IP: ${info.ip}` : ''}${rssiTxt}`;
+        } else {
+            subEl.textContent = 'Chọn một thiết bị trên Radar';
+        }
+    }
+    if (renameBtn) {
+        renameBtn.hidden = !info.mac;
+        renameBtn.onclick = () => openDeviceRenameForm(info.mac);
+    }
+
+    const isMulti = cfrState.capture_mode === 'multi';
+    const focusLower = (info.mac || '').toLowerCase();
+    const isInQueue = Boolean(info.mac && !info.isPreviewOnly && (
+        isMulti
+            ? (selectedMultiTargets.some(t => t.mac && t.mac.toLowerCase() === focusLower) ||
+               (info.txList || []).some(d => (d.mac_key || d.mac || '').toLowerCase() === focusLower))
+            : Boolean((cfrState.targetMac || cfrState.target_mac || '').toLowerCase() === focusLower)
+    ));
+    if (queueBtn) {
+        if (info.mac && !cfrState.running) {
+            queueBtn.hidden = false;
+            queueBtn.textContent = isInQueue ? '× Xóa khỏi hàng' : '+ Thêm vào luồng';
+            queueBtn.classList.toggle('is-queued', isInQueue);
+            queueBtn.onclick = () => {
+                if (isInQueue) {
+                    removeTargetDeviceByMac(info.mac);
+                } else {
+                    handleNewDeviceRadarAdd(info.cli || { mac: info.mac, ip: info.ip, band: info.band, hostname: info.rawName });
+                }
+            };
+        } else {
+            queueBtn.hidden = true;
+            queueBtn.onclick = null;
+        }
+    }
+
+    const isFall = Boolean(info.dev && info.dev.wave_detected);
+    const isMoving = Boolean(info.dev && (info.dev.presence_status === 'human_moving' || isFall));
+    const accentHex = info.isPreviewOnly
+        ? '#64748B'
+        : (isFall ? '#EF4444' : (isMoving ? '#F59E0B' : '#22D3EE'));
+    if (panelEl) {
+        panelEl.style.setProperty('--panel-accent', accentHex);
+    }
+
+    const heroIcon = document.getElementById('inspector-hero-icon');
+    if (heroIcon) {
+        heroIcon.classList.toggle('is-moving', isMoving);
+        heroIcon.classList.toggle('is-preview', Boolean(info.isPreviewOnly));
+    }
+    if (statusPill) {
+        if (info.isPreviewOnly) {
+            statusPill.textContent = 'CHƯA THU CSI';
+            statusPill.className = 'dp-state-pill';
+        } else if (!info.mac || (!cfrState.running && !info.dev)) {
+            statusPill.textContent = 'CHỜ DỮ LIỆU';
+            statusPill.className = 'dp-state-pill';
+        } else if (isFall) {
+            statusPill.textContent = '● PHÁT HIỆN NGÃ';
+            statusPill.className = 'dp-state-pill is-moving';
+        } else if (isMoving) {
+            statusPill.textContent = '● CÓ CHUYỂN ĐỘNG';
+            statusPill.className = 'dp-state-pill is-moving';
+        } else {
+            statusPill.textContent = '● KHÔNG CHUYỂN ĐỘNG';
+            statusPill.className = 'dp-state-pill';
+        }
+    }
+    if (rateTag) {
+        const hz = Math.round(1000 / Math.max(1, Number(cfrState.probe_interval_ms) || 20));
+        rateTag.textContent = (cfrState.running && isInQueue) ? `${hz} Hz` : '0 Hz';
+    }
+    if (energyCard) {
+        energyCard.classList.toggle('is-alert', isMoving);
+    }
+    const presCard = document.getElementById('inspector-presence-card');
+    if (presCard) {
+        presCard.classList.toggle('is-alert', isMoving);
+    }
+
+    if (info.isPreviewOnly) {
+        updateStabilityUI({ link_stability_score: 0 }, false);
+    } else if (info.dev && Number(info.dev.link_stability_score) > 0) {
+        updateStabilityUI(info.dev, false);
+    } else if (!cfrState.running) {
+        updateStabilityUI({ link_stability_score: 0 }, false);
+    }
+
+    if (pillsWrap) {
+        const txList = info.txList || [];
+        const focusLower = (info.mac || '').toLowerCase();
+        const singleMac = cfrState.target_mac || cfrState.targetMac || '';
+        const pillItems = txList.length > 0
+            ? txList
+            : (singleMac ? [{ mac: singleMac, mac_key: singleMac.toLowerCase(), ip: cfrState.target_ip || cfrState.targetIp || '', band: latestFrame?.distance_band || '', doppler_energy_db: latestFrame?.doppler_energy_db || 0, presence_status: latestFrame?.presence_status, wave_detected: latestFrame?.wave_detected }] : []);
+
+        const pillsSig = pillItems.map((d, idx) => {
+            const mk = (d.mac_key || d.mac || '').toLowerCase();
+            const moving = d.presence_status === 'human_moving' || d.wave_detected;
+            const labelName = getDeviceDisplayName(d.mac, `TX${idx + 1}`);
+            return `${mk}:${labelName}:${moving ? 1 : 0}:${!info.isPreviewOnly && mk === focusLower ? 1 : 0}:${cfrState.running ? 1 : 0}`;
+        }).join('|');
+
+        if (pillsWrap._lastSig !== pillsSig) {
+            pillsWrap._lastSig = pillsSig;
+            pillsWrap.replaceChildren();
+            pillItems.forEach((d, idx) => {
+                const mk = (d.mac_key || d.mac || '').toLowerCase();
+                const moving = d.presence_status === 'human_moving' || d.wave_detected;
+                const labelName = getDeviceDisplayName(d.mac, `TX${idx + 1}`);
+                const bMeta = getBandDisplayMeta(inferBandFromClientOrIface(d.band, d.iface) || info.band);
+                const dbVal = Number(d.doppler_energy_db || 0).toFixed(1);
+                const pill = document.createElement('div');
+                pill.className = 'inspector-dev-pill' + (!info.isPreviewOnly && mk === focusLower ? ' active' : '') + (moving ? ' moving' : '');
+                pill.setAttribute('role', 'button');
+                pill.tabIndex = 0;
+                pill.title = `${d.mac}${d.ip ? ' · ' + d.ip : ''} · ${bMeta.label}`;
+
+                const txt = document.createElement('span');
+                txt.textContent = `${labelName} · ${bMeta.label} · ${dbVal} dB${moving ? ' (!)' : ''}`;
+                pill.addEventListener('click', () => focusDeviceByMac(d.mac, true));
+                pill.addEventListener('keydown', ev => {
+                    if (ev.key === 'Enter' || ev.key === ' ') {
+                        ev.preventDefault();
+                        focusDeviceByMac(d.mac, true);
+                    }
+                });
+
+                if (!cfrState.running) {
+                    const rmBtn = document.createElement('button');
+                    rmBtn.type = 'button';
+                    rmBtn.className = 'inspector-pill-remove';
+                    rmBtn.title = `Xóa ${labelName} khỏi hàng`;
+                    rmBtn.textContent = '×';
+                    rmBtn.addEventListener('click', ev => {
+                        ev.stopPropagation();
+                        removeTargetDeviceByMac(d.mac);
+                    });
+                    pill.append(txt, rmBtn);
+                } else {
+                    pill.append(txt);
+                }
+                pillsWrap.appendChild(pill);
+            });
+        } else {
+            pillItems.forEach((d, idx) => {
+                const pill = pillsWrap.children[idx];
+                const txt = pill?.children?.[0];
+                if (!txt) return;
+                const moving = d.presence_status === 'human_moving' || d.wave_detected;
+                const labelName = getDeviceDisplayName(d.mac, `TX${idx + 1}`);
+                const bMeta = getBandDisplayMeta(inferBandFromClientOrIface(d.band, d.iface) || info.band);
+                const dbVal = Number(d.doppler_energy_db || 0).toFixed(1);
+                const nextTxt = `${labelName} · ${bMeta.label} · ${dbVal} dB${moving ? ' (!)' : ''}`;
+                if (txt.textContent !== nextTxt) txt.textContent = nextTxt;
+            });
+        }
+    }
+}
+
+function createRadarLinkEntry(macKey) {
+    const linkG = svgEl('g', {
+        class: 'tx-link-group',
+        'data-id': macKey,
+        'data-state': 'still'
+    });
+    const basePath = svgEl('path', { class: 'link-base' });
+    const flowPath = svgEl('path', { class: 'link-flow' });
+    const particlePath = svgEl('path', { class: 'link-particle' });
+    const chevron = svgEl('path', {
+        class: 'link-chevron',
+        d: 'M -4 -3.5 L 2 0 L -4 3.5'
+    });
+    linkG.appendChild(basePath);
+    linkG.appendChild(flowPath);
+    linkG.appendChild(particlePath);
+    linkG.appendChild(chevron);
+    return { linkG, basePath, flowPath, particlePath, chevron };
+}
+
+function updateRadarLinkGeometry(entry, pos, cx, cy) {
+    const dx = cx - pos.x;
+    const dy = cy - pos.y;
+    const dist = Math.hypot(dx, dy) || 1;
+    const ux = dx / dist;
+    const uy = dy / dist;
+
+    const startOffset = 25 * pos.scale;
+    const endOffset = 38;
+    const sx = pos.x + ux * startOffset;
+    const sy = pos.y + uy * startOffset;
+    const ex = cx - ux * endOffset;
+    const ey = cy - uy * endOffset;
+
+    const nx = -uy;
+    const ny = ux;
+    const curve = Math.min(18, dist * 0.06) * (pos.x >= cx ? 1 : -1);
+    const mx = (sx + ex) / 2 + nx * curve;
+    const my = (sy + ey) / 2 + ny * curve;
+
+    const d = `M ${sx.toFixed(1)} ${sy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)} ${ex.toFixed(1)} ${ey.toFixed(1)}`;
+    entry.basePath.setAttribute('d', d);
+    entry.flowPath.setAttribute('d', d);
+    entry.particlePath.setAttribute('d', d);
+
+    const t = 0.52;
+    const omt = 1 - t;
+    const px = omt * omt * sx + 2 * omt * t * mx + t * t * ex;
+    const py = omt * omt * sy + 2 * omt * t * my + t * t * ey;
+    const txSlope = 2 * omt * (mx - sx) + 2 * t * (ex - mx);
+    const tySlope = 2 * omt * (my - sy) + 2 * t * (ey - my);
+    const angleDeg = (Math.atan2(tySlope, txSlope) * 180) / Math.PI;
+    entry.chevron.setAttribute('transform', `translate(${px.toFixed(1)}, ${py.toFixed(1)}) rotate(${angleDeg.toFixed(1)})`);
+}
+
+let radarTooltipCursor = { x: 0, y: 0, hasPos: false };
+
+function renderTxTooltipContent(item, stateKey) {
+    const tip = document.getElementById('tx-tooltip');
+    if (!tip || !item) return;
+    const meta = RADAR_STATE_META[stateKey] || RADAR_STATE_META.still;
+    const dispName = getDeviceDisplayName(item.mac, item.hostname || item.ip || item.mac);
+    const bandMeta = getBandDisplayMeta(item.band);
+    const energyStr = item.inCapture && item.tx ? `${Number(item.tx.doppler_energy_db || 0).toFixed(1)} dB` : 'Chưa thu';
+    const rssiStr = Number.isFinite(item.rssi) && item.rssi < 0 ? `${item.rssi} dBm` : '—';
+
+    tip.replaceChildren();
+    const head = document.createElement('strong');
+    const nameEl = document.createElement('span');
+    nameEl.textContent = `${dispName} · ${bandMeta.label}`;
+    const stEl = document.createElement('span');
+    stEl.style.color = meta.color;
+    stEl.style.fontSize = '10.5px';
+    stEl.textContent = meta.label;
+    head.append(nameEl, stEl);
+
+    tip.appendChild(head);
+    [
+        ['MAC', item.mac],
+        ['IP / RSSI', `${item.ip || '—'} · ${rssiStr}`],
+        ['Năng lượng', energyStr]
+    ].forEach(([k, v]) => {
+        const row = document.createElement('div');
+        row.className = 'tx-tooltip-row';
+        const s = document.createElement('span');
+        s.textContent = k;
+        const b = document.createElement('b');
+        b.textContent = v;
+        row.append(s, b);
+        tip.appendChild(row);
+    });
+}
+
+function showTxTooltip(item, stateKey, x, y) {
+    const tip = document.getElementById('tx-tooltip');
+    if (!tip || !item) return;
+    radarTooltipMac = item.mac_key;
+    radarTooltipCursor = { x, y, hasPos: true };
+    renderTxTooltipContent(item, stateKey);
+    tip.hidden = false;
+    positionTxTooltip(x, y);
+}
+
+function positionTxTooltip(x, y) {
+    const tip = document.getElementById('tx-tooltip');
+    const stage = document.getElementById('radar-stage');
+    if (!tip || tip.hidden || !stage) return;
+    radarTooltipCursor = { x, y, hasPos: true };
+    const rect = stage.getBoundingClientRect ? stage.getBoundingClientRect() : { width: 960, height: 640 };
+    const W = rect.width || 960;
+    const H = rect.height || 640;
+    const tipW = tip.offsetWidth || 215;
+    const tipH = tip.offsetHeight || 96;
+    const gap = 22;
+
+    let tx = x + gap;
+    if (tx + tipW > W - 12) {
+        tx = Math.max(10, x - tipW - gap);
+    }
+    let ty = y + 18;
+    if (ty + tipH > H - 48) {
+        ty = Math.max(54, y - tipH - 18);
+    }
+    if (ty < 54) ty = 54;
+    tip.style.left = `${Math.round(tx)}px`;
+    tip.style.top = `${Math.round(ty)}px`;
+}
+
+function hideTxTooltip() {
+    radarTooltipMac = '';
+    radarTooltipCursor.hasPos = false;
+    const tip = document.getElementById('tx-tooltip');
+    if (tip) tip.hidden = true;
+}
+
+function computeTxPositions(items, m) {
+    const count = items.length;
+    const positions = new Map();
+    if (count === 0) return positions;
+    const { cx, cy, txRx, txRy } = m;
+    const isCompact = Math.min(txRx, txRy) < 165 || count > 7;
+    const nodeScale = count > 8 ? 0.88 : isCompact ? 0.94 : 1.0;
+
+    if (count <= 7) {
+        const rx = Math.round(txRx * (count <= 4 ? 0.86 : 0.94));
+        const ry = Math.round(txRy * (count <= 4 ? 0.86 : 0.94));
+        const startDeg = count === 6 ? -120 : count === 4 ? -135 : -126;
+        const stepDeg = 360 / count;
+        items.forEach((item, idx) => {
+            const deg = startDeg + idx * stepDeg;
+            const rad = (deg * Math.PI) / 180;
+            positions.set(item.mac_key, {
+                x: cx + Math.cos(rad) * rx,
+                y: cy + Math.sin(rad) * ry,
+                scale: nodeScale
+            });
+        });
+    } else {
+        const innerCount = Math.min(5, Math.floor(count / 2));
+        const outerCount = count - innerCount;
+        const innerRx = Math.round(txRx * 0.56);
+        const innerRy = Math.round(txRy * 0.56);
+        const outerRx = Math.round(txRx * 0.98);
+        const outerRy = Math.round(txRy * 0.96);
+        items.forEach((item, idx) => {
+            const isInner = idx < innerCount;
+            const ringIdx = isInner ? idx : idx - innerCount;
+            const ringTotal = isInner ? innerCount : outerCount;
+            const rx = isInner ? innerRx : outerRx;
+            const ry = isInner ? innerRy : outerRy;
+            const offset = isInner ? -126 : -126 + (180 / ringTotal);
+            const deg = offset + (ringIdx * 360) / ringTotal;
+            const rad = (deg * Math.PI) / 180;
+            positions.set(item.mac_key, {
+                x: cx + Math.cos(rad) * rx,
+                y: cy + Math.sin(rad) * ry,
+                scale: nodeScale
+            });
+        });
+    }
+    return positions;
+}
+
+function createRadarTxEntry(item) {
+    const nodeG = svgEl('g', {
+        class: 'tx-node',
+        'data-id': item.mac_key,
+        'data-state': 'still',
+        tabindex: '0',
+        role: 'button'
+    });
+
+    const innerScaleG = svgEl('g', { class: 'tx-scale-group' });
+    const haloCircle = svgEl('circle', { cx: 0, cy: 0, r: 52, class: 'tx-ambient-zone', fill: 'url(#halo-still)' });
+    innerScaleG.appendChild(haloCircle);
+    innerScaleG.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 38, class: 'tx-fall-pulse' }));
+    innerScaleG.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 22, class: 'tx-wave-ring w1' }));
+    innerScaleG.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 22, class: 'tx-wave-ring w2' }));
+    innerScaleG.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 22, class: 'tx-wave-ring w3' }));
+    innerScaleG.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 29, class: 'tx-select-reticle' }));
+    innerScaleG.appendChild(svgEl('circle', { cx: 0, cy: 0, r: 22, class: 'tx-core-circle' }));
+
+    const iconG = svgEl('g', { class: 'tx-antenna-icon', transform: 'translate(-11, -11) scale(0.92)' });
+    iconG.appendChild(svgEl('path', { d: 'M4.9 16.1C1 12.2 1 5.8 4.9 1.9' }));
+    iconG.appendChild(svgEl('path', { d: 'M7.8 13.2a4.5 4.5 0 0 1 0-6.4' }));
+    iconG.appendChild(svgEl('circle', { cx: 12, cy: 10, r: 1.8 }));
+    iconG.appendChild(svgEl('path', { d: 'M16.2 6.8a4.5 4.5 0 0 1 0 6.4' }));
+    iconG.appendChild(svgEl('path', { d: 'M19.1 1.9c3.9 3.9 3.9 10.2 0 14.1' }));
+    iconG.appendChild(svgEl('path', { d: 'M12 11.8 L8.5 21 M12 11.8 L15.5 21 M9.7 17.5 H14.3' }));
+    innerScaleG.appendChild(iconG);
+
+    const labelG = svgEl('g', { class: 'tx-label-group', transform: 'translate(0, 29)' });
+    labelG.appendChild(svgEl('rect', { x: -64, y: 0, width: 128, height: 39, rx: 7, class: 'tx-label-card' }));
+    const nameTxt = svgEl('text', { x: -55, y: 15, class: 'tx-label-name' });
+    labelG.appendChild(nameTxt);
+    labelG.appendChild(svgEl('rect', { x: 11, y: 5, width: 46, height: 14, rx: 4, class: 'tx-label-band-bg' }));
+    const bandTxt = svgEl('text', { x: 34, y: 15, 'text-anchor': 'middle', class: 'tx-label-band' });
+    labelG.appendChild(bandTxt);
+    labelG.appendChild(svgEl('circle', { cx: -51, cy: 29, r: 3, class: 'tx-label-status-dot' }));
+    const statusTxt = svgEl('text', { x: -43, y: 32.5, class: 'tx-label-status' });
+    labelG.appendChild(statusTxt);
+
+    innerScaleG.appendChild(labelG);
+    nodeG.appendChild(innerScaleG);
+
+    const activateNode = () => {
+        const cur = nodeG._currentItem;
+        if (!cur) return;
+        openInspectorPanel();
+        if (cfrState.running) {
+            if (cur.inCapture) {
+                focusDeviceByMac(cur.mac, true);
+            } else {
+                previewNonCapturingDeviceByMac(cur.mac);
+            }
+            return;
+        }
+        if (!cur.inCapture) {
+            handleNewDeviceRadarAdd(cur.cli || cur);
+        } else {
+            focusDeviceByMac(cur.mac, true);
+        }
+    };
+
+    nodeG.addEventListener('click', ev => {
+        if (typeof ev.stopPropagation === 'function') ev.stopPropagation();
+        activateNode();
+    });
+    nodeG.addEventListener('keydown', ev => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+            if (typeof ev.preventDefault === 'function') ev.preventDefault();
+            activateNode();
+        }
+    });
+    nodeG.addEventListener('mouseenter', ev => {
+        const cur = nodeG._currentItem;
+        if (!cur) return;
+        const stage = document.getElementById('radar-stage');
+        const rect = stage && stage.getBoundingClientRect ? stage.getBoundingClientRect() : { left: 0, top: 0 };
+        showTxTooltip(cur, nodeG.getAttribute('data-state') || 'still', (ev.clientX || 120) - (rect.left || 0), (ev.clientY || 120) - (rect.top || 0));
+    });
+    nodeG.addEventListener('mousemove', ev => {
+        const stage = document.getElementById('radar-stage');
+        const rect = stage && stage.getBoundingClientRect ? stage.getBoundingClientRect() : { left: 0, top: 0 };
+        positionTxTooltip((ev.clientX || 120) - (rect.left || 0), (ev.clientY || 120) - (rect.top || 0));
+    });
+    nodeG.addEventListener('mouseleave', hideTxTooltip);
+
+    return { nodeG, innerScaleG, haloCircle, labelG, nameTxt, bandTxt, statusTxt };
+}
+
+function updateRadarTxEntry(entry, item, pos, H, stateKey, isSelected) {
+    const meta = RADAR_STATE_META[stateKey] || RADAR_STATE_META.still;
+    const bandMeta = getBandDisplayMeta(item.band);
+    const fullName = getDeviceDisplayName(item.mac, item.hostname || item.ip || item.mac);
+    const shortName = fullName.length > 10 ? `${fullName.slice(0, 9)}…` : fullName;
+
+    entry.nodeG._currentItem = item;
+    entry.nodeG.setAttribute('transform', `translate(${pos.x.toFixed(1)}, ${pos.y.toFixed(1)})`);
+    entry.innerScaleG.setAttribute('transform', `scale(${pos.scale.toFixed(2)})`);
+    entry.nodeG.setAttribute('data-state', stateKey);
+    entry.nodeG.setAttribute('aria-label', `${fullName}, ${bandMeta.label}, ${meta.label}`);
+    entry.nodeG.classList.toggle('selected', isSelected);
+
+    const nearBottom = pos.y > H - 118;
+    entry.labelG.setAttribute('transform', nearBottom ? 'translate(0, -68)' : 'translate(0, 29)');
+
+    entry.haloCircle.setAttribute('fill', meta.halo);
+    if (entry.nameTxt.textContent !== shortName) entry.nameTxt.textContent = shortName;
+    if (entry.bandTxt.textContent !== bandMeta.label) entry.bandTxt.textContent = bandMeta.label;
+    if (entry.statusTxt.textContent !== meta.label) entry.statusTxt.textContent = meta.label;
+
+    if (radarTooltipMac === item.mac_key) {
+        renderTxTooltipContent(item, stateKey);
+        if (radarTooltipCursor.hasPos) {
+            positionTxTooltip(radarTooltipCursor.x, radarTooltipCursor.y);
+        }
+    }
+}
+
+function renderRadarTopology() {
+    const svg = document.getElementById('radar-svg');
+    const linksLayer = document.getElementById('radar-links-layer');
+    const txLayer = document.getElementById('radar-tx-layer');
+    if (!svg || !linksLayer || !txLayer) return;
+
+    const metrics = computeRadarLayoutMetrics();
+    renderRadarBackdropAndRouter(metrics);
+
+    const clients = Array.isArray(currentProberConfig?.clients) ? currentProberConfig.clients : [];
+    const txList = getMultiTxListSnapshot(multiSummaryData);
+    const isMulti = cfrState.capture_mode === 'multi';
+
+    const devMap = new Map();
+    clients.forEach(c => {
+        if (!c.mac) return;
+        const mk = c.mac.toLowerCase();
+        devMap.set(mk, {
+            mac: c.mac,
+            mac_key: mk,
+            ip: c.ip || '',
+            iface: c.iface || '',
+            band: inferBandFromClientOrIface(c.band, c.iface) || 'Wi-Fi',
+            hostname: c.hostname || '',
+            rssi: parseClientRssiNum(c),
+            cli: c,
+            tx: null,
+            txIdx: -1,
+            inCapture: false
+        });
+    });
+
+    if (isMulti) {
+        txList.forEach((d, idx) => {
+            if (!d.mac) return;
+            const mk = d.mac.toLowerCase();
+            const existing = devMap.get(mk) || {
+                mac: d.mac,
+                mac_key: mk,
+                ip: d.ip || '',
+                iface: d.iface || '',
+                band: inferBandFromClientOrIface(d.band, d.iface) || 'Wi-Fi',
+                hostname: d.hostname || '',
+                rssi: Number(d.rssi_comb_db) || -60,
+                cli: null
+            };
+            existing.tx = d;
+            existing.txIdx = idx;
+            existing.inCapture = true;
+            if (d.ip && !existing.ip) existing.ip = d.ip;
+            if (d.hostname && !existing.hostname) existing.hostname = d.hostname;
+            devMap.set(mk, existing);
+        });
+    } else {
+        const activeMac = (cfrState.running
+            ? (cfrState.target_mac || cfrState.targetMac || '')
+            : (cfrState.targetMac || cfrState.target_mac || '')).toLowerCase();
+        const activeIp = cfrState.running
+            ? (cfrState.target_ip || cfrState.targetIp || '')
+            : (currentProberConfig?.target_ip || '');
+        for (const [mk, item] of devMap.entries()) {
+            const match = activeMac
+                ? (mk === activeMac)
+                : Boolean(activeIp && activeIp !== 'auto' && (item.ip === activeIp || mk === activeIp.toLowerCase()));
+            if (match) {
+                item.inCapture = true;
+                item.txIdx = 0;
+                item.tx = latestFrame ? {
+                    mac: item.mac,
+                    presence_status: latestFrame.presence_status,
+                    wave_detected: latestFrame.wave_detected,
+                    doppler_energy_db: latestFrame.doppler_energy_db,
+                    doppler_velocity_mps: latestFrame.doppler_velocity_mps,
+                    estimated_distance_m: latestFrame.estimated_distance_m,
+                    has_data: true
+                } : null;
+            }
+        }
+    }
+
+    const items = Array.from(devMap.values());
+    const unseen = items.filter(it => !radarSlotOrder.has(it.mac_key)).sort((a, b) => a.mac_key.localeCompare(b.mac_key));
+    unseen.forEach(it => radarSlotOrder.set(it.mac_key, radarSlotOrder.size));
+    items.sort((a, b) => (radarSlotOrder.get(a.mac_key) ?? 0) - (radarSlotOrder.get(b.mac_key) ?? 0));
+
+    let staticCnt = 0;
+    let movingCnt = 0;
+    let fallCnt = 0;
+    let newCnt = 0;
+    items.forEach(x => {
+        if (!x.inCapture) newCnt++;
+        else if (x.tx && x.tx.wave_detected) fallCnt++;
+        else if (x.tx && x.tx.presence_status === 'human_moving') movingCnt++;
+        else staticCnt++;
+    });
+
+    const liveCount = isMulti
+        ? (multiSummaryData?.fusion?.live_tx_count ?? items.filter(x => x.tx?.live).length)
+        : (cfrState.running && latestFrame ? 1 : 0);
+
+    if (radarSvgRouterG && radarSvgRouterG.subText) {
+        const prefix = cfrState.running ? `RX · Thu CSI (${liveCount}/${staticCnt + movingCnt + fallCnt} TX)` : `RX · ${items.length} thiết bị`;
+        if (radarSvgRouterG.subText.textContent !== prefix) {
+            radarSvgRouterG.subText.textContent = prefix;
+        }
+    }
+
+    const rsTotal = document.getElementById('rs-total');
+    const rsStatic = document.getElementById('rs-static');
+    const rsMoving = document.getElementById('rs-moving');
+    const rsFall = document.getElementById('rs-fall');
+    const rsNew = document.getElementById('rs-new');
+    if (rsTotal) rsTotal.textContent = String(items.length);
+    if (rsStatic) rsStatic.textContent = String(staticCnt);
+    if (rsMoving) rsMoving.textContent = String(movingCnt);
+    if (rsFall) rsFall.textContent = String(fallCnt);
+    if (rsNew) rsNew.textContent = String(newCnt);
+
+    const activeSet = new Set(items.map(it => it.mac_key));
+    for (const [k, entry] of radarTxMap.entries()) {
+        if (!activeSet.has(k)) {
+            if (typeof entry.nodeG.remove === 'function') entry.nodeG.remove();
+            radarTxMap.delete(k);
+        }
+    }
+    for (const [k, entry] of radarLinkMap.entries()) {
+        if (!activeSet.has(k)) {
+            if (typeof entry.linkG.remove === 'function') entry.linkG.remove();
+            radarLinkMap.delete(k);
+        }
+    }
+
+    if (items.length === 0) {
+        linksLayer.replaceChildren();
+        txLayer.replaceChildren();
+        return;
+    }
+
+    const focusLower = (cfrState.running && inspectedPreviewMac)
+        ? inspectedPreviewMac.toLowerCase()
+        : (isMulti ? (focusedMultiMac || txList[0]?.mac || '') : (cfrState.target_mac || cfrState.targetMac || '')).toLowerCase();
+
+    const positions = computeTxPositions(items, metrics);
+    const orderedLinks = [];
+    const orderedTx = [];
+
+    items.forEach(item => {
+        const pos = positions.get(item.mac_key);
+        if (!pos) return;
+
+        let stateKey = 'still';
+        if (!item.inCapture) stateKey = 'offline';
+        else if (item.tx && item.tx.wave_detected) stateKey = 'fall';
+        else if (item.tx && item.tx.presence_status === 'human_moving') stateKey = 'motion';
+        const isSelected = Boolean(inspectorOpen && focusLower && item.mac_key === focusLower);
+
+        let linkEntry = radarLinkMap.get(item.mac_key);
+        if (!linkEntry) {
+            linkEntry = createRadarLinkEntry(item.mac_key);
+            radarLinkMap.set(item.mac_key, linkEntry);
+        }
+        linkEntry.linkG.setAttribute('data-state', stateKey);
+        linkEntry.linkG.classList.toggle('selected', isSelected);
+        updateRadarLinkGeometry(linkEntry, pos, metrics.cx, metrics.cy);
+        orderedLinks.push(linkEntry.linkG);
+
+        let txEntry = radarTxMap.get(item.mac_key);
+        if (!txEntry) {
+            txEntry = createRadarTxEntry(item);
+            radarTxMap.set(item.mac_key, txEntry);
+        }
+        updateRadarTxEntry(txEntry, item, pos, metrics.H, stateKey, isSelected);
+        orderedTx.push(txEntry.nodeG);
+    });
+
+    if (linksLayer.children.length !== orderedLinks.length) {
+        linksLayer.replaceChildren(...orderedLinks);
+    }
+    if (txLayer.children.length !== orderedTx.length) {
+        txLayer.replaceChildren(...orderedTx);
+    }
+}
+
 function updateMultiTxWorkspaceDOM(msData) {
     syncMultiWorkspaceVisibility();
     const txList = getMultiTxListSnapshot(msData);
@@ -4383,9 +5811,10 @@ function updateMultiTxWorkspaceDOM(msData) {
         if (fusion && fusion.dominant_mac && Number(fusion.energy_db || 0) >= 0.25) {
             const domIdx = txList.findIndex(t => t.mac && t.mac.toUpperCase() === fusion.dominant_mac.toUpperCase());
             const domItem = domIdx >= 0 ? txList[domIdx] : null;
-            const prefix = domIdx >= 0 ? `TX${domIdx + 1}` : '';
-            const dispName = fusion.dominant_name || (domItem ? resolveTxHostname(domItem, domIdx) : fusion.dominant_mac);
-            domEl.textContent = `${prefix ? prefix + ' · ' : ''}${dispName}`;
+            const alias = getDeviceAlias(fusion.dominant_mac);
+            const prefix = (!alias && domIdx >= 0) ? `TX${domIdx + 1} · ` : '';
+            const dispName = alias || fusion.dominant_name || (domItem ? resolveTxHostname(domItem, domIdx) : fusion.dominant_mac);
+            domEl.textContent = `${prefix}${dispName}`;
         } else {
             domEl.textContent = '—';
         }
@@ -4416,14 +5845,14 @@ function updateMultiTxWorkspaceDOM(msData) {
                 const useIdx = txIdx >= 0 ? txIdx : idx;
                 const col = TX_PALETTE[useIdx % TX_PALETTE.length];
                 const txItem = txList[useIdx];
-                const txName = txItem ? resolveTxHostname(txItem, useIdx) : '';
-                const label = txName ? `TX${useIdx + 1} (${escapeHtml(txName)})` : `TX${useIdx + 1}`;
-                return `<span style="color:${col}">${label}: ${Number(s.pct || 0).toFixed(0)}%</span>`;
+                const txName = txItem ? resolveTxHostname(txItem, useIdx) : `TX${useIdx + 1}`;
+                const tagPrefix = getDeviceAlias(txItem?.mac) ? '' : `TX${useIdx + 1} · `;
+                return `<span style="color:${col}">${tagPrefix}${escapeHtml(txName)}: ${Number(s.pct || 0).toFixed(0)}%</span>`;
             }).join('');
         }
     }
 
-    // 2. Render dynamic n TX panels in #multi-tx-grid (only rebuild DOM when MAC list changes)
+    // 2. Render compact comparison strip in #multi-tx-grid
     const grid = document.getElementById('multi-tx-grid');
     if (!grid) return;
 
@@ -4435,80 +5864,48 @@ function updateMultiTxWorkspaceDOM(msData) {
             const mk = (d.mac_key || d.mac || '').toLowerCase();
             const color = TX_PALETTE[idx % TX_PALETTE.length];
             const card = document.createElement('article');
-            card.className = 'panel multi-tx-card';
+            card.className = 'multi-tx-card-mini';
             card.dataset.macKey = mk;
             card.innerHTML = `
-                <div class="multi-tx-header">
-                    <div class="multi-tx-title-wrap">
-                        <div class="multi-tx-badge-row">
-                            <span class="multi-tx-index" style="background:${color}">TX ${idx + 1}</span>
-                            <span class="multi-tx-name">${escapeHtml(resolveTxHostname(d, idx))}</span>
-                        </div>
-                        <span class="multi-tx-mac">${escapeHtml(d.mac || '')}${d.ip ? ` · ${escapeHtml(d.ip)}` : ''}</span>
+                <div class="multi-tx-mini-top">
+                    <div class="multi-tx-mini-title">
+                        <span class="multi-tx-index" data-role="tag" style="background:${color}">TX${idx + 1}</span>
+                        <strong data-role="name">${escapeHtml(resolveTxHostname(d, idx))}</strong>
                     </div>
-                    <div class="multi-tx-meta-right">
-                        <span class="multi-tx-fps" data-role="fps">0.0 FPS</span>
-                        <span class="motion-chip" data-role="presence">CHỜ DỮ LIỆU</span>
-                        <button type="button" class="multi-tx-focus-btn" data-role="focus-btn">Focus</button>
+                    <div class="radar-node-label-actions">
+                        <button type="button" class="radar-node-rename-btn" data-role="rename" title="Đặt tên thiết bị">✎</button>
+                        <button type="button" class="radar-node-remove-btn" data-role="remove" title="Xóa khỏi hàng">×</button>
                     </div>
                 </div>
-                <div class="multi-tx-stats-grid">
-                    <div class="multi-tx-stat">
-                        <span>DOPPLER · f₉₀</span>
-                        <strong data-role="doppler">0.0 dB</strong>
-                        <small data-role="vel">f₉₀: 0.0 Hz · 0.00 m/s</small>
-                    </div>
-                    <div class="multi-tx-stat">
-                        <span>CHUYỂN ĐỘNG / VẪY</span>
-                        <strong data-role="motion">0.000</strong>
-                        <small data-role="wave">Wave: 0%</small>
-                    </div>
-                    <div class="multi-tx-stat">
-                        <span>KHOẢNG CÁCH</span>
-                        <strong data-role="dist">— m</strong>
-                        <small data-role="zone">—</small>
-                    </div>
-                    <div class="multi-tx-stat">
-                        <span>ỔN ĐỊNH · RSSI · PROBE</span>
-                        <strong data-role="stab">— /100</strong>
-                        <small data-role="probe">RSSI: — · Reply: 0</small>
-                    </div>
-                </div>
-                <div class="multi-chart-wrap">
-                    <canvas class="multi-tx-canvas" data-mac-key="${escapeHtml(mk)}" aria-label="Biểu đồ TX ${idx + 1}"></canvas>
-                </div>
+                <div class="multi-tx-mini-stat" data-role="stat">0.0 dB · TĨNH</div>
+                <div class="multi-tx-mini-bar"><div data-role="bar" style="width:4%;background:${color}"></div></div>
             `;
-            const focusBtn = card.querySelector('[data-role="focus-btn"]');
             card._refs = {
-                nameEl: card.querySelector('.multi-tx-name'),
-                macEl: card.querySelector('.multi-tx-mac'),
-                focusBtn,
-                fpsEl: card.querySelector('[data-role="fps"]'),
-                presChip: card.querySelector('[data-role="presence"]'),
-                dopEl: card.querySelector('[data-role="doppler"]'),
-                velEl: card.querySelector('[data-role="vel"]'),
-                moEl: card.querySelector('[data-role="motion"]'),
-                wEl: card.querySelector('[data-role="wave"]'),
-                distEl: card.querySelector('[data-role="dist"]'),
-                zoneEl: card.querySelector('[data-role="zone"]'),
-                stabEl: card.querySelector('[data-role="stab"]'),
-                prbEl: card.querySelector('[data-role="probe"]')
+                tagEl: card.querySelector('[data-role="tag"]'),
+                nameEl: card.querySelector('[data-role="name"]'),
+                statEl: card.querySelector('[data-role="stat"]'),
+                barEl: card.querySelector('[data-role="bar"]'),
+                renBtn: card.querySelector('[data-role="rename"]'),
+                rmBtn: card.querySelector('[data-role="remove"]')
             };
-            if (focusBtn) {
-                focusBtn.addEventListener('click', () => {
-                    focusedMultiMac = d.mac || '';
-                    cfrState.targetMac = focusedMultiMac;
-                    cfrState.targetIp = d.ip || '';
-                    connectStream(true);
-                    pollDopplerHeatmap();
-                    updateMultiTxWorkspaceDOM(multiSummaryData);
+            card.addEventListener('click', () => focusDeviceByMac(d.mac, true));
+            if (card._refs.renBtn) {
+                card._refs.renBtn.addEventListener('click', ev => {
+                    ev.stopPropagation();
+                    focusDeviceByMac(d.mac, true);
+                    openDeviceRenameForm(d.mac);
+                });
+            }
+            if (card._refs.rmBtn) {
+                card._refs.rmBtn.addEventListener('click', ev => {
+                    ev.stopPropagation();
+                    removeTargetDeviceByMac(d.mac);
                 });
             }
             grid.appendChild(card);
         });
     }
 
-    // Update live text stats on each TX panel using cached refs
     const focusLower = (focusedMultiMac || '').toLowerCase();
     txList.forEach((d, idx) => {
         const mk = (d.mac_key || d.mac || '').toLowerCase();
@@ -4516,265 +5913,27 @@ function updateMultiTxWorkspaceDOM(msData) {
         if (!card) return;
         const r = card._refs || {};
         const isFocused = (mk === focusLower) || (!focusLower && idx === 0);
+        const isMoving = d.presence_status === 'human_moving' || d.wave_detected;
+        const dbVal = Number(d.doppler_energy_db || 0);
+        const color = isMoving ? '#ef4444' : TX_PALETTE[idx % TX_PALETTE.length];
+
         card.classList.toggle('focused-tx', isFocused);
+        card.classList.toggle('is-moving', isMoving);
+        if (r.tagEl) {
+            r.tagEl.textContent = getDeviceShortTag(d.mac, `TX${idx + 1}`);
+            r.tagEl.style.background = isMoving ? '#ef4444' : TX_PALETTE[idx % TX_PALETTE.length];
+        }
         if (r.nameEl) r.nameEl.textContent = resolveTxHostname(d, idx);
-        if (r.macEl) r.macEl.textContent = `${d.mac || ''}${d.ip ? ` · ${d.ip}` : ''}`;
-        if (r.focusBtn) {
-            r.focusBtn.classList.toggle('active', isFocused);
-            r.focusBtn.textContent = isFocused ? 'Đang Focus' : 'Focus';
-        }
-        if (r.fpsEl) {
-            r.fpsEl.textContent = `${Number(d.fps || 0).toFixed(1)} FPS`;
-            r.fpsEl.classList.toggle('live', Boolean(d.live && Number(d.fps) > 0));
-        }
-        if (r.presChip) {
-            const p = formatMultiPresenceBadge(d);
-            r.presChip.textContent = p.text;
-            r.presChip.className = p.cls;
-        }
-        if (r.dopEl) r.dopEl.textContent = `${Number(d.doppler_energy_db || 0).toFixed(1)} dB`;
-        if (r.velEl) r.velEl.textContent = `f₉₀: ${Number(d.doppler_hz || 0).toFixed(1)} Hz · ${Number(d.doppler_velocity_mps || 0).toFixed(2)} m/s`;
-        if (r.moEl) r.moEl.textContent = Number(d.motion_score || 0).toFixed(3);
-        if (r.wEl) r.wEl.textContent = d.wave_detected ? `VẪY (${Math.round((Number(d.wave_confidence) || 0) * 100)}%)` : `Wave: ${Math.round((Number(d.wave_confidence) || 0) * 100)}%`;
-        if (r.distEl) r.distEl.textContent = d.has_data && Number(d.estimated_distance_m) > 0 ? `${Number(d.estimated_distance_m).toFixed(2)} m` : '— m';
-        if (r.zoneEl) {
-            const zm = getDistanceZoneMeta(d.distance_zone || 'unknown');
-            r.zoneEl.textContent = d.has_data ? zm.label : '—';
-        }
-        if (r.stabEl) r.stabEl.textContent = d.has_data ? `${Math.round(Number(d.link_stability_score || 0))}/100` : '— /100';
-        if (r.prbEl) {
-            const rssiTxt = d.rssi_comb_db ? `${d.rssi_comb_db} dBm` : '—';
-            const rttTxt = Number(d.probe_rtt_ms) > 0 ? ` (${Number(d.probe_rtt_ms).toFixed(1)}ms)` : '';
-            r.prbEl.textContent = `RSSI: ${rssiTxt} · Reply: ${d.probe_replies || 0}/${d.probe_sent || 0}${rttTxt}`;
+        if (r.statEl) r.statEl.textContent = `${dbVal.toFixed(1)} dB · ${isMoving ? 'ĐỘNG' : (d.motion_calibrated ? 'TĨNH' : 'HIỆU CHUẨN')}`;
+        if (r.barEl) {
+            r.barEl.style.width = `${Math.max(4, Math.min(100, (dbVal / 30.0) * 100)).toFixed(1)}%`;
+            r.barEl.style.background = color;
         }
     });
-}
-
-function ensureMultiCanvasSized(cv) {
-    if (!cv) return { width: 300, height: 180 };
-    const bounds = cv.getBoundingClientRect();
-    const ratio = Math.max(1, window.devicePixelRatio || 1);
-    const width = Math.max(260, Math.floor((bounds.width || 400) * ratio));
-    const height = Math.max(150, Math.floor((bounds.height || 200) * ratio));
-    if (cv.width !== width || cv.height !== height) {
-        cv.width = width;
-        cv.height = height;
-    }
-    return { width, height };
-}
-
-function buildFusedDopplerSnapshot(txList) {
-    const readyMons = [];
-    txList.forEach(d => {
-        const mk = (d.mac_key || d.mac || '').toLowerCase();
-        const mon = multiDopplerMap[mk];
-        if (mon && mon.ready && Array.isArray(mon.doppler_t) && mon.doppler_t.length && Array.isArray(mon.doppler_db) && Array.isArray(mon.freqs_hz)) {
-            readyMons.push(mon);
-        }
-    });
-    if (readyMons.length === 0) {
-        return { ready: false, end_t: 10, doppler_t: [], doppler_db: [], freqs_hz: [], doppler_f90: [], doppler_f90_raw: [], energy_db: [] };
-    }
-    if (readyMons.length === 1) return readyMons[0];
-
-    // Chọn snapshot có end_t mới nhất làm lưới thời gian chuẩn, lấy max từng ô (t, f).
-    // Nếu 1 TX bị trễ end_t > 0.35s so với base, tự căn theo tuổi tương đối (end_t - t) để không mất mép phải!
-    readyMons.sort((a, b) => (b.end_t || 0) - (a.end_t || 0));
-    const base = readyMons[0];
-    const baseEnd = Number(base.end_t) || 0;
-    const times = base.doppler_t;
-    const freqs = base.freqs_hz;
-    const fusedCols = new Array(times.length);
-    const fusedF90 = new Array(times.length);
-    const fusedF90Raw = new Array(times.length);
-    const fusedEnergy = new Array(times.length);
-
-    for (let j = 0; j < times.length; ++j) {
-        const tj = times[j];
-        const tjAge = baseEnd - tj;
-        const row = new Array(freqs.length).fill(0);
-        let bestSum = -1e9;
-        let bestF90 = 0;
-        let bestF90Raw = 0;
-        let bestE = 0;
-        for (let m = 0; m < readyMons.length; ++m) {
-            const mon = readyMons[m];
-            const mt = mon.doppler_t;
-            const monEnd = Number(mon.end_t) || baseEnd;
-            const useRelative = Math.abs(monEnd - baseEnd) > 0.35;
-            // Tìm cột gần tj (hoặc cùng tuổi tjAge) nhất trong giới hạn 0.18s
-            let bestIdx = -1;
-            let bestDt = 0.18;
-            for (let k = mt.length - 1; k >= 0; --k) {
-                const dt = useRelative
-                    ? Math.abs((monEnd - mt[k]) - tjAge)
-                    : Math.abs(mt[k] - tj);
-                if (dt < bestDt) {
-                    bestDt = dt;
-                    bestIdx = k;
-                }
-            }
-            if (bestIdx >= 0 && Array.isArray(mon.doppler_db[bestIdx])) {
-                const srcCol = mon.doppler_db[bestIdx];
-                let colMax = -1e9;
-                const fiLim = Math.min(freqs.length, srcCol.length);
-                for (let fi = 0; fi < fiLim; ++fi) {
-                    const v = Number(srcCol[fi] ?? 0);
-                    if (v > row[fi]) row[fi] = v;
-                    if (v > colMax) colMax = v;
-                }
-                const ev = (Array.isArray(mon.energy_db) && mon.energy_db[bestIdx]) ? Number(mon.energy_db[bestIdx][1] || 0) : 0;
-                if (ev > bestE) bestE = ev;
-                if (colMax > bestSum && Array.isArray(mon.doppler_f90) && mon.doppler_f90[bestIdx]) {
-                    bestSum = colMax;
-                    bestF90 = Number(mon.doppler_f90[bestIdx][1] || 0);
-                    bestF90Raw = (Array.isArray(mon.doppler_f90_raw) && mon.doppler_f90_raw[bestIdx])
-                        ? Number(mon.doppler_f90_raw[bestIdx][1] || 0)
-                        : bestF90;
-                }
-            }
-        }
-        fusedCols[j] = row;
-        fusedF90[j] = [tj, bestF90];
-        fusedF90Raw[j] = [tj, bestF90Raw];
-        fusedEnergy[j] = [tj, bestE];
-    }
-
-    const fusedCap = Math.min(...readyMons.map(m => (Number(m.max_frequency_hz) > 0 ? Number(m.max_frequency_hz) : 45)));
-    return {
-        ready: true,
-        end_t: base.end_t,
-        max_frequency_hz: Number.isFinite(fusedCap) ? fusedCap : 45,
-        quiet_floor_db: Number(base.quiet_floor_db ?? -38),
-        window_packets: Number(base.window_packets ?? 0),
-        rejected_windows: readyMons.reduce((acc, m) => acc + Number(m.rejected_windows || 0), 0),
-        freqs_hz: freqs,
-        doppler_t: times,
-        doppler_db: fusedCols,
-        doppler_f90: fusedF90,
-        doppler_f90_raw: fusedF90Raw,
-        energy_db: fusedEnergy
-    };
 }
 
 function drawMultiTxCanvases() {
-    const ws = document.getElementById('multi-tx-workspace');
-    if (!ws || ws.hidden) return;
-    const txList = getMultiTxListSnapshot(multiSummaryData);
-    const fusionCanvas = document.getElementById('fusion-signal-chart');
-    const fusionEmpty = document.getElementById('fusion-chart-empty');
-    const fusionLegend = document.getElementById('fusion-chart-legend');
-
-    // Chuẩn bị dãy giá trị Đường Doppler dB và tìm sharedPeakDb chung để giữ CÙNG THANG ĐO
-    let sharedPeakDb = 15.0;
-    const txSeries = txList.map(d => {
-        const mk = (d.mac_key || d.mac || '').toLowerCase();
-        const mon = multiDopplerMap[mk];
-        let vals = [];
-        if (mon && mon.ready && Array.isArray(mon.energy_db) && mon.energy_db.length >= 2) {
-            vals = mon.energy_db.map(pt => Number(pt[1]) || 0);
-        } else if (Array.isArray(multiMotionHistory[mk]) && multiMotionHistory[mk].length > 0) {
-            vals = multiMotionHistory[mk].map(pt => (Number(pt.db) > 0 ? Number(pt.db) : (Number(pt.score) || 0) * 25.0));
-        }
-        for (let i = 0; i < vals.length; ++i) {
-            if (vals[i] > sharedPeakDb) sharedPeakDb = vals[i];
-        }
-        return { d, mk, mon, vals };
-    });
-    const sharedBounds = { min: 0, max: Math.ceil(sharedPeakDb * 1.1) };
-
-    // 1. Vẽ Màn hình Tổng hợp (#fusion-signal-chart)
-    if (fusionCanvas) {
-        const { width, height } = ensureMultiCanvasSized(fusionCanvas);
-        const fCtx = fusionCanvas.getContext('2d');
-        fCtx.clearRect(0, 0, width, height);
-
-        const anyData = txList.some(d => d.has_data) || Object.keys(multiDopplerMap).length > 0;
-        if (fusionEmpty) fusionEmpty.hidden = anyData;
-
-        if (overviewChartMode === 'heatmap') {
-            const fusedMon = buildFusedDopplerSnapshot(txList);
-            const avgCal = txList.length > 0 ? Math.max(...txList.map(d => Number(d.motion_calibration_frames || 0))) : 0;
-            drawDopplerHeatmapOn(fCtx, fusedMon, width, height, avgCal);
-            if (fusionLegend) {
-                fusionLegend.replaceChildren();
-                const items = [{ name: 'Fusion STFT (max TX₁..TXₙ · 0..+30 dB)', color: '#f8fafc' }];
-                txList.forEach((d, idx) => {
-                    items.push({
-                        name: `TX${idx + 1} (${d.hostname || d.mac}): ${Number(d.doppler_energy_db || 0).toFixed(1)} dB`,
-                        color: TX_PALETTE[idx % TX_PALETTE.length]
-                    });
-                });
-                items.forEach(item => {
-                    const entry = document.createElement('span');
-                    entry.className = 'legend-item';
-                    entry.innerHTML = `<span class="legend-swatch" style="background:${item.color}"></span><span>${escapeHtml(item.name)}</span>`;
-                    fusionLegend.append(entry);
-                });
-            }
-        } else {
-            // Vẽ chồng tất cả đường TX trên cùng 1 hệ trục + đường Fusion Max
-            const nonEmpty = txSeries.filter(s => s.vals.length > 0);
-            if (nonEmpty.length > 0) {
-                const maxLen = Math.max(...nonEmpty.map(s => s.vals.length));
-                const fusionVals = new Array(maxLen).fill(0);
-                nonEmpty.forEach((s, idx) => {
-                    const padOffset = maxLen - s.vals.length;
-                    for (let i = 0; i < s.vals.length; ++i) {
-                        if (s.vals[i] > fusionVals[i + padOffset]) fusionVals[i + padOffset] = s.vals[i];
-                    }
-                    const color = TX_PALETTE[txList.indexOf(s.d) % TX_PALETTE.length];
-                    drawLineChartOn(fCtx, s.vals, color, width, height, 'Doppler (dB)', idx > 0, [], sharedBounds, false);
-                });
-                drawLineChartOn(fCtx, fusionVals, 'rgba(248, 250, 252, 0.92)', width, height, 'Fusion', true, [], sharedBounds, true);
-            }
-            if (fusionLegend) {
-                fusionLegend.replaceChildren();
-                const items = [{ name: 'Fusion Max (đường nét đứt)', color: '#f8fafc' }];
-                txList.forEach((d, idx) => {
-                    items.push({
-                        name: `TX${idx + 1} (${d.hostname || d.mac}): ${Number(d.doppler_energy_db || 0).toFixed(1)} dB`,
-                        color: TX_PALETTE[idx % TX_PALETTE.length]
-                    });
-                });
-                items.forEach(item => {
-                    const entry = document.createElement('span');
-                    entry.className = 'legend-item';
-                    entry.innerHTML = `<span class="legend-swatch" style="background:${item.color}"></span><span>${escapeHtml(item.name)}</span>`;
-                    fusionLegend.append(entry);
-                });
-            }
-        }
-    }
-
-    // 2. Vẽ từng Màn hình TX1, TX2, ..., Txn với CÙNG THANG ĐO
-    const grid = document.getElementById('multi-tx-grid');
-    if (!grid) return;
-    txSeries.forEach((item, idx) => {
-        const card = grid.children[idx];
-        const cv = card ? card.querySelector('canvas.multi-tx-canvas') : null;
-        if (!cv) return;
-        const { width, height } = ensureMultiCanvasSized(cv);
-        const txCtx = cv.getContext('2d');
-        txCtx.clearRect(0, 0, width, height);
-
-        if (overviewChartMode === 'heatmap') {
-            const mon = item.mon || { ready: false, end_t: 10, doppler_t: [], doppler_db: [], freqs_hz: [] };
-            drawDopplerHeatmapOn(txCtx, mon, width, height, item.d.motion_calibration_frames || 0);
-        } else {
-            const color = TX_PALETTE[idx % TX_PALETTE.length];
-            if (item.vals.length > 0) {
-                drawLineChartOn(txCtx, item.vals, color, width, height, 'Doppler (dB)', false, [], sharedBounds, false);
-            } else {
-                const ratio = Math.max(1, window.devicePixelRatio || 1);
-                txCtx.fillStyle = 'rgba(159, 179, 197, 0.78)';
-                txCtx.font = `${12 * ratio}px "DM Mono", monospace`;
-                txCtx.textAlign = 'center';
-                txCtx.textBaseline = 'middle';
-                txCtx.fillText(`Đang chờ dữ liệu TX ${idx + 1}...`, width / 2, height / 2);
-            }
-        }
-    });
+    drawCurrent();
 }
 
 async function pollDopplerHeatmap() {
@@ -4798,15 +5957,26 @@ async function pollDopplerHeatmap() {
 
         let mon = payload;
         if (isMulti && payload && payload.devices && typeof payload.devices === 'object') {
-            multiDopplerMap = payload.devices;
-            const keys = Object.keys(multiDopplerMap);
+            const normalizedMap = {};
+            Object.entries(payload.devices).forEach(([k, v]) => {
+                if (k) normalizedMap[String(k).toLowerCase()] = v;
+            });
+            multiDopplerMap = normalizedMap;
             const focusKey = (focusedMultiMac || '').toLowerCase();
-            mon = (focusKey && multiDopplerMap[focusKey]) ? multiDopplerMap[focusKey] : (keys.length ? multiDopplerMap[keys[0]] : null);
+            if (focusKey) {
+                mon = multiDopplerMap[focusKey] || null;
+            } else {
+                const keys = Object.keys(multiDopplerMap);
+                mon = keys.length ? multiDopplerMap[keys[0]] : null;
+            }
         }
         if (mon) {
             latestDopplerSnapshot = mon;
-            if (!isMulti) updateDopplerKpiUI(mon);
+            if (!(cfrState.running && inspectedPreviewMac)) {
+                updateDopplerKpiUI(mon);
+            }
         }
+        if (cfrState.running && inspectedPreviewMac) return;
         const endT = Number(mon?.end_t ?? -1);
         const ready = Boolean(mon?.ready);
         const multiSig = isMulti ? (payload?.sig || Object.keys(multiDopplerMap).map(k => `${k}:${multiDopplerMap[k]?.end_t ?? ''}`).join('|')) : '';
@@ -4826,47 +5996,115 @@ async function pollDopplerHeatmap() {
     }
 }
 
-function initChartModeTabs() {
-    const btnMotion = document.getElementById('chart-mode-motion');
-    const btnHeatmap = document.getElementById('chart-mode-heatmap');
-    const kpiBar = document.getElementById('doppler-kpi-bar');
-    if (!btnMotion) return;
-
-    function setChartMode(mode) {
-        if (mode === 'heatmap') overviewChartMode = 'heatmap';
-        else overviewChartMode = 'motion';
-
-        btnMotion.classList.toggle('active', overviewChartMode === 'motion');
-        if (btnHeatmap) btnHeatmap.classList.toggle('active', overviewChartMode === 'heatmap');
-        document.querySelectorAll('.multi-chart-mode-btn').forEach(b => {
-            b.classList.toggle('active', b.dataset.mode === overviewChartMode);
-        });
-        if (kpiBar) kpiBar.hidden = (overviewChartMode !== 'heatmap');
-
-        updateOverviewChartHeader();
-
-        if (overviewChartMode === 'heatmap' || overviewChartMode === 'motion') {
-            lastDopplerSig = '';
-            pollDopplerHeatmap();
-            if (!dopplerPollTimer) {
-                dopplerPollTimer = setInterval(pollDopplerHeatmap, 300);
-            }
-        } else if (dopplerPollTimer) {
-            clearInterval(dopplerPollTimer);
-            dopplerPollTimer = null;
+function initRadarAndInspectorControls() {
+    renderRadarTopology();
+    const closeBtn = document.getElementById('inspector-close-btn');
+    if (closeBtn && !closeBtn.dataset.bound) {
+        closeBtn.dataset.bound = '1';
+        closeBtn.addEventListener('click', closeInspectorPanel);
+    }
+    const stageEl = document.getElementById('radar-stage');
+    if (stageEl && !stageEl.dataset.resizeBound) {
+        stageEl.dataset.resizeBound = '1';
+        if (typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(() => renderRadarTopology());
+            ro.observe(stageEl);
         }
-        scheduleRender();
+        window.addEventListener('resize', () => renderRadarTopology());
+        document.addEventListener('keydown', ev => {
+            if (ev.key === 'Escape' && inspectorOpen) {
+                const rf = document.getElementById('inspector-rename-form');
+                if (rf && !rf.hidden) return;
+                closeInspectorPanel();
+            }
+        });
     }
 
-    btnMotion.onclick = () => setChartMode('motion');
-    if (btnHeatmap) btnHeatmap.onclick = () => setChartMode('heatmap');
-    document.querySelectorAll('.multi-chart-mode-btn').forEach(b => {
-        b.onclick = () => setChartMode(b.dataset.mode || 'heatmap');
-    });
+    const drawerBtn = document.getElementById('cfr-drawer-toggle-btn');
+    const drawerEl = document.getElementById('cfr-advanced-drawer');
+    if (drawerBtn && drawerEl && !drawerBtn.dataset.bound) {
+        drawerBtn.dataset.bound = '1';
+        drawerBtn.addEventListener('click', () => {
+            const nextHidden = !drawerEl.hidden;
+            drawerEl.hidden = nextHidden;
+            drawerBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
+            drawerBtn.querySelector('span').textContent = nextHidden
+                ? '⚙ Chi tiết & Danh sách ▾'
+                : '⚙ Chi tiết & Danh sách ▴';
+        });
+    }
 
+    const autoBtn = document.getElementById('radar-autofocus-btn');
+    if (autoBtn && !autoBtn.dataset.bound) {
+        autoBtn.dataset.bound = '1';
+        autoBtn.addEventListener('click', () => {
+            setRadarAutoFocus(!radarAutoFocusEnabled);
+            if (radarAutoFocusEnabled && multiSummaryData) {
+                maybeAutoFocusMovingTx(multiSummaryData);
+                updateInspectorHeaderUI();
+                renderRadarTopology();
+            }
+        });
+    }
+
+    const renameForm = document.getElementById('inspector-rename-form');
+    const renameInput = document.getElementById('inspector-rename-input');
+    const saveBtn = document.getElementById('inspector-rename-save');
+    const resetBtn = document.getElementById('inspector-rename-reset');
+    const cancelBtn = document.getElementById('inspector-rename-cancel');
+    const applyRename = (val) => {
+        const targetMac = activeRenameMac || getInspectedDeviceInfo().mac;
+        if (targetMac) {
+            setDeviceAlias(targetMac, val);
+        }
+        if (renameForm) renameForm.hidden = true;
+        activeRenameMac = '';
+        renderRadarTopology();
+        updateInspectorHeaderUI();
+        updateMultiTxWorkspaceDOM(multiSummaryData);
+        renderProberUI(currentProberConfig, true);
+        renderCfrUI();
+        scheduleRender();
+    };
+    if (saveBtn && !saveBtn.dataset.bound) {
+        saveBtn.dataset.bound = '1';
+        saveBtn.addEventListener('click', () => applyRename(renameInput ? renameInput.value : ''));
+        if (resetBtn) resetBtn.addEventListener('click', () => applyRename(''));
+        if (cancelBtn) cancelBtn.addEventListener('click', () => {
+            if (renameForm) renameForm.hidden = true;
+            activeRenameMac = '';
+        });
+        if (renameInput) {
+            renameInput.addEventListener('keydown', ev => {
+                if (ev.key === 'Enter') {
+                    ev.preventDefault();
+                    applyRename(renameInput.value);
+                } else if (ev.key === 'Escape') {
+                    if (renameForm) renameForm.hidden = true;
+                    activeRenameMac = '';
+                }
+            });
+        }
+    }
+}
+
+function initChartModeTabs() {
+    overviewChartMode = 'heatmap';
+    const chartPanel = document.getElementById('chart-panel');
+    if (chartPanel) {
+        chartPanel.hidden = false;
+        chartPanel.style.display = '';
+    }
+    updateOverviewChartHeader();
     if (!chartTabsInitialized) {
         chartTabsInitialized = true;
-        setChartMode(overviewChartMode);
+        lastDopplerSig = '';
+        pollDopplerHeatmap();
+        if (!dopplerPollTimer) {
+            dopplerPollTimer = setInterval(pollDopplerHeatmap, 300);
+        }
+        resizeCanvas();
+        scheduleRender();
     }
 }
 
@@ -4874,9 +6112,15 @@ window.addEventListener('DOMContentLoaded', () => {
     initSidebarQr();
     initSidebarQrTabs();
     initChartModeTabs();
+    initRadarAndInspectorControls();
+    renderRadarTopology();
+    updateInspectorHeaderUI();
 });
 setTimeout(() => {
     initSidebarQr();
     initSidebarQrTabs();
     initChartModeTabs();
+    initRadarAndInspectorControls();
+    renderRadarTopology();
+    updateInspectorHeaderUI();
 }, 600);

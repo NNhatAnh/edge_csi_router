@@ -305,6 +305,7 @@ void extractCfrTargetsFromJson(const std::string &body,
         t.bandwidth = -1;
         extractJsonString(obj, "mac", t.mac);
         extractJsonString(obj, "ip", t.ip);
+        extractJsonString(obj, "iface", t.iface);
         extractJsonInt(obj, "bandwidth", t.bandwidth);
         if (!t.mac.empty()) {
             out.push_back(std::move(t));
@@ -349,12 +350,27 @@ void appendCfrStatusJson(std::ostringstream &ss,
         const auto &t = status.targets[i];
         ss << "{\"mac\":\"" << escapeJsonString(t.mac) << "\""
            << ",\"ip\":\"" << escapeJsonString(t.ip) << "\""
+           << ",\"iface\":\"" << escapeJsonString(t.iface) << "\""
+           << ",\"band\":\"" << escapeJsonString(t.band) << "\""
            << ",\"bandwidth\":" << t.bandwidth
            << ",\"requested_bandwidth\":" << t.requested_bandwidth
            << ",\"bandwidth_fallback\":" << (t.bandwidth_fallback ? "true" : "false")
            << ",\"cfr_enabled\":" << (t.cfr_enabled ? "true" : "false")
            << ",\"connected\":" << (t.connected ? "true" : "false")
            << ",\"error\":\"" << escapeJsonString(t.error) << "\"}";
+    }
+    ss << "]"
+       << ",\"radios\":[";
+    for (size_t i = 0; i < status.radios.size(); ++i) {
+        if (i > 0) ss << ",";
+        const auto &r = status.radios[i];
+        ss << "{\"iface\":\"" << escapeJsonString(r.iface) << "\""
+           << ",\"phy\":\"" << escapeJsonString(r.phy) << "\""
+           << ",\"hw\":\"" << escapeJsonString(r.hw) << "\""
+           << ",\"mac_dev\":\"" << escapeJsonString(r.mac_dev) << "\""
+           << ",\"band\":\"" << escapeJsonString(r.band) << "\""
+           << ",\"center_freq_mhz\":" << r.center_freq_mhz
+           << ",\"target_count\":" << r.target_macs.size() << "}";
     }
     ss << "]"
        << ",\"iface\":\"" << status.iface << "\""
@@ -537,7 +553,7 @@ std::shared_ptr<WebServer::DeviceContext> WebServer::getOrCreateDeviceContext(
             ctx = it->second;
             std::lock_guard<std::mutex> slock(ctx->state_mutex);
             if (!ip.empty() && ctx->ip.empty()) ctx->ip = ip;
-            if (!iface.empty() && ctx->iface.empty()) ctx->iface = iface;
+            if (!iface.empty()) ctx->iface = iface;
             if (!hostname.empty()) ctx->hostname = hostname;
         } else {
             ctx = std::make_shared<DeviceContext>();
@@ -1734,27 +1750,25 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         std::string mac;
         std::string iface;
         std::string ip;
-        std::string profile = "demo";
+        const std::string profile = "demo";
         extractJsonString(body, "mac", mac);
         extractJsonString(body, "iface", iface);
         extractJsonString(body, "ip", ip);
-        extractJsonString(body, "profile", profile);
-        const bool is_dataset = (profile == "dataset");
 
         if (req_targets.size() > 1) {
             capture_mode = "multi";
         }
         const bool is_multi_mode = (capture_mode == "multi");
 
-        int period = is_dataset ? 0 : (is_multi_mode ? 20 : 0);
-        int bandwidth = is_dataset ? 2 : 0;
+        int period = is_multi_mode ? 20 : 0;
+        int bandwidth = 0;
         int method_id = 0;
-        int probe_interval_ms = is_dataset ? 3 : (is_multi_mode ? 20 : 3);
-        std::string probe_protocol = is_dataset ? "icmp" : "icmp";
+        int probe_interval_ms = is_multi_mode ? 20 : 3;
+        std::string probe_protocol = "mixed";
         bool auto_probe = true;
-        bool record_raw = is_dataset;
-        bool strict_80mhz = is_dataset;
-        bool filter_mac = is_dataset || is_multi_mode;
+        bool record_raw = false;
+        bool strict_80mhz = false;
+        bool filter_mac = is_multi_mode;
         int lease_sec = 0;
 
         bool has_bandwidth_param = extractJsonInt(body, "bandwidth", bandwidth);
@@ -1765,8 +1779,7 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             extractJsonInt(body, "method_id", method_id);
         }
         extractJsonBool(body, "auto_probe", auto_probe);
-        extractJsonBool(body, "record_raw", record_raw);
-        extractJsonBool(body, "strict_80mhz", strict_80mhz);
+        // Chế độ thu duy nhất là "demo": tắt ghi file raw.bin/SHA-256 và không khóa strict 80 MHz
         bool has_filter_mac_param = extractJsonBool(body, "filter_mac", filter_mac);
         extractJsonInt(body, "lease_sec", lease_sec);
 
@@ -1774,25 +1787,28 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             if (!has_period_param) period = 0;
             if (!has_protocol_param) probe_protocol = "icmp";
             if (!has_filter_mac_param) filter_mac = true;
-        } else if (!is_dataset && !has_protocol_param) {
+        } else if (!has_protocol_param) {
             probe_protocol = "mixed";
         }
 
         if (is_multi_mode) {
             if (req_targets.empty() && !mac.empty() && mac != "auto") {
-                req_targets.push_back({mac, ip, bandwidth});
+                req_targets.push_back({mac, ip, bandwidth, iface});
             }
             if (req_targets.empty()) {
                 sendAll(client_fd,
                         httpResponse("400 Bad Request", "application/json; charset=utf-8",
-                                     "{\"error\":\"Chế độ đa thiết bị cần chọn 1–2 thiết bị cùng băng tần (2.4 GHz hoặc 5 GHz).\"}"));
+                                     "{\"error\":\"Chế độ đa thiết bị cần chọn 1–" +
+                                     std::to_string(CFRController::kMaxMultiTargets) +
+                                     " thiết bị trên 2.4 GHz và/hoặc 5 GHz.\"}"));
                 return;
             }
             if (req_targets.size() > CFRController::kMaxMultiTargets) {
                 sendAll(client_fd,
                         httpResponse("400 Bad Request", "application/json; charset=utf-8",
-                                     "{\"error\":\"Chế độ đa thiết bị hiện hỗ trợ tối đa " +
-                                     std::to_string(CFRController::kMaxMultiTargets) + " thiết bị cùng băng tần.\"}"));
+                                     "{\"error\":\"Chế độ đa thiết bị hỗ trợ tối đa " +
+                                     std::to_string(CFRController::kMaxMultiTargets) +
+                                     " thiết bị (tổng 2.4 GHz + 5 GHz).\"}"));
                 return;
             }
         }
@@ -1850,13 +1866,11 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
                                      "{\"error\":\"Chưa chọn thiết bị Wi-Fi để thu thập CSI. Vui lòng chọn thiết bị trên giao diện.\"}"));
                 return;
             }
-            req_targets.push_back({mac, ip, bandwidth});
+            req_targets.push_back({mac, ip, bandwidth, iface});
         }
 
-        // Bổ sung IP/hostname/bandwidth còn thiếu cho từng target & xác nhận cùng băng tần khi chạy multi
+        // Bổ sung IP/hostname/iface/bandwidth còn thiếu cho từng target (hỗ trợ đa băng tần 2.4 GHz + 5 GHz)
         std::vector<std::string> hostnames(req_targets.size());
-        std::string expected_multi_iface;
-        std::string expected_multi_band;
         for (size_t i = 0; i < req_targets.size(); ++i) {
             auto &t = req_targets[i];
             if (t.bandwidth < 0) t.bandwidth = bandwidth;
@@ -1868,32 +1882,17 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
                         t.ip = c.ip;
                     }
                     hostnames[i] = c.hostname;
-                    if (is_multi_mode) {
-                        if (expected_multi_iface.empty() && !c.iface.empty()) {
-                            expected_multi_iface = c.iface;
-                            expected_multi_band = c.band;
-                        } else if (!expected_multi_iface.empty() && !c.iface.empty() &&
-                                   c.iface != expected_multi_iface) {
-                            sendAll(client_fd,
-                                    httpResponse("400 Bad Request", "application/json; charset=utf-8",
-                                                 "{\"error\":\"Thiết bị " + t.mac + " đang ở " +
-                                                 (c.band.empty() ? c.iface : c.band) +
-                                                 ", khác băng tần với thiết bị đầu (" +
-                                                 (expected_multi_band.empty() ? expected_multi_iface : expected_multi_band) +
-                                                 "). Chế độ đa thiết bị yêu cầu các TX cùng băng tần.\"}"));
-                            return;
-                        }
-                        if (!c.iface.empty()) {
-                            iface = expected_multi_iface;
-                        }
-                    } else if (iface.empty() && !c.iface.empty()) {
-                        iface = c.iface;
+                    if (!c.iface.empty()) {
+                        t.iface = c.iface;
                     }
                     if (!has_bandwidth_param && c.max_bandwidth > 0) {
                         t.bandwidth = c.max_bandwidth;
                     }
                     break;
                 }
+            }
+            if (t.iface.empty() && !iface.empty()) {
+                t.iface = iface;
             }
             if (has_ap_cards && !matched_online) {
                 sendAll(client_fd,
@@ -1907,6 +1906,9 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
         }
         mac = req_targets.front().mac;
         ip = req_targets.front().ip;
+        if (!req_targets.front().iface.empty()) {
+            iface = req_targets.front().iface;
+        }
         bandwidth = req_targets.front().bandwidth;
 
         // Nếu chỉ cập nhật period trên cùng cấu hình single đang chạy
@@ -1941,7 +1943,8 @@ void WebServer::handleCfrApi(int client_fd, const std::string &method,
             capture_mode_ = is_multi_mode ? "multi" : "single";
         }
         for (size_t i = 0; i < req_targets.size(); ++i) {
-            getOrCreateDeviceContext(req_targets[i].mac, req_targets[i].ip, iface, hostnames[i]);
+            const std::string &target_iface = !req_targets[i].iface.empty() ? req_targets[i].iface : iface;
+            getOrCreateDeviceContext(req_targets[i].mac, req_targets[i].ip, target_iface, hostnames[i]);
         }
 
         // 1. Pre-warm: Đánh thức tất cả thiết bị mục tiêu bằng prober
@@ -2123,8 +2126,7 @@ void WebServer::handleCfrRawStream(int client_fd, const std::string &raw_target)
         std::string mac = getQueryParam(raw_target, "mac");
         std::string ip = getQueryParam(raw_target, "ip");
         std::string iface = getQueryParam(raw_target, "iface");
-        std::string profile = getQueryParam(raw_target, "profile");
-        if (profile.empty()) profile = "dataset";
+        const std::string profile = "demo";
         int probe_ms = 3;
         int period_ms = 0;
         int bw = 2;
@@ -2160,7 +2162,7 @@ void WebServer::handleCfrRawStream(int client_fd, const std::string &raw_target)
 
         if (prober_ && !ip.empty()) {
             prober_->resetStats();
-            prober_->setConfig(true, ip, probe_ms, mac, (profile == "dataset") ? "icmp" : "mixed");
+            prober_->setConfig(true, ip, probe_ms, mac, (probe_ms < 10) ? "icmp" : "mixed");
             prober_->triggerBurst(ip, mac, 10);
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
         }
@@ -2172,10 +2174,10 @@ void WebServer::handleCfrRawStream(int client_fd, const std::string &raw_target)
         cfg.period = period_ms;
         cfg.profile = profile;
         cfg.probe_interval_ms = probe_ms;
-        cfg.probe_protocol = (profile == "dataset") ? "icmp" : "mixed";
-        cfg.record_raw = (getQueryParam(raw_target, "record") == "1");
-        cfg.strict_80mhz = (profile == "dataset");
-        cfg.filter_mac = (profile == "dataset");
+        cfg.probe_protocol = (probe_ms < 10) ? "icmp" : "mixed";
+        cfg.record_raw = false;
+        cfg.strict_80mhz = false;
+        cfg.filter_mac = false;
         cfg.lease_sec = lease_sec;
         if (!cfr_controller_->startCapture(cfg)) {
             if (prober_) prober_->setEnabled(false);
@@ -2703,6 +2705,8 @@ std::string WebServer::buildMultiSummaryJson() const {
         std::string mac_upper;
         std::string mac_key;
         std::string ip;
+        std::string iface;
+        std::string band;
         std::string hostname;
         double fps = 0.0;
         uint64_t valid_frames = 0;
@@ -2752,6 +2756,18 @@ std::string WebServer::buildMultiSummaryJson() const {
             s.mac_upper = ctx->mac_upper;
             s.mac_key = ctx->mac_key;
             s.ip = ctx->ip;
+            s.iface = ctx->iface;
+            if (ctx->capture_frequency_mhz > 0.0f && ctx->capture_frequency_mhz < 3000.0f) {
+                s.band = "2.4GHz";
+            } else if (ctx->capture_frequency_mhz >= 5925.0f) {
+                s.band = "6GHz";
+            } else if (ctx->iface.find(".1-") != std::string::npos ||
+                       ctx->iface.find("2.4") != std::string::npos ||
+                       ctx->iface.find("2g") != std::string::npos) {
+                s.band = "2.4GHz";
+            } else {
+                s.band = "5GHz";
+            }
             s.hostname = ctx->hostname;
             s.valid_frames = ctx->valid_frames;
             s.has_data = ctx->has_frame;
@@ -2823,6 +2839,8 @@ std::string WebServer::buildMultiSummaryJson() const {
            << ",\"mac\":\"" << escapeJsonString(s.mac_upper) << "\""
            << ",\"mac_key\":\"" << escapeJsonString(s.mac_key) << "\""
            << ",\"ip\":\"" << escapeJsonString(s.ip) << "\""
+           << ",\"iface\":\"" << escapeJsonString(s.iface) << "\""
+           << ",\"band\":\"" << escapeJsonString(s.band) << "\""
            << ",\"hostname\":\"" << escapeJsonString(s.hostname) << "\""
            << ",\"live\":" << (s.live ? "true" : "false")
            << ",\"has_data\":" << (s.has_data ? "true" : "false")

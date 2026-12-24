@@ -155,7 +155,8 @@ class CSIParser {
 
     void setPolicy(const Policy &policy);
     Stats getStats() const { return stats_; }
-    bool feed(const uint8_t *data, size_t size, std::vector<CSIData> &frames);
+    bool feed(const uint8_t *data, size_t size, std::vector<CSIData> &frames,
+              std::vector<uint8_t> *raw_records_out = nullptr);
     void flush(std::vector<CSIData> &frames);
     void reset();
 

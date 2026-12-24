@@ -130,15 +130,55 @@ bool parseOptions(int argc, char **argv, Options &options) {
     return true;
 }
 
-void publishBytes(CSIParser &parser, WebServer &server, const uint8_t *bytes,
-                  size_t size) {
-    server.publishRawBytes(bytes, size);
+void accumulateParserStats(CSIParser::Stats &dst, const CSIParser::Stats &src) {
+    dst.frames_valid += src.frames_valid;
+    dst.frames_filtered_mac += src.frames_filtered_mac;
+    dst.frames_incomplete += src.frames_incomplete;
+    dst.tsf_duplicates += src.tsf_duplicates;
+    dst.tsf_resets += src.tsf_resets;
+    dst.tsf_out_of_order += src.tsf_out_of_order;
+    dst.frame_sync_drops += src.frame_sync_drops;
+    dst.frames_zero_rxmeta += src.frames_zero_rxmeta;
+    dst.frames_partial_bw += src.frames_partial_bw;
+    dst.frames_partial_bw_mask += src.frames_partial_bw_mask;
+    dst.frames_partial_bw_amp += src.frames_partial_bw_amp;
+    dst.frames_partial_bw_dup += src.frames_partial_bw_dup;
+    dst.frames_partial_bw_b23_rescued += src.frames_partial_bw_b23_rescued;
+    dst.frames_partial_bw_single_sb_rescued += src.frames_partial_bw_single_sb_rescued;
+    dst.frames_wmi_paired += src.frames_wmi_paired;
+    dst.frames_relabelled += src.frames_relabelled;
+    dst.frames_unpaired += src.frames_unpaired;
+}
+
+void publishBytes(CSIParser &parser, WebServer &server, CFRController *cfr_controller,
+                  bool dual_band_align, const uint8_t *bytes, size_t size,
+                  const std::vector<CSIParser> *all_parsers = nullptr) {
     std::vector<CSIData> frames;
-    if (!parser.feed(bytes, size, frames)) {
+    std::vector<uint8_t> aligned_records;
+    std::vector<uint8_t> *raw_out = dual_band_align ? &aligned_records : nullptr;
+
+    if (!dual_band_align) {
+        server.publishRawBytes(bytes, size);
+    }
+    if (!parser.feed(bytes, size, frames, raw_out)) {
         std::cerr << "[Relay] Invalid or oversized relay stream\n";
         return;
     }
-    server.updateParserStats(parser.getStats());
+    if (dual_band_align && !aligned_records.empty()) {
+        if (cfr_controller) {
+            cfr_controller->onRawBytesRead(aligned_records.data(), aligned_records.size());
+        }
+        server.publishRawBytes(aligned_records.data(), aligned_records.size());
+    }
+    if (all_parsers && !all_parsers->empty()) {
+        CSIParser::Stats total_stats{};
+        for (const auto &p : *all_parsers) {
+            accumulateParserStats(total_stats, p.getStats());
+        }
+        server.updateParserStats(total_stats);
+    } else {
+        server.updateParserStats(parser.getStats());
+    }
     for (const CSIData &frame : frames)
         server.publish(frame);
 }
@@ -189,13 +229,36 @@ bool replayFile(const std::string &path, WebServer &server) {
 
 void followDirectRelay(const Options &options, WebServer &server, CFRController &cfr_controller) {
     (void)options;
-    CSIParser parser;
+    // Tách riêng 1 CSIParser cho mỗi radio (5 GHz / 2.4 GHz) để cặp bản ghi WMI (02 7a 4e cf) không bị trộn chéo
+    std::vector<CSIParser> parsers(1);
     std::vector<uint8_t> buffer(32768);
     bool was_running = false;
     std::string active_session_id;
     auto last_status_check = std::chrono::steady_clock::time_point{};
 
-    std::cout << "[Relay] Direct kernel cfr_capture0 reader ready (0-byte frame gap)\n";
+    std::cout << "[Relay] Direct kernel cfr_capture0 reader ready (multi-radio isolated parsers)\n";
+
+    auto resetParsersForStatus = [&](const CFRCaptureStatus &cstat) {
+        const size_t n_radios = std::max<size_t>(1, cstat.radios.size());
+        parsers.assign(n_radios, CSIParser{});
+        for (size_t i = 0; i < n_radios; ++i) {
+            CSIParser::Policy pol;
+            pol.target_mac = cstat.target_mac;
+            if (i < cstat.radios.size() && !cstat.radios[i].target_macs.empty()) {
+                pol.target_macs = cstat.radios[i].target_macs;
+                pol.target_mac = pol.target_macs.front();
+            } else {
+                for (const auto &t : cstat.targets) {
+                    if (!t.mac.empty()) pol.target_macs.push_back(t.mac);
+                }
+            }
+            pol.require_target_mac = cstat.filter_mac;
+            pol.require_80mhz_3x212 = cstat.strict_80mhz;
+            pol.require_complete_meta = (cstat.profile == "dataset");
+            pol.deduplicate_tsf = (cstat.profile == "dataset" || cstat.probe_interval_ms < 10);
+            parsers[i].setPolicy(pol);
+        }
+    };
 
     while (!stop_requested) {
         if (!options.replay_file.empty()) {
@@ -209,7 +272,7 @@ void followDirectRelay(const Options &options, WebServer &server, CFRController 
             if (was_running) {
                 was_running = false;
                 active_session_id.clear();
-                parser.reset();
+                parsers.assign(1, CSIParser{});
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
             continue;
@@ -219,36 +282,42 @@ void followDirectRelay(const Options &options, WebServer &server, CFRController 
             last_status_check = now;
             const CFRCaptureStatus cstat = cfr_controller.getStatus();
             if (!cstat.running) continue;
-            if (!was_running || cstat.session_id != active_session_id) {
+            if (!was_running || cstat.session_id != active_session_id ||
+                parsers.size() != std::max<size_t>(1, cstat.radios.size())) {
                 was_running = true;
                 active_session_id = cstat.session_id;
-                parser.reset();
-                CSIParser::Policy pol;
-                pol.target_mac = cstat.target_mac;
-                for (const auto &t : cstat.targets) {
-                    if (!t.mac.empty()) pol.target_macs.push_back(t.mac);
-                }
-                pol.require_target_mac = cstat.filter_mac;
-                pol.require_80mhz_3x212 = cstat.strict_80mhz;
-                pol.require_complete_meta = (cstat.profile == "dataset");
-                pol.deduplicate_tsf = (cstat.profile == "dataset" || cstat.probe_interval_ms < 10);
-                parser.setPolicy(pol);
+                resetParsersForStatus(cstat);
             }
         }
 
-        const ssize_t n = cfr_controller.readRelay(buffer.data(), buffer.size(), 50);
-        if (n > 0) {
-            publishBytes(parser, server, buffer.data(), static_cast<size_t>(n));
-        } else if (n == 0) {
-            std::vector<CSIData> flushed;
-            parser.flush(flushed);
-            if (!flushed.empty()) {
-                server.updateParserStats(parser.getStats());
-                for (const CSIData &frame : flushed)
-                    server.publish(frame);
+        const CFRController::RelayReadResult res =
+            cfr_controller.readRelayAny(buffer.data(), buffer.size(), 50);
+        if (res.status > 0) {
+            const size_t p_idx = (res.channel_index < parsers.size()) ? res.channel_index : 0;
+            const bool dual_band_align = (cfr_controller.getActiveChannelCount() > 1);
+            publishBytes(parsers[p_idx], server, &cfr_controller, dual_band_align,
+                         buffer.data(), res.bytes, &parsers);
+        } else if (res.status == 0) {
+            bool any_flushed = false;
+            for (auto &p : parsers) {
+                std::vector<CSIData> flushed;
+                p.flush(flushed);
+                if (!flushed.empty()) {
+                    any_flushed = true;
+                    for (const CSIData &frame : flushed)
+                        server.publish(frame);
+                }
+            }
+            if (any_flushed) {
+                CSIParser::Stats total_stats{};
+                for (const auto &p : parsers) {
+                    accumulateParserStats(total_stats, p.getStats());
+                }
+                server.updateParserStats(total_stats);
             }
         } else {
-            std::cerr << "[Relay] cfr_capture0 read error — stopping capture safely\n";
+            std::cerr << "[Relay] cfr_capture0 read error on " << res.iface
+                      << " — stopping capture safely\n";
             cfr_controller.stopCapture("Lỗi đọc trực tiếp cfr_capture0");
             was_running = false;
         }

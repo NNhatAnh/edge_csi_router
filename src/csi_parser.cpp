@@ -384,8 +384,11 @@ void CSIParser::setPolicy(const Policy &policy) {
 }
 
 bool CSIParser::feed(const uint8_t *data, size_t size,
-                     std::vector<CSIData> &frames) {
+                     std::vector<CSIData> &frames,
+                     std::vector<uint8_t> *raw_records_out) {
     frames.clear();
+    if (raw_records_out)
+        raw_records_out->clear();
     if (data == nullptr && size != 0)
         return false;
     if (size > kMaximumPendingSize ||
@@ -412,6 +415,11 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
             if (tail_pos == std::string::npos) {
                 partial_aux_tlv = true;
                 break;
+            }
+            if (raw_records_out) {
+                raw_records_out->insert(raw_records_out->end(),
+                                        pending_.begin() + read_offset,
+                                        pending_.begin() + tail_pos + 4);
             }
             if (pending_[read_offset] == 0x02)
                 pairWmiRecord(pending_.data() + read_offset, tail_pos + 4 - read_offset, frames);
@@ -446,6 +454,11 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
                     pending_[g + 1] == 0x7a && pending_[g + 2] == 0x4e && pending_[g + 3] == 0xcf) {
                     const size_t tail_pos = findMagic(pending_, kRelayEndMagic, g + 4);
                     if (tail_pos != std::string::npos && tail_pos + 4 <= relay_start) {
+                        if (raw_records_out) {
+                            raw_records_out->insert(raw_records_out->end(),
+                                                    pending_.begin() + g,
+                                                    pending_.begin() + tail_pos + 4);
+                        }
                         if (pending_[g] == 0x02)
                             pairWmiRecord(pending_.data() + g, tail_pos + 4 - g, frames);
                         g = tail_pos + 4;
@@ -507,6 +520,11 @@ bool CSIParser::feed(const uint8_t *data, size_t size,
         }
 
         CSIData frame;
+        if (raw_records_out) {
+            raw_records_out->insert(raw_records_out->end(),
+                                    pending_.begin() + read_offset,
+                                    pending_.begin() + read_offset + record_size);
+        }
         if (decodeRecord(pending_.data() + read_offset, record_size, frame)) {
             // Bản ghi WMI peer-capture (02 7a 4e cf) thường đến sau gói CSI ~0.07 ms; giữ lại 1 frame
             // để ghép đúng peer MAC trước khi lọc MAC / cập nhật RSSI & TSF theo từng peer.
