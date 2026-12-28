@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Quan sát Phủ bóng · Shadow Filter</title>
+<link rel="stylesheet" href="/style.css?v=v121-shadow1">
+<style>
+.sh-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 8px;
+    flex-shrink: 0;
+}
+.sh-kpi-card {
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+.sh-kpi-card.pass {
+    border-color: rgba(34, 197, 94, 0.55);
+    background: linear-gradient(180deg, rgba(34, 197, 94, 0.08), var(--bg-panel));
+}
+.sh-kpi-card.low {
+    border-color: rgba(245, 158, 11, 0.45);
+}
+.sh-kpi-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+.sh-kpi-val {
+    font-family: var(--font-mono);
+    font-size: 20px;
+    font-weight: 700;
+    color: var(--text-primary);
+}
+.sh-kpi-sub {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+.sh-main-grid {
+    flex: 1;
+    min-height: 0;
+    display: grid;
+    grid-template-columns: minmax(0, 1.45fr) minmax(300px, 0.95fr);
+    gap: 8px;
+}
+.sh-col {
+    min-height: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.sh-chart-card {
+    flex: 1;
+    min-height: 0;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+.sh-chart-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+.sh-chart-head strong {
+    font-size: 12.5px;
+    color: var(--text-primary);
+}
+.sh-chart-head small {
+    font-size: 11px;
+    color: var(--text-secondary);
+}
+.sh-canvas-box {
+    flex: 1;
+    min-height: 110px;
+    position: relative;
+}
+.sh-canvas-box canvas {
+    width: 100%;
+    height: 100%;
+    display: block;
+}
+.sh-ev-card {
+    flex: 0.95;
+    min-height: 140px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    overflow: hidden;
+}
+.sh-ev-list {
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.sh-ev-btn {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 9px;
+    border-radius: 7px;
+    border: 1px solid var(--border-soft);
+    background: var(--bg-card);
+    cursor: pointer;
+    text-align: left;
+    font-size: 11.5px;
+}
+.sh-ev-btn:hover, .sh-ev-btn.active {
+    border-color: rgba(34, 211, 238, 0.55);
+    background: var(--bg-card-hover);
+}
+.sh-ev-pill {
+    font-family: var(--font-mono);
+    font-size: 10px;
+    padding: 2px 6px;
+    border-radius: 999px;
+    font-weight: 700;
+}
+.sh-ev-pill.alarm { background: rgba(239, 68, 68, 0.16); color: #FCA5A5; border: 1px solid rgba(239, 68, 68, 0.45); }
+.sh-ev-pill.blocked { background: rgba(245, 158, 11, 0.16); color: #FCD34D; border: 1px solid rgba(245, 158, 11, 0.45); }
+@media (max-width: 980px) {
+    .fm-shell { height: auto; min-height: 100vh; overflow-y: auto; }
+    .sh-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .sh-main-grid { grid-template-columns: 1fr; }
+    .sh-canvas-box { min-height: 170px; }
+}
+</style>
+<script defer src="/shadow.js?v=1"></script>
+</head>
+<body>
+<div class="fm-shell">
+    <header class="fm-topbar">
+        <div class="fm-topbar-left">
+            <strong>Phủ bóng (Shadow Filter)</strong>
+            <span id="sh-status" class="fm-status-pill">Đang kết nối…</span>
+            <button type="button" id="sh-live-btn" class="fm-gate-btn" title="Khóa / quay về xem trực tiếp">● Trực tiếp</button>
+        </div>
+        <div class="fm-topbar-right">
+            <button type="button" class="fm-gate-btn" role="switch" id="sh-gate-btn" aria-checked="false" title="Bật để lọc chặn cảnh báo ngã có điểm phủ bóng dưới ngưỡng 32%">
+                <i class="fm-sw-dot"></i>Lọc Phủ bóng <span id="sh-gate-lbl">Chỉ đo</span>
+            </button>
+            <a id="sh-fall-link" class="fm-config-link" href="/" target="_top">Mở Phát hiện ngã ↗</a>
+            <a id="sh-cfg-link" class="fm-config-link" href="/" target="_top">Cấu hình TX ↗</a>
+        </div>
+    </header>
+
+    <div class="fm-gate-note" id="sh-note">Đang đọc dữ liệu Trước (-4.0..-1.5s) và Sau (+1.8..+4.3s) trên luồng CSI 40–50 Hz…</div>
+    <div class="fm-tx-strip" id="sh-tx-strip" aria-label="Chọn TX quan sát"></div>
+
+    <section class="sh-kpi-grid">
+        <div class="sh-kpi-card" id="sh-card-score">
+            <div class="sh-kpi-top"><span>Điểm Phủ bóng</span><small id="sh-tag-pass" class="mono">—</small></div>
+            <div class="sh-kpi-val" id="sh-kpi-score">—</div>
+            <div class="sh-kpi-sub" id="sh-kpi-samples">Ngưỡng lọc: 32%</div>
+        </div>
+        <div class="sh-kpi-card">
+            <div class="sh-kpi-top"><span>Lệch Subcarrier (ΔTone)</span><small class="mono">&gt;18%</small></div>
+            <div class="sh-kpi-val" id="sh-kpi-tone">—</div>
+            <div class="sh-kpi-sub">Bất biến AGC · chạy được 1 anten</div>
+        </div>
+        <div class="sh-kpi-card">
+            <div class="sh-kpi-top"><span>Sụt sóng RSSI (Pre → Post)</span><small class="mono">dBm</small></div>
+            <div class="sh-kpi-val" id="sh-kpi-rssi">—</div>
+            <div class="sh-kpi-sub" id="sh-kpi-rssi-pair">—</div>
+        </div>
+        <div class="sh-kpi-card">
+            <div class="sh-kpi-top"><span>Sụt tia thẳng LoS (IFFT-256)</span><small class="mono">PDP</small></div>
+            <div class="sh-kpi-val" id="sh-kpi-los">—</div>
+            <div class="sh-kpi-sub" id="sh-kpi-los-pair">—</div>
+        </div>
+    </section>
+
+    <section class="sh-main-grid">
+        <div class="sh-col">
+            <article class="sh-chart-card">
+                <div class="sh-chart-head">
+                    <strong>1. Độ phủ bóng &amp; Độ lệch phổ theo thời gian (18 giây gần nhất)</strong>
+                    <small><span style="color:#22D3EE">● Score (%)</span> · <span style="color:#F59E0B">● ΔTone (%)</span> · <span style="color:#EF4444">▲ Mốc ngã</span> · <span style="color:#94A3B8">┄ Ngưỡng 32%</span></small>
+                </div>
+                <div class="sh-canvas-box"><canvas id="sh-cv-score"></canvas></div>
+            </article>
+            <article class="sh-chart-card">
+                <div class="sh-chart-head">
+                    <strong>2. Suy hao RSSI (dBm) &amp; Tỷ lệ tia thẳng LoS (%)</strong>
+                    <small><span style="color:#38BDF8">● RSSI (dBm)</span> · <span style="color:#34D399">● LoS (%)</span> — Ngã thật: mức mới giữ bền sau khi nằm yên</small>
+                </div>
+                <div class="sh-canvas-box"><canvas id="sh-cv-rssi"></canvas></div>
+            </article>
+        </div>
+
+        <div class="sh-col">
+            <article class="sh-chart-card" style="flex:1.15">
+                <div class="sh-chart-head">
+                    <strong id="sh-spec-title">3. Phổ 54 Subcarrier: Trước (Pre) vs Sau (Post)</strong>
+                    <small><span style="color:#22D3EE">┄ Trước (-4..-1.5s)</span> · <span style="color:#F59E0B">━ Sau (+1.8..+4.3s)</span> · Vùng cam: lệch &gt;18%</small>
+                </div>
+                <div class="sh-canvas-box"><canvas id="sh-cv-spec"></canvas></div>
+            </article>
+            <article class="sh-ev-card">
+                <div class="sh-chart-head">
+                    <strong>Các cú nghi ngã gần đây (nhấp để soi Pre vs Post lúc ngã)</strong>
+                    <small id="sh-ev-mode">Đang xem trực tiếp</small>
+                </div>
+                <div class="sh-ev-list" id="sh-ev-list">
+                    <div style="color:#64748B;font-size:11.5px;padding:12px;text-align:center">Chưa có sự kiện ngã trong phiên này</div>
+                </div>
+            </article>
+        </div>
+    </section>
+</div>
+</body>
+</html>

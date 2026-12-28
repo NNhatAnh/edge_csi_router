@@ -62,6 +62,9 @@ void ShadowTracker::reset() {
     std::lock_guard<std::mutex> lk(mtx_);
     has_last_ = false;
     last_t_ = 0.0;
+    last_preview_eval_t_ = -1e9;
+    last_preview_score_ = 0.0f;
+    last_preview_tone_ = 0.0f;
     has_rssi_ = false;
     smoothed_rssi_ = -55.0f;
     samples_.clear();
@@ -167,6 +170,9 @@ void ShadowTracker::pushFrame(double t_s, const CSIData &frame) {
         if (t_s < last_t_ - 2.0) {
             samples_.clear();
             has_rssi_ = false;
+            last_preview_eval_t_ = -1e9;
+            last_preview_score_ = 0.0f;
+            last_preview_tone_ = 0.0f;
         } else if (t_s - last_t_ < kMinSampleIntervalS) {
             return;
         }
@@ -189,16 +195,27 @@ void ShadowTracker::pushFrame(double t_s, const CSIData &frame) {
     rec.norm_shape = shape;
     samples_.push_back(rec);
 
+    if (t_s - last_preview_eval_t_ >= 0.20) {
+        const ShadowInspect prev = inspectLocked(t_s - 4.5, kDefaultThreshold);
+        last_preview_eval_t_ = t_s;
+        if (prev.metrics.ready) {
+            last_preview_score_ = prev.metrics.score;
+            last_preview_tone_ = prev.metrics.tone_shift;
+        }
+    }
+    samples_.back().preview_score = last_preview_score_;
+    samples_.back().preview_tone_shift = last_preview_tone_;
+
     has_last_ = true;
     last_t_ = t_s;
     while (!samples_.empty() && samples_.front().t_s < t_s - kHistorySpanS)
         samples_.pop_front();
 }
 
-ShadowMetrics ShadowTracker::evaluate(double t_peak_s, float threshold) const {
-    ShadowMetrics m;
+ShadowInspect ShadowTracker::inspectLocked(double t_peak_s, float threshold) const {
+    ShadowInspect out;
     if (!std::isfinite(t_peak_s))
-        return m;
+        return out;
 
     const double pre_lo = t_peak_s + kPreStartOffsetS;
     const double pre_hi = t_peak_s + kPreEndOffsetS;
@@ -211,48 +228,54 @@ ShadowMetrics ShadowTracker::evaluate(double t_peak_s, float threshold) const {
     int pre_n = 0, post_n = 0;
     size_t pre_len = 0, post_len = 0;
 
-    {
-        std::lock_guard<std::mutex> lk(mtx_);
-        for (const auto &s : samples_) {
-            if (s.t_s >= pre_lo && s.t_s <= pre_hi) {
-                if (pre_n == 0)
-                    pre_len = s.shape_len;
-                if (s.shape_len == pre_len) {
-                    pre_rssi_sum += s.rssi_dbm;
-                    pre_los_sum += s.los_ratio;
-                    for (size_t k = 0; k < pre_len; ++k)
-                        pre_shape_sum[k] += s.norm_shape[k];
-                    ++pre_n;
-                }
-            } else if (s.t_s >= post_lo && s.t_s <= post_hi) {
-                if (post_n == 0)
-                    post_len = s.shape_len;
-                if (s.shape_len == post_len) {
-                    post_rssi_sum += s.rssi_dbm;
-                    post_los_sum += s.los_ratio;
-                    for (size_t k = 0; k < post_len; ++k)
-                        post_shape_sum[k] += s.norm_shape[k];
-                    ++post_n;
-                }
+    for (const auto &s : samples_) {
+        if (s.t_s >= pre_lo && s.t_s <= pre_hi) {
+            if (pre_n == 0)
+                pre_len = s.shape_len;
+            if (s.shape_len == pre_len) {
+                pre_rssi_sum += s.rssi_dbm;
+                pre_los_sum += s.los_ratio;
+                for (size_t k = 0; k < pre_len; ++k)
+                    pre_shape_sum[k] += s.norm_shape[k];
+                ++pre_n;
+            }
+        } else if (s.t_s >= post_lo && s.t_s <= post_hi) {
+            if (post_n == 0)
+                post_len = s.shape_len;
+            if (s.shape_len == post_len) {
+                post_rssi_sum += s.rssi_dbm;
+                post_los_sum += s.los_ratio;
+                for (size_t k = 0; k < post_len; ++k)
+                    post_shape_sum[k] += s.norm_shape[k];
+                ++post_n;
             }
         }
     }
 
+    ShadowMetrics &m = out.metrics;
     m.pre_samples = pre_n;
     m.post_samples = post_n;
     if (pre_n < kMinWindowSamples || post_n < kMinWindowSamples || pre_len == 0 || pre_len != post_len)
-        return m;
+        return out;
 
     const float pre_rssi = static_cast<float>(pre_rssi_sum / pre_n);
     const float post_rssi = static_cast<float>(post_rssi_sum / post_n);
     const float pre_los = static_cast<float>(pre_los_sum / pre_n);
     const float post_los = static_cast<float>(post_los_sum / post_n);
 
+    out.pre_rssi_dbm = pre_rssi;
+    out.post_rssi_dbm = post_rssi;
+    out.pre_los_ratio = pre_los;
+    out.post_los_ratio = post_los;
+    out.shape_len = pre_len;
+
     size_t shifted = 0;
     size_t compared = 0;
     for (size_t k = 0; k < pre_len; ++k) {
         const float u_pre = static_cast<float>(pre_shape_sum[k] / pre_n);
         const float u_post = static_cast<float>(post_shape_sum[k] / post_n);
+        out.pre_shape[k] = u_pre;
+        out.post_shape[k] = u_post;
         if (u_pre <= 0.01f && u_post <= 0.01f)
             continue;
         const float rel_dev = std::abs(u_post - u_pre) / (u_pre + 0.05f);
@@ -263,7 +286,7 @@ ShadowMetrics ShadowTracker::evaluate(double t_peak_s, float threshold) const {
 
     m.ready = (compared >= 8);
     if (!m.ready)
-        return m;
+        return out;
 
     m.rssi_drop_db = std::clamp(pre_rssi - post_rssi, -15.0f, 15.0f);
     m.los_drop = std::clamp(pre_los - post_los, -1.0f, 1.0f);
@@ -275,11 +298,45 @@ ShadowMetrics ShadowTracker::evaluate(double t_peak_s, float threshold) const {
 
     m.score = clamp01(0.50f * tone_term + 0.30f * rssi_term + 0.20f * los_term);
     m.pass = (m.score >= threshold);
-    return m;
+    return out;
+}
+
+ShadowInspect ShadowTracker::inspect(double t_peak_s, float threshold) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return inspectLocked(t_peak_s, threshold);
+}
+
+ShadowInspect ShadowTracker::latestInspect(double t_now_s, float threshold) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    return inspectLocked(t_now_s - 4.5, threshold);
+}
+
+ShadowMetrics ShadowTracker::evaluate(double t_peak_s, float threshold) const {
+    return inspect(t_peak_s, threshold).metrics;
 }
 
 ShadowMetrics ShadowTracker::latestPreview(double t_now_s, float threshold) const {
-    return evaluate(t_now_s - 4.5, threshold);
+    return latestInspect(t_now_s, threshold).metrics;
+}
+
+std::vector<ShadowSeriesPoint> ShadowTracker::recentSeries(double t_now_s, double span_s, size_t max_points) const {
+    std::lock_guard<std::mutex> lk(mtx_);
+    std::vector<ShadowSeriesPoint> raw;
+    const double cutoff = t_now_s - span_s;
+    for (const auto &s : samples_) {
+        if (s.t_s < cutoff)
+            continue;
+        raw.push_back(ShadowSeriesPoint{s.t_s, s.rssi_dbm, s.los_ratio, s.preview_score, s.preview_tone_shift});
+    }
+    if (max_points == 0 || raw.size() <= max_points)
+        return raw;
+    std::vector<ShadowSeriesPoint> decimated;
+    decimated.reserve(max_points);
+    for (size_t i = 0; i < max_points; ++i) {
+        const size_t idx = (i * (raw.size() - 1)) / std::max<size_t>(1, max_points - 1);
+        decimated.push_back(raw[idx]);
+    }
+    return decimated;
 }
 
 double ShadowTracker::lastTime() const {

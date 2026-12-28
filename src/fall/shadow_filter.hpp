@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <deque>
 #include <mutex>
+#include <vector>
 
 namespace fall {
 
@@ -20,6 +21,25 @@ struct ShadowMetrics {
     bool pass = false;
     int pre_samples = 0;
     int post_samples = 0;
+};
+
+struct ShadowInspect {
+    ShadowMetrics metrics{};
+    float pre_rssi_dbm = -55.0f;
+    float post_rssi_dbm = -55.0f;
+    float pre_los_ratio = 0.5f;
+    float post_los_ratio = 0.5f;
+    size_t shape_len = 0;
+    std::array<float, 54> pre_shape{};
+    std::array<float, 54> post_shape{};
+};
+
+struct ShadowSeriesPoint {
+    double t_s = 0.0;
+    float rssi_dbm = -55.0f;
+    float los_ratio = 0.5f;
+    float score = 0.0f;
+    float tone_shift = 0.0f;
 };
 
 class ShadowTracker {
@@ -43,6 +63,10 @@ class ShadowTracker {
     // Live rolling preview ending at `t_now_s` (maps synthetic peak to t_now_s - 4.5s).
     ShadowMetrics latestPreview(double t_now_s, float threshold = kDefaultThreshold) const;
 
+    ShadowInspect inspect(double t_peak_s, float threshold = kDefaultThreshold) const;
+    ShadowInspect latestInspect(double t_now_s, float threshold = kDefaultThreshold) const;
+    std::vector<ShadowSeriesPoint> recentSeries(double t_now_s, double span_s = 18.0, size_t max_points = 120) const;
+
     double lastTime() const;
 
   private:
@@ -50,10 +74,13 @@ class ShadowTracker {
         double t_s = 0.0;
         float rssi_dbm = -55.0f;
         float los_ratio = 0.5f;
+        float preview_score = 0.0f;
+        float preview_tone_shift = 0.0f;
         size_t shape_len = 0;
         std::array<float, kShapeTones> norm_shape{};
     };
 
+    ShadowInspect inspectLocked(double t_peak_s, float threshold) const;
     static float estimateRssiDbm(const CSIData &frame);
     static float computeLoSRatio(const CSIChain &chain);
     static void extractNormalizedShape(const CSIData &frame, std::array<float, kShapeTones> &out, size_t &out_len);
@@ -61,6 +88,9 @@ class ShadowTracker {
     mutable std::mutex mtx_;
     bool has_last_ = false;
     double last_t_ = 0.0;
+    double last_preview_eval_t_ = -1e9;
+    float last_preview_score_ = 0.0f;
+    float last_preview_tone_ = 0.0f;
     bool has_rssi_ = false;
     float smoothed_rssi_ = -55.0f;
     std::deque<Sample> samples_;

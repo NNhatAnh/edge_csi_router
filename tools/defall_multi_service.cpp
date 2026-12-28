@@ -214,6 +214,15 @@ std::vector<std::string> jsonTargets(const std::string &js) {
 }
 
 // ------------------------------------------------------------------ shared state
+struct ShadowEventRecord {
+    double t_peak_s = 0.0;
+    double t_eval_s = 0.0;
+    long long wall_ms = 0;
+    float fall_score = 0.0f;
+    bool blocked = false;
+    fall::ShadowInspect inspect{};
+};
+
 struct Link {
     explicit Link(const std::string &key) : mac(key) {}
     ~Link() { detector.stop(); }
@@ -233,6 +242,7 @@ struct Link {
     bool last_shadow_from_alarm = false;
     bool last_shadow_blocked = false;
     double last_shadow_eval_t = -1.0;
+    std::deque<ShadowEventRecord> shadow_events;
 };
 
 std::string shadowJsonFor(const Link &link, bool replay_mode) {
@@ -274,7 +284,7 @@ struct Capture {
     std::mutex m;
     std::string json = "null";
     bool daemon_ok = false, running = false, multi = false, strict_80 = false;
-    std::string session_id, target_mac, profile, stopped_trace;
+    std::string session_id, target_mac, profile, stopped_trace, stopped_shadow;
     std::string active_model = "v121";
     std::string links_model;
     std::vector<std::string> targets;
@@ -442,7 +452,8 @@ void updateLinks(const Options &o, Events &events) {
                 const double back_s = is_121 ? std::max(0.0, r.end - (r.start + 5.0)) : 2.5;
                 t_peak = now_t - back_s;
             }
-            const fall::ShadowMetrics sm = ptr->shadow.evaluate(t_peak);
+            const fall::ShadowInspect si = ptr->shadow.inspect(t_peak);
+            const fall::ShadowMetrics &sm = si.metrics;
             const bool shadow_gate_on = (g_gates.load() & fall::Shadow) != 0;
             const bool blocked = shadow_gate_on && sm.ready && !sm.pass;
             {
@@ -451,6 +462,16 @@ void updateLinks(const Options &o, Events &events) {
                 ptr->last_shadow_from_alarm = true;
                 ptr->last_shadow_blocked = blocked;
                 ptr->last_shadow_eval_t = now_t;
+                ShadowEventRecord ev;
+                ev.t_peak_s = t_peak;
+                ev.t_eval_s = now_t;
+                ev.wall_ms = wallMs();
+                ev.fall_score = r.score;
+                ev.blocked = blocked;
+                ev.inspect = si;
+                ptr->shadow_events.push_back(std::move(ev));
+                while (ptr->shadow_events.size() > 20)
+                    ptr->shadow_events.pop_front();
             }
             if (blocked) {
                 ++ptr->shadow_blocked;
@@ -477,6 +498,81 @@ void updateLinks(const Options &o, Events &events) {
     for (auto &link : next)
         if (link)
             g_cap.links.push_back(std::move(link));
+}
+
+std::string shadowInspectJson(const fall::ShadowInspect &si) {
+    const fall::ShadowMetrics &m = si.metrics;
+    std::ostringstream oss;
+    oss << std::fixed
+        << "{\"ready\":" << (m.ready ? "true" : "false")
+        << ",\"score\":" << std::setprecision(4) << m.score
+        << ",\"rssi_drop_db\":" << std::setprecision(2) << m.rssi_drop_db
+        << ",\"los_drop\":" << std::setprecision(3) << m.los_drop
+        << ",\"tone_shift\":" << std::setprecision(3) << m.tone_shift
+        << ",\"pass\":" << (m.pass ? "true" : "false")
+        << ",\"pre_samples\":" << m.pre_samples
+        << ",\"post_samples\":" << m.post_samples
+        << ",\"pre_rssi_dbm\":" << std::setprecision(2) << si.pre_rssi_dbm
+        << ",\"post_rssi_dbm\":" << std::setprecision(2) << si.post_rssi_dbm
+        << ",\"pre_los_ratio\":" << std::setprecision(3) << si.pre_los_ratio
+        << ",\"post_los_ratio\":" << std::setprecision(3) << si.post_los_ratio
+        << ",\"pre_shape\":[";
+    for (size_t i = 0; i < si.shape_len; ++i)
+        oss << (i ? "," : "") << std::setprecision(3) << si.pre_shape[i];
+    oss << "],\"post_shape\":[";
+    for (size_t i = 0; i < si.shape_len; ++i)
+        oss << (i ? "," : "") << std::setprecision(3) << si.post_shape[i];
+    oss << "]}";
+    return oss.str();
+}
+
+std::string shadowDetailLocked(bool running) {
+    std::ostringstream out;
+    out << std::fixed
+        << "{\"session_id\":\"" << escapeJsonString(g_cap.session_id)
+        << "\",\"running\":" << (running ? "true" : "false")
+        << ",\"active_model\":\"" << escapeJsonString(g_cap.active_model)
+        << "\",\"shadow_gate\":" << ((g_gates.load() & fall::Shadow) ? "true" : "false")
+        << ",\"threshold\":" << std::setprecision(2) << fall::ShadowTracker::kDefaultThreshold
+        << ",\"links\":[";
+    bool first = true;
+    for (const auto &link : g_cap.links) {
+        const double now_t = link->replay_mode ? link->shadow.lastTime() : monoSec();
+        const fall::ShadowInspect live_insp = (now_t > 0.0) ? link->shadow.latestInspect(now_t) : fall::ShadowInspect{};
+        const auto series = (now_t > 0.0) ? link->shadow.recentSeries(now_t, 18.0, 120)
+                                          : std::vector<fall::ShadowSeriesPoint>{};
+        std::deque<ShadowEventRecord> evs;
+        {
+            std::lock_guard<std::mutex> lk(link->shadow_m);
+            evs = link->shadow_events;
+        }
+        out << (first ? "" : ",") << "{\"mac\":\"" << escapeJsonString(link->mac)
+            << "\",\"shadow_blocked\":" << link->shadow_blocked.load()
+            << ",\"inspect\":" << shadowInspectJson(live_insp)
+            << ",\"series\":[";
+        for (size_t i = 0; i < series.size(); ++i) {
+            const auto &p = series[i];
+            out << (i ? "," : "") << "[" << std::setprecision(2) << (p.t_s - now_t)
+                << "," << std::setprecision(2) << p.rssi_dbm
+                << "," << std::setprecision(3) << p.los_ratio
+                << "," << std::setprecision(3) << p.score
+                << "," << std::setprecision(3) << p.tone_shift << "]";
+        }
+        out << "],\"events\":[";
+        bool first_ev = true;
+        for (const auto &ev : evs) {
+            out << (first_ev ? "" : ",") << "{\"t_rel\":" << std::setprecision(2) << (ev.t_peak_s - now_t)
+                << ",\"wall_ms\":" << ev.wall_ms
+                << ",\"fall_score\":" << std::setprecision(3) << ev.fall_score
+                << ",\"blocked\":" << (ev.blocked ? "true" : "false")
+                << ",\"inspect\":" << shadowInspectJson(ev.inspect) << "}";
+            first_ev = false;
+        }
+        out << "]}";
+        first = false;
+    }
+    out << "]}";
+    return out.str();
 }
 
 // g_cap.m protects link lifetimes. Retain the final display buffer on stop
@@ -516,10 +612,13 @@ void statusLoop(const Options &o, Events &events) {
                     mac != g_cap.target_mac || targets != g_cap.targets || profile != g_cap.profile ||
                     strict_80 != g_cap.strict_80)
                     ++g_cap.policy_gen;
-                if (!running && g_cap.running)
+                if (!running && g_cap.running) {
                     g_cap.stopped_trace = traceLocked(false);
+                    g_cap.stopped_shadow = shadowDetailLocked(false);
+                }
                 if (running && sid != g_cap.session_id) {
                     g_cap.stopped_trace.clear();
+                    g_cap.stopped_shadow.clear();
                     g_cap.links.clear();
                 }
                 g_cap.running = running;
@@ -1106,6 +1205,7 @@ void handleClient(int fd, const Options &o, Events &events) {
                 } else if (want != g_cap.active_model) {
                     g_cap.active_model = want;
                     g_cap.stopped_trace.clear();
+                    g_cap.stopped_shadow.clear();
                     updateLinks(o, events);
                     std::printf("[defall_multi] switched active model -> %s\n", want.c_str());
                     std::fflush(stdout);
@@ -1144,6 +1244,11 @@ void handleClient(int fd, const Options &o, Events &events) {
         out = response("200 OK", "application/json; charset=utf-8",
                        !g_cap.running && !g_cap.stopped_trace.empty()
                            ? g_cap.stopped_trace : traceLocked(g_cap.running));
+    } else if (path == "/api/fall/shadow" && method == "GET") {
+        std::lock_guard<std::mutex> lk(g_cap.m);
+        out = response("200 OK", "application/json; charset=utf-8",
+                       !g_cap.running && !g_cap.stopped_shadow.empty()
+                           ? g_cap.stopped_shadow : shadowDetailLocked(g_cap.running));
     } else if (path == "/api/fall" || path == "/api/fall/live" || path == "/api/fall/links") {
         out = response("200 OK", "application/json; charset=utf-8",
                        liveJson(o, events, path == "/api/fall/live", path == "/api/fall/links"));
@@ -1175,7 +1280,9 @@ void handleClient(int fd, const Options &o, Events &events) {
         static const Static files[] = {{"/", "index.html", "text/html; charset=utf-8"},
                                        {"/index.html", "index.html", "text/html; charset=utf-8"},
                                        {"/app.js", "app.js", "application/javascript; charset=utf-8"},
-                                       {"/style.css", "style.css", "text/css; charset=utf-8"}};
+                                       {"/style.css", "style.css", "text/css; charset=utf-8"},
+                                       {"/shadow.html", "shadow.html", "text/html; charset=utf-8"},
+                                       {"/shadow.js", "shadow.js", "application/javascript; charset=utf-8"}};
         out = response("404 Not Found", "text/plain; charset=utf-8", "not found");
         for (const Static &s : files) {
             std::string data;
