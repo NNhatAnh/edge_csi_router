@@ -135,10 +135,11 @@ function create(links) {
     lastProgressWallMs = 0;
     scoreYBoundsCache.clear();
     rmsYBoundsCache.clear();
-    tracks = links.map(({ mac, snapshot }, i) => ({
+    tracks = links.map(({ mac, shadow, snapshot }, i) => ({
         seq: i,
         mac: mac.toLowerCase(),
         color: TX_COLORS[i % TX_COLORS.length],
+        shadow: shadow || null,
         snap: snapshot,
         rms: [],
         pred: [],
@@ -989,6 +990,15 @@ function buildStageDom() {
     };
 }
 
+function fmtShadowLine(sh) {
+    if (!sh || !sh.ready) return 'Phủ bóng: chờ đủ mẫu tĩnh';
+    const pct = Math.round((sh.score || 0) * 100);
+    const tonePct = Math.round((sh.tone_shift || 0) * 100);
+    const rssi = Number.isFinite(sh.rssi_drop_db) ? ((sh.rssi_drop_db >= 0 ? '+' : '') + sh.rssi_drop_db.toFixed(1) + ' dB') : '—';
+    const tag = sh.blocked ? ' · ĐÃ CHẶN' : (sh.blocked_count > 0 ? ` · chặn ${sh.blocked_count}` : '');
+    return `Phủ bóng ${pct}% (ΔTone ${tonePct}% · ΔRSSI ${rssi})${tag}`;
+}
+
 function getIsAlarmAt(mark) {
     return tx => {
         const alarms = tx.snap.alarms || [];
@@ -1184,7 +1194,7 @@ function updateUiAndCharts() {
         dom.heroBadge.textContent = badgeText;
         dom.heroBadge.className = 'fm-state-badge ' + badgeCls;
         dom.heroScore.textContent = sc.text;
-        dom.heroMeta.textContent = `Ngưỡng: ${logit ? tau.toFixed(2) : Math.round(tau * 100) + '%'} · ${tx.mac.toUpperCase()}`;
+        dom.heroMeta.textContent = `Ngưỡng: ${logit ? tau.toFixed(2) : Math.round(tau * 100) + '%'} · ${fmtShadowLine(tx.shadow)}`;
         dom.kWin.textContent = String(st.valid_windows ?? 0);
         dom.kInf.textContent = String(st.inferences ?? 0);
         dom.kAlm.textContent = String(st.alarms ?? alarms.length);
@@ -1223,7 +1233,7 @@ function updateUiAndCharts() {
             c.title.textContent = names[tx.mac] || ('…' + tx.mac.slice(-8).toUpperCase());
             c.badge.textContent = `${alm ? 'CẢNH BÁO NGÃ' : offline ? 'Mất kết nối' : 'An toàn'} · ${sc.text}`;
             c.badge.className = 'fm-state-badge ' + (alm ? 'alarm' : offline ? '' : 'safe');
-            c.stats.innerHTML = `Hợp lệ <b>${st.valid_windows ?? 0}</b> · Suy luận <b>${st.inferences ?? 0}</b> · Cảnh báo <b>${st.alarms ?? alarms.length}</b>`;
+            c.stats.innerHTML = `Hợp lệ <b>${st.valid_windows ?? 0}</b> · Suy luận <b>${st.inferences ?? 0}</b> · Cảnh báo <b>${st.alarms ?? alarms.length}</b><br><span style="color:#94A3B8">${fmtShadowLine(tx.shadow)}</span>`;
             const lastRms = near(tx.rms, mark);
             c.rmsVal.textContent = lastRms && Number.isFinite(lastRms[1]) ? `${lastRms[1].toFixed(2)} dB` : '—';
             setLagBadge(c.lagChip, tx);
@@ -1273,7 +1283,8 @@ function updateUiAndCharts() {
     dom.heroCount.textContent = `${tracks.length} TX`;
     dom.heroScore.textContent = fmtScore(maxVal, logit);
     const totalAlarms = tracks.reduce((sum, x) => sum + (x.snap.alarms?.length || 0), 0);
-    dom.heroMeta.textContent = maxTx ? `Cao nhất: ${names[maxTx.mac] || ('TX ' + (maxTx.seq + 1))} · ${totalAlarms} cảnh báo` : 'Đang chờ đỉnh SNR…';
+    const maxShadow = maxTx?.shadow?.ready ? ` · ${fmtShadowLine(maxTx.shadow)}` : '';
+    dom.heroMeta.textContent = maxTx ? `Cao nhất: ${names[maxTx.mac] || ('TX ' + (maxTx.seq + 1))} · ${totalAlarms} cảnh báo${maxShadow}` : 'Đang chờ đỉnh SNR…';
 
     const ranked = tracks.map(tx => {
         const sc = scoreTextFor(tx, tx.snap);
@@ -1395,7 +1406,7 @@ document.addEventListener('visibilitychange', () => {
 });
 
 let hiddenTab = false, gateRequest = 0, modelSwitching = false;
-const switches = ['doppler', 'coherence'];
+const switches = ['doppler', 'coherence', 'shadow'];
 
 function applyModelState(state) {
     if (!state) return;
@@ -1474,7 +1485,15 @@ async function syncGates(name) {
         applyModelState(state);
         const cohOk = state.coherence_supported !== false;
         const dopOk = state.doppler_supported !== false;
+        const shOk = state.shadow_supported !== false;
         for (const b of controls) {
+            if (b.id === 'shadow') {
+                const enabled = Boolean(state.shadow_gate);
+                b.setAttribute('aria-checked', String(enabled));
+                b.querySelector('span').textContent = enabled ? 'Bật · Lọc' : 'Chỉ đo';
+                b.disabled = !shOk;
+                continue;
+            }
             if (b.id === 'coherence' && !cohOk) {
                 b.setAttribute('aria-checked', 'false');
                 b.querySelector('span').textContent = 'Tắt theo 1.2.1';
@@ -1493,9 +1512,10 @@ async function syncGates(name) {
             b.querySelector('span').textContent = enabled ? 'Bật · ' + db.toLocaleString('vi') + ' dB' : 'Tắt';
             b.disabled = false;
         }
-        $('gateStatus').textContent = cohOk
+        const shNote = state.shadow_gate ? ' · Phủ bóng: Bật lọc (chặn đứng/ngồi ít lệch tĩnh)' : ' · Phủ bóng: Chỉ đo';
+        $('gateStatus').textContent = (cohOk
             ? 'Tất cả TX · Áp dụng từ cửa sổ tiếp theo. Khởi động lại dịch vụ sẽ khôi phục mặc định.'
-            : 'Đang dùng Fall 1.2.1 (tự phát hiện đỉnh SNR >= 3.0). Đổi model áp dụng ngay không ngắt thu CSI.';
+            : 'Đang dùng Fall 1.2.1 (tự phát hiện đỉnh SNR >= 3.0). Đổi model áp dụng ngay không ngắt thu CSI.') + shNote;
     } catch {
         if (request !== gateRequest) return;
         controls.forEach(b => b.disabled = true);
@@ -1552,9 +1572,10 @@ async function poll() {
             const trackMap = new Map(tracks.map(a => [a.mac, a]));
             const globalT = Math.max(origin, ...(d.links || []).map(l => Number.isFinite(l.snapshot?.t) ? l.snapshot.t : origin));
             let anyAdvanced = false;
-            for (const { mac, snapshot: s } of (d.links || [])) {
+            for (const { mac, shadow, snapshot: s } of (d.links || [])) {
                 const a = trackMap.get(mac.toLowerCase());
                 if (!a) continue;
+                a.shadow = shadow || null;
                 const pkts = s.stats?.packets ?? 0;
                 if (pkts && a.count !== pkts) { a.updated = Date.now(); anyAdvanced = true; }
                 a.count = pkts;

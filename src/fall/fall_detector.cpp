@@ -322,6 +322,8 @@ void FallDetector::pushSyncShared100Hz(double t, const std::array<float, kCols> 
             r.score = d.score;
             r.votes = d.hit ? 1 : 0;
             r.alarm = d.alarm;
+            if (r.alarm && alarm_filter_ && !alarm_filter_(r))
+                r.alarm = false;
             r.infer_ms = d.infer_ms;
             record(r);
         }
@@ -630,6 +632,8 @@ void FallDetector::applyDecision(WindowResult &r) {
     const bool qualified = static_cast<int>(d.history.size()) >= dc.rule_m && high >= dc.rule_m && r.score >= dc.tau;
     const bool in_refractory = t - d.last_alarm < dc.refractory_s - 1e-9;
     r.alarm = qualified && !in_refractory;
+    if (r.alarm && alarm_filter_ && !alarm_filter_(r))
+        r.alarm = false;
     if (r.alarm)
         d.last_alarm = t;
 }
@@ -712,11 +716,13 @@ std::string FallDetector::snapshotJson(double trace_s) const {
       << ",\"carrier_hz\":" << num(is_121_ ? 2.412e9 : model_.carrierHz(), 0)
       << ",\"coherence_supported\":" << (coh_sup ? "true" : "false")
       << ",\"doppler_supported\":" << (dop_sup ? "true" : "false")
+      << ",\"shadow_supported\":true"
       << ",\"tau\":" << num(tau_val, is_121_ ? 4 : 2) << ",\"gate_coh_db\":" << num(dc.gate_coh_db, 2)
       << ",\"rule\":\"" << (is_121_ ? "peak" : (std::to_string(dc.rule_m) + "/" + std::to_string(dc.rule_n)))
       << "\",\"refractory_s\":" << num(is_121_ ? Fall121Engine::kSilentS : dc.refractory_s, 1)
       << ",\"coherence_gate\":" << ((coh_sup && (gates() & Coherence)) ? "true" : "false")
       << ",\"doppler_gate\":" << ((dop_sup && (gates() & Doppler)) ? "true" : "false")
+      << ",\"shadow_gate\":" << ((gates() & Shadow) ? "true" : "false")
       << ",\"doppler_gate_db\":" << num(cfg_.gate_db, 1);
     if (has_last_) {
         o << ",\"last\":{\"t_end\":" << num(last_.end, 3) << ",\"valid\":" << (last_.valid ? "true" : "false")

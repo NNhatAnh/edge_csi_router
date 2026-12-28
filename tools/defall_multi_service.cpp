@@ -2,6 +2,7 @@
 #include "csi_parser.hpp"
 #include "fall/alarm_merge.hpp"
 #include "fall/fall_detector.hpp"
+#include "fall/shadow_filter.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -55,6 +56,11 @@ struct Options {
 
 std::atomic<bool> g_running{true};
 void onSignal(int) { g_running = false; }
+
+const auto g_mono_t0 = std::chrono::steady_clock::now();
+double monoSec() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now() - g_mono_t0).count();
+}
 
 long long wallMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
@@ -213,11 +219,55 @@ struct Link {
     ~Link() { detector.stop(); }
 
     const std::string mac;
+    bool replay_mode = false;
     uint64_t frames = 0, accepted = 0, rejected_shape = 0, submit_full = 0;
-    std::atomic<uint64_t> windows{0}, alarms{0};
+    std::atomic<uint64_t> windows{0}, alarms{0}, shadow_blocked{0};
     double shared_since_t = -1.0;
+    std::atomic<double> shared_to_wall_offset{0.0};
+    std::atomic<bool> has_shared_offset{false};
     fall::FallDetector detector;
+    fall::ShadowTracker shadow;
+
+    mutable std::mutex shadow_m;
+    fall::ShadowMetrics last_shadow{};
+    bool last_shadow_from_alarm = false;
+    bool last_shadow_blocked = false;
+    double last_shadow_eval_t = -1.0;
 };
+
+std::string shadowJsonFor(const Link &link, bool replay_mode) {
+    fall::ShadowMetrics sm;
+    bool from_alarm = false;
+    bool blocked = false;
+    const double now_t = replay_mode ? link.shadow.lastTime() : monoSec();
+    {
+        std::lock_guard<std::mutex> lk(link.shadow_m);
+        const bool recent_alarm = link.last_shadow_from_alarm && link.last_shadow_eval_t >= 0.0 &&
+                                  (now_t - link.last_shadow_eval_t) <= 8.0;
+        if (recent_alarm) {
+            sm = link.last_shadow;
+            from_alarm = true;
+            blocked = link.last_shadow_blocked;
+        }
+    }
+    if (!from_alarm && now_t > 0.0) {
+        sm = link.shadow.latestPreview(now_t);
+    }
+    std::ostringstream oss;
+    oss << std::fixed << std::setprecision(4)
+        << "{\"ready\":" << (sm.ready ? "true" : "false")
+        << ",\"score\":" << sm.score
+        << ",\"rssi_drop_db\":" << std::setprecision(2) << sm.rssi_drop_db
+        << ",\"los_drop\":" << std::setprecision(3) << sm.los_drop
+        << ",\"tone_shift\":" << std::setprecision(3) << sm.tone_shift
+        << ",\"pass\":" << (sm.pass ? "true" : "false")
+        << ",\"from_alarm\":" << (from_alarm ? "true" : "false")
+        << ",\"blocked\":" << (blocked ? "true" : "false")
+        << ",\"blocked_count\":" << link.shadow_blocked.load()
+        << ",\"pre_samples\":" << sm.pre_samples
+        << ",\"post_samples\":" << sm.post_samples << "}";
+    return oss.str();
+}
 
 struct Capture {
     // Status, link ownership and ingest counters share this lock. Detector callbacks never take it.
@@ -372,12 +422,45 @@ void updateLinks(const Options &o, Events &events) {
         if (next[i])
             continue;
         auto link = std::make_unique<Link>(keys[i]);
+        link->replay_mode = !o.replay.empty();
         std::string err;
         if (!link->detector.init(mpath, detectorConfig(o), err)) {
             std::fprintf(stderr, "[defall_multi] cannot load %s for %s: %s\n", mpath.c_str(),
                          link->mac.c_str(), err.c_str());
             continue;
         }
+        const bool replay_mode = !o.replay.empty();
+        link->detector.setAlarmFilter([ptr = link.get(), replay_mode](const fall::WindowResult &r) {
+            const bool is_121 = ptr->detector.isFall121();
+            const double now_t = replay_mode ? r.end : monoSec();
+            double t_peak = 0.0;
+            if (replay_mode) {
+                t_peak = is_121 ? (r.start + 5.0) : (r.end - 2.5);
+            } else if (is_121 && ptr->has_shared_offset.load()) {
+                t_peak = (r.start + 5.0) + ptr->shared_to_wall_offset.load();
+            } else {
+                const double back_s = is_121 ? std::max(0.0, r.end - (r.start + 5.0)) : 2.5;
+                t_peak = now_t - back_s;
+            }
+            const fall::ShadowMetrics sm = ptr->shadow.evaluate(t_peak);
+            const bool shadow_gate_on = (g_gates.load() & fall::Shadow) != 0;
+            const bool blocked = shadow_gate_on && sm.ready && !sm.pass;
+            {
+                std::lock_guard<std::mutex> lk(ptr->shadow_m);
+                ptr->last_shadow = sm;
+                ptr->last_shadow_from_alarm = true;
+                ptr->last_shadow_blocked = blocked;
+                ptr->last_shadow_eval_t = now_t;
+            }
+            if (blocked) {
+                ++ptr->shadow_blocked;
+                std::printf("[defall_multi] SHADOW_FILTERED mac=%s t=%.2f fall_score=%.3f shadow=%.3f tone=%.2f rssi_drop=%.2fdB\n",
+                            ptr->mac.c_str(), r.end, r.score, sm.score, sm.tone_shift, sm.rssi_drop_db);
+                std::fflush(stdout);
+                return false;
+            }
+            return true;
+        });
         link->detector.setWindowCallback([ptr = link.get(), &events](const fall::WindowResult &r) {
             ++ptr->windows;
             if (r.alarm) {
@@ -406,7 +489,8 @@ std::string traceLocked(bool running) {
     bool first = true;
     for (const auto &link : g_cap.links) {
         out << (first ? "" : ",") << "{\"mac\":\"" << escapeJsonString(link->mac)
-            << "\",\"snapshot\":" << link->detector.snapshotJson(running ? 12.0 : 60.0) << "}";
+            << "\",\"shadow\":" << shadowJsonFor(*link, link->replay_mode)
+            << ",\"snapshot\":" << link->detector.snapshotJson(running ? 12.0 : 60.0) << "}";
         first = false;
     }
     out << "]}";
@@ -539,19 +623,28 @@ bool prepareAmp(const CSIData &f, fall::Amp &amp) {
 }
 
 // Caller holds g_cap.m, so a target cannot disappear between routing and submit.
-void routeFrame(const CSIData &f) {
-    ++g_in.frames;
+void routeFrame(const CSIData &f, bool replay_mode = false) {
     const auto it = g_cap.multi
         ? std::find_if(g_cap.links.begin(), g_cap.links.end(),
                        [&](const auto &link) { return link->mac == f.peer_mac; })
         : g_cap.links.begin();
     if (it == g_cap.links.end()) {
-        ++g_in.rejected_mac;
-        g_in.last_other_mac = f.peer_mac;
+        if (replay_mode || g_cap.active_model == "v10") {
+            ++g_in.frames;
+            ++g_in.rejected_mac;
+            g_in.last_other_mac = f.peer_mac;
+        }
         return;
     }
 
     Link &link = **it;
+    const double t_shadow = replay_mode ? (static_cast<double>(f.chip_tsf_us) * 1e-6) : monoSec();
+    link.shadow.pushFrame(t_shadow, f);
+
+    if (!replay_mode && g_cap.active_model != "v10")
+        return;
+
+    ++g_in.frames;
     ++link.frames;
     fall::Amp amp;
     if (!prepareAmp(f, amp)) {
@@ -566,7 +659,7 @@ void routeFrame(const CSIData &f) {
         ++link.submit_full;
 }
 
-// Keep one raw subscription open for both links when V1.0 is active.
+// Keep one passive raw subscription open while running to feed V1.0 and ShadowTracker.
 void ingestLoop(const Options &o) {
     std::vector<uint8_t> buf(32768);
     std::vector<CSIData> frames;
@@ -576,7 +669,7 @@ void ingestLoop(const Options &o) {
         {
             std::lock_guard<std::mutex> lk(g_cap.m);
             daemon_ready = g_cap.json != "null";
-            want_raw = (g_cap.active_model == "v10");
+            want_raw = g_cap.running;
         }
         if (!daemon_ready || !want_raw) {
             std::this_thread::sleep_for(std::chrono::milliseconds(150));
@@ -632,7 +725,7 @@ void ingestLoop(const Options &o) {
                 g_in.bytes += static_cast<uint64_t>(n);
             {
                 std::lock_guard<std::mutex> lk(g_cap.m);
-                if (g_cap.active_model != "v10") {
+                if (!g_cap.running) {
                     break;
                 }
                 input.updatePolicy(o);
@@ -780,6 +873,10 @@ void sharedIngestLoop(const Options &o) {
                     rows.clear();
                 }
             }
+            if (!rows.empty()) {
+                link.shared_to_wall_offset.store((monoSec() - 0.35) - rows.back().first);
+                link.has_shared_offset.store(true);
+            }
             for (const auto &[t, r42] : rows) {
                 if (t <= link.shared_since_t + 1.0e-5 && link.shared_since_t >= 0.0)
                     continue;
@@ -848,7 +945,7 @@ void replayLoop(const Options &o) {
                 if (!g_running)
                     break;
                 std::lock_guard<std::mutex> lk(g_cap.m);
-                routeFrame(frame);
+                routeFrame(frame, true);
             }
             if (n == 0)
                 break;
@@ -904,9 +1001,11 @@ std::string liveJson(const Options &o, Events &events, bool live, bool links_onl
                 js = snapshot;
             // MAC rejections occur before a detector is selected and are counted at service level.
             ex << (i ? "," : "") << "{\"mac\":\"" << escapeJsonString(link.mac)
-               << "\",\"counters\":{\"frames\":" << link.frames << ",\"accepted\":" << link.accepted
+               << "\",\"shadow\":" << shadowJsonFor(link, !o.replay.empty())
+               << ",\"counters\":{\"frames\":" << link.frames << ",\"accepted\":" << link.accepted
                << ",\"rejected_shape\":" << link.rejected_shape << ",\"rejected_mac\":0,\"submit_full\":"
                << link.submit_full << ",\"windows\":" << link.windows << ",\"alarms\":" << link.alarms
+               << ",\"shadow_blocked\":" << link.shadow_blocked.load()
                << "},\"snapshot\":" << snapshot << '}';
         }
         ex << ']';
@@ -1031,6 +1130,8 @@ void handleClient(int fd, const Options &o, Events &events) {
             else if (body == "doppler=0") g_gates.fetch_and(~fall::Doppler);
             else if (body == "coherence=1") g_gates.fetch_or(fall::Coherence);
             else if (body == "coherence=0") g_gates.fetch_and(~fall::Coherence);
+            else if (body == "shadow=1") g_gates.fetch_or(fall::Shadow);
+            else if (body == "shadow=0") g_gates.fetch_and(~fall::Shadow);
             else out = response("400 Bad Request", "text/plain", "invalid gate");
         } else if (method != "GET") out = response("405 Method Not Allowed", "text/plain", "method");
         if (out.empty()) {

@@ -41,7 +41,7 @@ class DopplerGate {
     long count_ = 0;
 };
 
-enum Gate : unsigned { Doppler = 1, Coherence = 2 };
+enum Gate : unsigned { Doppler = 1, Coherence = 2, Shadow = 4 };
 struct FallConfig {
     const std::atomic<unsigned> *runtime_gates = nullptr;
     bool stream_preprocess = false;  // false: window-exact Python preprocessing (training path)
@@ -92,6 +92,7 @@ class FallDetector {
     void pushSyncShared100Hz(double t, const std::array<float, kCols> &row, bool catch_up);
     void drainSync(bool catch_up);
     void setWindowCallback(std::function<void(const WindowResult &)> cb) { on_window_ = std::move(cb); }
+    void setAlarmFilter(std::function<bool(const WindowResult &)> cb) { alarm_filter_ = std::move(cb); }
 
     // trace_s > 0 adds the dashboard series: filtered RMS (last trace_s seconds) and score history (60 s).
     std::string snapshotJson(double trace_s = 0.0) const;
@@ -191,6 +192,7 @@ class FallDetector {
     size_t queue_peak_ = 0;
     uint64_t fill_timeouts_ = 0;
     std::function<void(const WindowResult &)> on_window_;
+    std::function<bool(const WindowResult &)> alarm_filter_;
 };
 
 }  // namespace fall

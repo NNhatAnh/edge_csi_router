@@ -50,6 +50,7 @@ set(FALL_SRC
   src/fall/fall121_engine.cpp
   src/fall/fall_detector.cpp
   src/fall/alarm_merge.cpp
+  src/fall/shadow_filter.cpp
 )
 add_executable(defall_multi_service
   tools/defall_multi_service.cpp
