@@ -19,6 +19,19 @@
     main.insertBefore(panel, main.querySelector('footer'));
     const service = new URL('/', location.href);
     service.port = '5245';
+    async function fetchWithTimeout(input, options, timeoutMs) {
+        if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function')
+            return fetch(input, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+        if (typeof AbortController === 'undefined')
+            throw new Error('Request timeouts are not supported by this browser');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        try {
+            return await fetch(input, { ...options, signal: controller.signal });
+        } finally {
+            clearTimeout(timer);
+        }
+    }
     window.addEventListener('message', async event => {
         if (event.source !== frame.contentWindow || event.origin !== service.origin || !fallVisible) return;
         if (event.data === 'fall-config') {
@@ -26,7 +39,7 @@
             document.getElementById('cfr-panel')?.scrollIntoView({behavior:'smooth'});
         } else if (event.data === 'fall-doppler') {
             try {
-                const get = path => fetch(path, {cache:'no-store',signal:AbortSignal.timeout(2500)}).then(r=>r.json());
+                const get = path => fetchWithTimeout(path, {cache:'no-store'}, 2500).then(r=>r.json());
                 const [cap,dop] = await Promise.all([get('/api/cfr'),get('/api/doppler?all=1&compact=1')]);
                 if (cap.running && fallVisible) frame.contentWindow.postMessage({sid:cap.session_id,dop},service.origin);
             } catch { /* CSI and scores remain available without Doppler. */ }
@@ -125,10 +138,9 @@
     let seeded = false;
     async function pollFallAlerts() {
         try {
-            const res = await fetch(service.origin + '/api/fall/trace', {
-                cache: 'no-store',
-                signal: AbortSignal.timeout(2500)
-            });
+            const res = await fetchWithTimeout(service.origin + '/api/fall/trace', {
+                cache: 'no-store'
+            }, 2500);
             if (res.ok) {
                 const d = await res.json();
                 const sid = d.session_id || '';

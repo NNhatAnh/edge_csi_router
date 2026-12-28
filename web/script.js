@@ -2316,6 +2316,9 @@ function connectStream(forceReconnect = false) {
                 return;
             }
             multiSummaryData = ms;
+            pruneDisconnectedMultiTargets(
+                getDisconnectedMultiTargetMacs(cfrState.targets, cfrState.capture_mode)
+            );
             const hasLiveMulti = ms.capture_mode === 'multi' && (cfrState.running || ms.devices.some(d => d.live));
             if (hasLiveMulti && cfrState.capture_mode !== 'multi') {
                 cfrState.capture_mode = 'multi';
@@ -3253,8 +3256,11 @@ function renderCfrUI() {
 
     // Target display
     if (cfrElements.targetDisplay) {
-        if (cfrState.running && cfrState.capture_mode === 'multi' && Array.isArray(cfrState.targets) && cfrState.targets.length > 0) {
-            cfrElements.targetDisplay.textContent = cfrState.targets.map((t, i) => getDeviceDisplayName(t.mac, `TX${i + 1}`)).join(' · ');
+        if (cfrState.running && cfrState.capture_mode === 'multi' && Array.isArray(cfrState.targets)) {
+            const connectedTargets = cfrState.targets.filter(t => t.connected !== false);
+            cfrElements.targetDisplay.textContent = connectedTargets.length > 0
+                ? connectedTargets.map((t, i) => getDeviceDisplayName(t.mac, `TX${i + 1}`)).join(' · ')
+                : t('unselected_device');
         } else if (cfrState.running && cfrState.target_mac) {
             const namePart = getDeviceDisplayName(cfrState.target_mac, cfrState.target_mac);
             const ipPart = cfrState.target_ip ? ` (${cfrState.target_ip})` : '';
@@ -3365,6 +3371,46 @@ function renderCfrUI() {
     }
 }
 
+function getDisconnectedMultiTargetMacs(targets, captureMode) {
+    if (captureMode !== 'multi' || !Array.isArray(targets)) return new Set();
+    return new Set(
+        targets
+            .filter(target => target.connected === false && target.mac)
+            .map(target => target.mac.toLowerCase())
+    );
+}
+
+function getVisibleProberClients(clients) {
+    const disconnectedMacs = getDisconnectedMultiTargetMacs(cfrState.targets, cfrState.capture_mode);
+    return Array.isArray(clients)
+        ? clients.filter(client => !disconnectedMacs.has((client.mac || '').toLowerCase()))
+        : [];
+}
+
+function pruneDisconnectedMultiTargets(disconnectedMacs) {
+    if (disconnectedMacs.size === 0) return false;
+
+    const previousSelectedCount = selectedMultiTargets.length;
+    selectedMultiTargets = selectedMultiTargets.filter(
+        target => !disconnectedMacs.has((target.mac || '').toLowerCase())
+    );
+
+    let previousSummaryCount = 0;
+    if (multiSummaryData && Array.isArray(multiSummaryData.devices)) {
+        previousSummaryCount = multiSummaryData.devices.length;
+        multiSummaryData.devices = multiSummaryData.devices.filter(
+            device => !disconnectedMacs.has((device.mac_key || device.mac || '').toLowerCase())
+        );
+    }
+
+    const removed = previousSelectedCount !== selectedMultiTargets.length ||
+        previousSummaryCount !== (multiSummaryData?.devices?.length || 0);
+    if (removed && disconnectedMacs.has((focusedMultiMac || '').toLowerCase())) {
+        focusedMultiMac = selectedMultiTargets[0]?.mac || multiSummaryData?.devices?.[0]?.mac || '';
+    }
+    return removed;
+}
+
 async function fetchCfrStatus() {
     try {
         const res = await fetch('/api/cfr');
@@ -3378,8 +3424,15 @@ async function fetchCfrStatus() {
         }
         if (Array.isArray(data.targets)) {
             cfrState.targets = data.targets;
+            const targetMode = data.capture_mode || cfrState.capture_mode;
+            const disconnectedMacs = getDisconnectedMultiTargetMacs(data.targets, targetMode);
+            const removedDisconnectedTarget = pruneDisconnectedMultiTargets(disconnectedMacs);
+            if (removedDisconnectedTarget) {
+                updateMultiTxWorkspaceDOM(multiSummaryData);
+                if (currentProberConfig) renderProberUI(currentProberConfig, true);
+            }
             if (cfrState.running && cfrState.capture_mode === 'multi' && data.targets.length > 0) {
-                selectedMultiTargets = data.targets.map(t => {
+                selectedMultiTargets = data.targets.filter(t => t.connected !== false).map(t => {
                     const matchedCli = (currentProberConfig.clients || []).find(c => c.mac && c.mac.toUpperCase() === t.mac.toUpperCase());
                     const resolvedIface = t.iface || matchedCli?.iface || data.iface || '';
                     return {
@@ -3392,7 +3445,7 @@ async function fetchCfrStatus() {
                     };
                 });
                 if (!focusedMultiMac || !selectedMultiTargets.some(s => s.mac.toUpperCase() === focusedMultiMac.toUpperCase())) {
-                    focusedMultiMac = selectedMultiTargets[0].mac;
+                    focusedMultiMac = selectedMultiTargets[0]?.mac || '';
                 }
             }
         }
@@ -3735,6 +3788,7 @@ function getSignalClass(snrStr, signalStr) {
 
 function renderProberUI(data, isFullRender = true) {
     if (!data) return;
+    const visibleClients = getVisibleProberClients(data.clients);
 
     // Update selection summary badge (với nút × gỡ nhanh từng TX ở multi mode)
     if (cfrState.capture_mode === 'multi') {
@@ -3798,7 +3852,7 @@ function renderProberUI(data, isFullRender = true) {
                 proberElements.selectionBadge.classList.remove('selected');
             }
         } else {
-            const matchedClient = Array.isArray(data.clients) ? data.clients.find(c => c.ip === targetIp || (c.mac && c.mac.toUpperCase() === targetIp.toUpperCase())) : null;
+            const matchedClient = visibleClients.find(c => c.ip === targetIp || (c.mac && c.mac.toUpperCase() === targetIp.toUpperCase()));
             if (proberElements.selectionBadge) {
                 proberElements.selectionBadge.classList.add('selected');
                 if (matchedClient) {
@@ -3812,22 +3866,22 @@ function renderProberUI(data, isFullRender = true) {
     }
 
     const activeSingleIp = (data.target_ip && data.target_ip !== 'auto') ? data.target_ip : '';
-    populateGestureDeviceSelect(data.clients, activeSingleIp);
+    populateGestureDeviceSelect(visibleClients, activeSingleIp);
 
     if (isFullRender) {
-        renderCardsTables(data.cards, data.clients, activeSingleIp);
+        renderCardsTables(data.cards, visibleClients, activeSingleIp);
     }
     renderRadarTopology();
     updateInspectorHeaderUI();
 
     let activeClient = null;
     let activeCard = null;
-    if (Array.isArray(data.clients)) {
+    if (visibleClients.length > 0) {
         if (cfrState.capture_mode === 'multi' && selectedMultiTargets.length > 0) {
             const fmac = focusedMultiMac || selectedMultiTargets[0].mac;
-            activeClient = data.clients.find(c => c.mac && c.mac.toUpperCase() === fmac.toUpperCase()) || data.clients[0];
+            activeClient = visibleClients.find(c => c.mac && c.mac.toUpperCase() === fmac.toUpperCase()) || visibleClients[0];
         } else if (activeSingleIp) {
-            activeClient = data.clients.find(c => c.ip === activeSingleIp || (c.mac && c.mac.toUpperCase() === activeSingleIp.toUpperCase()));
+            activeClient = visibleClients.find(c => c.ip === activeSingleIp || (c.mac && c.mac.toUpperCase() === activeSingleIp.toUpperCase()));
         }
     }
     if (activeClient && Array.isArray(data.cards)) {
@@ -3844,6 +3898,7 @@ function renderCardsTables(cards, clients, currentTargetIp) {
     if (!currentTargetIp && currentProberConfig) {
         currentTargetIp = currentProberConfig.target_ip;
     }
+    clients = getVisibleProberClients(clients);
 
     // Group clients by interface name
     const clientsByCard = new Map();
@@ -4243,6 +4298,9 @@ function escapeHtml(str) {
 }
 
 let isScanningNetwork = false;
+let radarSweepAngleDeg = 0;
+let radarSweepRafId = 0;
+const RADAR_SWEEP_SPEED_DEG_PER_SEC = 225;
 let proberTableRenderedOnce = false;
 let lastRenderedClientsSig = '';
 
@@ -4308,7 +4366,11 @@ function pruneDisconnectedTargets(data) {
 async function loadProberStatus(forceScan = false) {
     if (forceScan && isScanningNetwork) return;
     const radarStageEl = document.getElementById('radar-stage');
+    const sweepRotorEl = document.getElementById('radar-sweep-rotor');
     const scanStartMs = forceScan ? performance.now() : 0;
+    const minScanMs = forceScan ? Math.round(1100 + Math.random() * 1100) : 0;
+    const reducedMotion = forceScan && !!(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
     if (forceScan) {
         isScanningNetwork = true;
         if (proberElements.refreshBtn) {
@@ -4320,6 +4382,22 @@ async function loadProberStatus(forceScan = false) {
         if (radarStageEl) {
             radarStageEl.classList.remove('scan-complete');
             radarStageEl.classList.add('is-scanning');
+        }
+        if (radarSweepRafId) {
+            cancelAnimationFrame(radarSweepRafId);
+            radarSweepRafId = 0;
+        }
+        if (sweepRotorEl && !reducedMotion) {
+            sweepRotorEl.style.transform = `rotate(${radarSweepAngleDeg.toFixed(2)}deg)`;
+            let lastTickMs = performance.now();
+            const stepSweep = (nowMs) => {
+                const dtMs = Math.min(80, Math.max(0, nowMs - lastTickMs));
+                lastTickMs = nowMs;
+                radarSweepAngleDeg = (radarSweepAngleDeg + (dtMs / 1000) * RADAR_SWEEP_SPEED_DEG_PER_SEC) % 360;
+                sweepRotorEl.style.transform = `rotate(${radarSweepAngleDeg.toFixed(2)}deg)`;
+                radarSweepRafId = requestAnimationFrame(stepSweep);
+            };
+            radarSweepRafId = requestAnimationFrame(stepSweep);
         }
     }
     try {
@@ -4354,9 +4432,16 @@ async function loadProberStatus(forceScan = false) {
     } finally {
         if (forceScan) {
             const elapsed = performance.now() - scanStartMs;
-            const remaining = Math.max(0, 950 - elapsed);
+            const remaining = Math.max(0, minScanMs - elapsed);
             if (remaining > 0) {
                 await new Promise(resolve => setTimeout(resolve, remaining));
+            }
+            if (radarSweepRafId) {
+                cancelAnimationFrame(radarSweepRafId);
+                radarSweepRafId = 0;
+            }
+            if (sweepRotorEl && !reducedMotion) {
+                sweepRotorEl.style.transform = `rotate(${radarSweepAngleDeg.toFixed(2)}deg)`;
             }
             isScanningNetwork = false;
             if (proberElements.refreshBtn) {
@@ -5595,6 +5680,59 @@ function updateRadarTxEntry(entry, item, pos, H, stateKey, isSelected) {
     }
 }
 
+function renderDeviceListTable(items) {
+    const drawer = document.getElementById('cfr-advanced-drawer');
+    const tbody = document.getElementById('device-table-body');
+    if (!drawer || !tbody || drawer.hidden) return;
+    const selectedMac = (typeof inspectorTargetMac === 'string' ? inspectorTargetMac : '').toLowerCase();
+    tbody.innerHTML = items.map((item, idx) => {
+        const isFall = item.inCapture && ((item.tx && item.tx.wave_detected) || window.__fallModelAlarms?.has(item.mac_key));
+        const isMoving = item.inCapture && !isFall && item.tx && item.tx.presence_status === 'human_moving';
+        const stateKey = !item.inCapture ? 'offline' : isFall ? 'fall' : isMoving ? 'motion' : 'still';
+        const meta = RADAR_STATE_META[stateKey] || RADAR_STATE_META.still || { label: 'Tĩnh', color: '#22D3EE' };
+        const stateLabel = !item.inCapture ? 'Xung quanh' : meta.label;
+        const active = item.inCapture && cfrState.running && item.tx;
+        const energyStr = active && Number.isFinite(Number(item.tx.doppler_energy_db)) ? `${Number(item.tx.doppler_energy_db).toFixed(1)} dB` : '—';
+        const f90Val = item.tx?.doppler_f90_hz ?? item.tx?.f90_hz ?? item.tx?.doppler_velocity_mps;
+        const f90Str = active && Number.isFinite(Number(item.tx.doppler_f90_hz ?? item.tx.f90_hz))
+            ? `${Number(item.tx.doppler_f90_hz ?? item.tx.f90_hz).toFixed(1)} Hz`
+            : (active && Number.isFinite(Number(f90Val)) ? `${Number(f90Val).toFixed(2)} m/s` : '—');
+        const dispName = (typeof getDeviceDisplayName === 'function' ? getDeviceDisplayName(item.mac, item.hostname, item.ip) : null) || item.hostname || `TX ${idx + 1}`;
+        const idStr = item.txIdx >= 0 ? `TX-${String(item.txIdx + 1).padStart(2, '0')}` : '—';
+        const rssiStr = Number.isFinite(item.rssi) ? `${Math.round(item.rssi)} dBm` : '—';
+        return `
+            <tr data-table-mac="${item.mac_key}" class="${selectedMac === item.mac_key ? 'selected-row' : ''}">
+                <td><strong>${dispName}</strong></td>
+                <td class="mono">${idStr}</td>
+                <td class="mono">${item.band || 'Wi-Fi'}</td>
+                <td class="mono">${item.mac} · ${item.ip || '—'}</td>
+                <td class="mono">${rssiStr}</td>
+                <td class="mono">${energyStr}</td>
+                <td class="mono">${f90Str}</td>
+                <td><span class="table-state-pill" style="color:${meta.color}">${stateLabel}</span></td>
+                <td>
+                    <div class="table-action-group">
+                        <button type="button" class="tbl-btn" data-tbl-inspect="${item.mac_key}">Phân tích</button>
+                    </div>
+                </td>
+            </tr>
+        `;
+    }).join('');
+    tbody.querySelectorAll('tr[data-table-mac]').forEach(tr => {
+        tr.onclick = () => {
+            const mk = tr.dataset.tableMac;
+            const node = document.querySelector(`.tx-node[data-mac="${mk}"]`);
+            if (node) node.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+            drawer.hidden = true;
+            const btn = document.getElementById('cfr-drawer-toggle-btn');
+            if (btn) {
+                btn.setAttribute('aria-expanded', 'false');
+                btn.querySelector('span').textContent = 'Chi tiết & Danh sách ▾';
+            }
+        };
+    });
+}
+
 function renderRadarTopology() {
     const svg = document.getElementById('radar-svg');
     const linksLayer = document.getElementById('radar-links-layer');
@@ -5604,7 +5742,7 @@ function renderRadarTopology() {
     const metrics = computeRadarLayoutMetrics();
     renderRadarBackdropAndRouter(metrics);
 
-    const clients = Array.isArray(currentProberConfig?.clients) ? currentProberConfig.clients : [];
+    const clients = getVisibleProberClients(currentProberConfig?.clients);
     const txList = getMultiTxListSnapshot(multiSummaryData);
     const isMulti = cfrState.capture_mode === 'multi';
 
@@ -5712,6 +5850,8 @@ function renderRadarTopology() {
     if (rsMoving) rsMoving.textContent = String(movingCnt);
     if (rsFall) rsFall.textContent = String(fallCnt);
     if (rsNew) rsNew.textContent = String(newCnt);
+
+    renderDeviceListTable(items);
 
     const activeSet = new Set(items.map(it => it.mac_key));
     for (const [k, entry] of radarTxMap.entries()) {
@@ -6037,8 +6177,9 @@ function initRadarAndInspectorControls() {
             drawerEl.hidden = nextHidden;
             drawerBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
             drawerBtn.querySelector('span').textContent = nextHidden
-                ? '⚙ Chi tiết & Danh sách ▾'
-                : '⚙ Chi tiết & Danh sách ▴';
+                ? 'Chi tiết & Danh sách ▾'
+                : 'Chi tiết & Danh sách ▴';
+            if (!nextHidden) renderRadarTopology();
         });
     }
 

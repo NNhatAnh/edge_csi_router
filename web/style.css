@@ -1,14 +1,14 @@
 :root {
     color-scheme: dark;
-    --bg: #000000;               /* Nền đen thuần Pure Black / OLED Dark */
-    --surface: #0a0e17;          /* Nền Panel/Card Obsidian đen bóng */
-    --surface-raised: #101522;   /* Nền khối nổi / hover */
-    --surface-input: #05080f;    /* Nền ô input / select */
-    --border: #162032;           /* Viền xám thép công nghệ tối */
-    --border-subtle: #0f1624;
-    --text: #ffffff;             /* Chữ trắng tinh khiết */
-    --text-secondary: #cbd5e1;
-    --muted: #7e91aa;            /* Chữ phụ màu xanh thép nhạt */
+    --bg: #07111C;               /* Navy Dark chuẩn radar_ui_sim */
+    --surface: #0C1825;          /* Nền Panel */
+    --surface-raised: #101D2B;   /* Nền Card */
+    --surface-input: #07111C;    /* Nền ô input / select */
+    --border: #294052;           /* Viền xanh thép */
+    --border-subtle: rgba(41, 64, 82, 0.58);
+    --text: #F1F5F9;             /* Chữ chính */
+    --text-secondary: #94A3B8;
+    --muted: #94A3B8;            /* Chữ phụ */
     
     /* Hệ màu VNPT & Ocean Blue Accents */
     --vnpt-blue: #0066cc;        /* Xanh dương thương hiệu chuẩn VNPT */
@@ -39,12 +39,12 @@ body {
     min-height: 100vh;
     margin: 0;
     background:
-        radial-gradient(ellipse at 80% -10%, rgba(0, 102, 204, 0.1), transparent 50%),
-        #000000;
+        radial-gradient(ellipse at 55% 0%, rgba(34, 211, 238, 0.05), transparent 52%),
+        #07111C;
     color: var(--text);
-    font-size: 14px;
-    line-height: 1.5;
-    zoom: 0.92;
+    font-size: 13.5px;
+    line-height: 1.45;
+    zoom: 1;
 }
 
 button,
@@ -6303,19 +6303,12 @@ iframe {
 .radar-sweep-rotor {
     transform-origin: 0 0;
     opacity: 0;
-    animation: none;
     transition: opacity 220ms ease;
     will-change: transform, opacity;
 }
 
 .radar-stage.is-scanning .radar-sweep-rotor {
     opacity: 1;
-    animation: radarSweep 2.2s linear infinite;
-}
-
-@keyframes radarSweep {
-    from { transform: rotate(0deg); }
-    to { transform: rotate(360deg); }
 }
 
 /* TX -> RX Signal Links */
@@ -7172,3 +7165,328 @@ iframe {
 }
 
 
+
+/* ============================================================================
+   radar_ui_sim Theme & Layout Alignment (Wi-Fi Sensing, no decorative icons)
+   ============================================================================ */
+.app-shell {
+    min-height: 100vh;
+    background:
+        radial-gradient(ellipse at 55% 0%, rgba(34, 211, 238, 0.05), transparent 52%),
+        #07111C;
+}
+
+.sidebar {
+    width: 224px;
+    padding: 16px 12px 12px;
+    background: #060D16;
+    border-right: 1px solid rgba(41, 64, 82, 0.58);
+    transition: width 240ms cubic-bezier(0.22, 1, 0.36, 1), padding 240ms ease, opacity 200ms ease;
+}
+
+.app-shell.sidebar-collapsed .sidebar {
+    width: 0;
+    padding-left: 0;
+    padding-right: 0;
+    border-right-width: 0;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.main-content {
+    margin-left: 224px;
+    width: calc(100% - 224px);
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+    background: transparent;
+    transition: margin-left 240ms cubic-bezier(0.22, 1, 0.36, 1), width 240ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.app-shell.sidebar-collapsed .main-content {
+    margin-left: 0;
+    width: 100%;
+}
+
+.tab-btn {
+    min-height: 40px;
+    padding: 0 12px;
+    border-radius: 8px;
+    font-size: 13px;
+    color: #94A3B8;
+}
+
+.tab-btn.active {
+    background: linear-gradient(95deg, rgba(0, 114, 206, 0.34), rgba(34, 211, 238, 0.10));
+    border-color: rgba(34, 211, 238, 0.42);
+    color: #F1F5F9;
+    box-shadow: 0 4px 14px rgba(0, 114, 206, 0.18);
+}
+
+.topbar {
+    background: rgba(6, 13, 22, 0.90);
+    border-bottom: 1px solid rgba(41, 64, 82, 0.58);
+    padding: 10px 18px;
+}
+
+.topbar-left-group {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+}
+
+.sidebar-toggle-btn {
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    border: 1px solid rgba(41, 64, 82, 0.65);
+    background: #101D2B;
+    color: #94A3B8;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    font-size: 14px;
+    line-height: 1;
+    transition: all 150ms ease;
+}
+
+.sidebar-toggle-btn:hover {
+    border-color: rgba(34, 211, 238, 0.5);
+    color: #F1F5F9;
+    background: #142436;
+}
+
+.cfr-toolbar-panel {
+    background: rgba(12, 24, 37, 0.92);
+    border: 1px solid rgba(41, 64, 82, 0.58);
+    border-radius: 10px;
+}
+
+.radar-pane {
+    background: #0C1825;
+    border-color: #294052;
+}
+
+.doppler-panel {
+    background: #0C1825;
+    border-color: #294052;
+}
+
+.dp-card, .dp-stft-card {
+    background: #101D2B;
+    border-color: rgba(41, 64, 82, 0.65);
+}
+
+.dp-tx-icon-box {
+    display: none;
+}
+
+@media (max-width: 960px) {
+    .main-content {
+        margin-left: 0;
+        width: 100%;
+    }
+}
+
+/* ============================================================================
+   Device List & Telemetry Overlay Drawer (aligned with radar_ui_sim)
+   ============================================================================ */
+.cfr-toolbar-panel {
+    position: relative;
+    z-index: 45;
+    overflow: visible;
+}
+
+.cfr-drawer-toggle-btn {
+    height: 28px;
+    padding: 0 11px;
+    border-radius: 6px;
+    border: 1px solid #294052;
+    background: #101D2B;
+    color: #94A3B8;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: all 150ms ease;
+}
+
+.cfr-drawer-toggle-btn:hover,
+.cfr-drawer-toggle-btn[aria-expanded="true"] {
+    border-color: rgba(34, 211, 238, 0.5);
+    color: #F1F5F9;
+    background: #142436;
+}
+
+.cfr-advanced-drawer.device-list-drawer {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    right: 0;
+    max-height: 62vh;
+    display: flex;
+    flex-direction: column;
+    background: rgba(12, 24, 37, 0.98);
+    border: 1px solid #294052;
+    border-radius: 10px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.65);
+    backdrop-filter: blur(12px);
+    z-index: 45;
+    overflow: hidden;
+    padding: 0;
+    margin: 0;
+}
+
+.device-list-drawer .drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 11px 16px;
+    border-bottom: 1px solid rgba(41, 64, 82, 0.58);
+    flex-shrink: 0;
+}
+
+.device-list-drawer .drawer-head strong {
+    display: block;
+    font-size: 13.5px;
+    color: #F1F5F9;
+}
+
+.device-list-drawer .drawer-sub {
+    font-size: 11.5px;
+    color: #94A3B8;
+}
+
+.drawer-close-btn {
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    border: 1px solid rgba(41, 64, 82, 0.65);
+    background: #101D2B;
+    color: #94A3B8;
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+}
+
+.drawer-close-btn:hover {
+    border-color: rgba(34, 211, 238, 0.5);
+    color: #F1F5F9;
+    background: #142436;
+}
+
+.drawer-body-scroll {
+    overflow-y: auto;
+    padding: 12px 16px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.device-list-drawer .cfr-telemetry-item {
+    background: #101D2B;
+    border: 1px solid rgba(41, 64, 82, 0.55);
+    border-radius: 8px;
+}
+
+.device-list-drawer .prober-panel,
+.device-list-drawer .prober-card {
+    background: #07111C;
+    border-color: rgba(41, 64, 82, 0.58);
+}
+
+.drawer-table-wrap {
+    overflow: auto;
+    padding: 0 4px 4px;
+}
+
+.device-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+.device-table th {
+    text-align: left;
+    padding: 8px 10px;
+    font-family: "JetBrains Mono", Consolas, monospace;
+    font-size: 10px;
+    color: #94A3B8;
+    border-bottom: 1px solid rgba(41, 64, 82, 0.58);
+    white-space: nowrap;
+}
+
+.device-table td {
+    padding: 8px 10px;
+    border-bottom: 1px solid rgba(41, 64, 82, 0.28);
+    white-space: nowrap;
+    color: #F1F5F9;
+}
+
+.device-table tbody tr {
+    cursor: pointer;
+    transition: background-color 140ms ease;
+}
+
+.device-table tbody tr:hover {
+    background: rgba(34, 211, 238, 0.06);
+}
+
+.device-table tbody tr.selected-row {
+    background: rgba(34, 211, 238, 0.12);
+}
+
+.table-state-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid currentColor;
+}
+
+.table-action-group {
+    display: inline-flex;
+    gap: 5px;
+}
+
+.tbl-btn {
+    padding: 3px 8px;
+    border-radius: 5px;
+    border: 1px solid #294052;
+    background: #07111C;
+    color: #94A3B8;
+    font-size: 10.5px;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.tbl-btn:hover {
+    border-color: #22D3EE;
+    color: #F1F5F9;
+}
+
+.drawer-advanced-details {
+    margin-top: 4px;
+    border-top: 1px solid rgba(41, 64, 82, 0.45);
+    padding-top: 8px;
+}
+
+.drawer-advanced-details > summary {
+    cursor: pointer;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #94A3B8;
+    user-select: none;
+    margin-bottom: 8px;
+}
+
+.drawer-advanced-details > summary:hover {
+    color: #22D3EE;
+}

@@ -6,11 +6,11 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <meta name="theme-color" content="#000000">
     <title>VNPT | Wi-Fi Sensing</title>
-    <link rel="stylesheet" href="/style.css?v=4.2.1">
+    <link rel="stylesheet" href="/style.css?v=4.3.0">
 </head>
 
 <body>
-    <div class="app-shell">
+    <div class="app-shell" id="app-shell">
         <aside class="sidebar">
             <a class="brand" href="/" aria-label="VNPT AI Gateway">
                 <div class="vnpt-logo-wrap">
@@ -64,9 +64,12 @@
 
         <main class="main-content">
             <header class="topbar">
-                <div>
-                    <div class="eyebrow" data-i18n="topbar_eyebrow">ROUTER TELEMETRY <span>/</span> RADAR &amp; DOPPLER MONITOR</div>
-                    <h1 id="page-title">Wi-Fi Sensing</h1>
+                <div class="topbar-left-group">
+                    <button type="button" class="sidebar-toggle-btn" id="sidebar-toggle" title="Thu gọn / mở thanh bên" aria-label="Thu gọn thanh bên" onclick="document.getElementById('app-shell').classList.toggle('sidebar-collapsed')">☰</button>
+                    <div>
+                        <div class="eyebrow" data-i18n="topbar_eyebrow">ROUTER TELEMETRY <span>/</span> RADAR &amp; DOPPLER MONITOR</div>
+                        <h1 id="page-title">Wi-Fi Sensing</h1>
+                    </div>
                 </div>
                 <div class="topbar-actions">
                     <div class="lang-switch" id="lang-switch" aria-label="Language">
@@ -140,15 +143,43 @@
                             </div>
                         </div>
 
-                        <button type="button" class="cfr-drawer-toggle-btn" id="cfr-drawer-toggle-btn" aria-expanded="false">
-                            <span>⚙ Chi tiết &amp; Danh sách ▾</span>
+                        <button type="button" class="cfr-drawer-toggle-btn details-toggle-btn" id="cfr-drawer-toggle-btn" aria-expanded="false">
+                            <span>Chi tiết &amp; Danh sách ▾</span>
                         </button>
                     </div>
                 </div>
 
-                <!-- Ngăn kéo mở rộng: Telemetry & Danh sách trạm Wi-Fi -->
-                <div class="cfr-advanced-drawer" id="cfr-advanced-drawer" hidden>
-                    <div class="cfr-drawer-top-row">
+                <!-- Ngăn kéo mở rộng: Overlay Drawer giống mẫu radar_ui_sim -->
+                <div class="cfr-advanced-drawer device-list-drawer" id="cfr-advanced-drawer" hidden>
+                    <div class="drawer-head">
+                        <div>
+                            <strong>Danh sách thiết bị TX đang giám sát</strong>
+                            <span class="drawer-sub">Chọn thiết bị mục tiêu theo Card Wi-Fi hoặc theo dõi thông số thu thời gian thực</span>
+                        </div>
+                        <button type="button" class="drawer-close-btn" id="cfr-drawer-close" aria-label="Đóng danh sách" onclick="document.getElementById('cfr-advanced-drawer').hidden=true;const b=document.getElementById('cfr-drawer-toggle-btn');if(b){b.setAttribute('aria-expanded','false');b.querySelector('span').textContent='Chi tiết & Danh sách ▾';}">×</button>
+                    </div>
+                    <div class="drawer-body-scroll">
+                        <div class="drawer-table-wrap">
+                            <table class="device-table">
+                                <thead>
+                                    <tr>
+                                        <th>TX</th>
+                                        <th>ID thiết bị</th>
+                                        <th>Băng tần</th>
+                                        <th>MAC / IP</th>
+                                        <th>RSSI</th>
+                                        <th>Năng lượng</th>
+                                        <th>Doppler f<sub>90</sub></th>
+                                        <th>Trạng thái</th>
+                                        <th>Thao tác</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="device-table-body"></tbody>
+                            </table>
+                        </div>
+                        <details class="drawer-advanced-details">
+                            <summary>Thông số thu CSI &amp; Card Wi-Fi chi tiết</summary>
+                            <div class="cfr-drawer-top-row">
                         <div id="cfr-bw-hint" class="cfr-bw-hint" title="Băng thông khả dụng của kênh và thiết bị">
                             <span class="bw-hint-dot"></span>
                             <span class="bw-hint-text">—</span>
@@ -203,6 +234,8 @@
                             </div>
                         </div>
                     </section>
+                        </details>
+                    </div>
                 </div>
 
                 <div class="cfr-error-banner" id="cfr-error-banner" hidden></div>
@@ -337,15 +370,7 @@
                             </div>
 
                             <div class="dp-device-identity">
-                                <div class="dp-tx-icon-box" id="inspector-hero-icon" aria-hidden="true">
-                                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                                        <path d="M4.9 19.1C1 15.2 1 8.8 4.9 4.9"/>
-                                        <path d="M7.8 16.2c-2.3-2.3-2.3-6.1 0-8.5"/>
-                                        <circle cx="12" cy="12" r="2"/>
-                                        <path d="M16.2 7.8c2.3 2.3 2.3 6.1 0 8.5"/>
-                                        <path d="M19.1 4.9C23 8.8 23 15.1 19.1 19"/>
-                                    </svg>
-                                </div>
+                                <div id="inspector-hero-icon" hidden aria-hidden="true"></div>
                                 <div class="dp-device-meta">
                                     <div class="dp-device-title-row">
                                         <h2 id="inspector-device-title">Chưa chọn thiết bị</h2>
@@ -473,7 +498,7 @@
         </main>
     </div>
     <script src="/qrcode.min.js"></script>
-    <script src="/script.js?v=4.2.0"></script>
+    <script src="/script.js?v=4.3.0"></script>
     <script src="/fall-tab.js?v=3"></script>
     <script>if(window.QRCode)new QRCode(document.getElementById('dashboardQR'),{text:location.origin+'/',width:104,height:104});</script>
 </body>

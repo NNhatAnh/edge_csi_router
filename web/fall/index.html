@@ -4,40 +4,61 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Phát hiện ngã · Fall 1.2.1</title>
-<link rel="stylesheet" href="/style.css?v=v121">
-<script defer src="/app.js?v=v121"></script>
+<link rel="stylesheet" href="/style.css?v=v121-smooth1">
+<script defer src="/app.js?v=v121-smooth1"></script>
 </head>
 <body>
-<header>
-<div><strong id="modelTitle">Fall 1.2.1</strong> <span id="status" role="status">Đang kết nối…</span></div>
-<a id="config" target="_top">Chọn TX và điều khiển thu ↗</a>
-</header>
-<div class="gates" role="group" aria-label="Cổng xử lý và chọn model">
-<label class="model-picker"><span>Model</span><select id="modelSelect" aria-label="Chọn model phát hiện ngã" disabled><option value="v121">Fall 1.2.1 (Mặc định · 2.4 GHz BW20)</option><option value="v10">DeFallNet V1.0 (Cũ · 5 GHz 80 MHz)</option></select></label>
-<button role="switch" id="doppler" aria-checked="true" disabled title="Tắt để chạy model trên mọi cửa sổ hợp lệ">Doppler <span></span></button>
-<button role="switch" id="coherence" aria-checked="true" disabled title="Tắt để giữ nguyên xác suất từ model">Coherence <span></span></button>
-<small id="gateStatus" role="status">Đang đọc cấu hình…</small>
+<div class="fm-shell">
+<header class="fm-topbar">
+<div class="fm-topbar-left">
+<strong id="modelTitle">Fall 1.2.1</strong>
+<span id="status" class="fm-status-pill" role="status">Đang kết nối…</span>
+<div id="modeSwitch" class="fm-segmented" role="tablist" aria-label="Chế độ quan sát đa thiết bị">
+<button type="button" data-mode="overlay" role="tab" aria-selected="true" title="Vẽ tất cả TX trên cùng 1 biểu đồ">Tổng hợp</button>
+<button type="button" data-mode="compare" role="tab" aria-selected="false" title="So sánh lưới 2 cột">So sánh</button>
+<button type="button" data-mode="single" role="tab" aria-selected="false" title="Soi chi tiết 1 TX + lịch sử cảnh báo">1 TX</button>
 </div>
-<nav>
-<div id="views" class="group"></div>
-<div class="group"><select id="span" aria-label="Khoảng thời gian"><option value="5">5 giây</option><option selected value="10">10 giây</option><option value="30">30 giây</option><option value="60">60 giây</option></select>
-<button id="pause">Tạm dừng xem</button><button id="latest">Về cuối</button></div>
-</nav>
-<div id="timeline"><span id="left"></span><input type="range" id="seek" min="0" step="0.01" aria-label="Xem cùng thời điểm trên các TX"><span id="right"></span></div>
-<main></main>
-<footer><span id="session"></span> · <span id="footerNote">Đang sử dụng Fall 1.2.1 (tối ưu 2.4 GHz BW20).</span></footer>
-<template>
-<article>
-<div class="head"><b></b><h2></h2><strong></strong></div>
-<div class="meta"></div>
-<h3>Biên độ CSI đã lọc · RMS <output></output></h3>
-<canvas class="signal" aria-label="Biên độ CSI đã lọc theo thời gian"></canvas>
-<section hidden><h3>Phổ Doppler · Hz <small>0 <i></i> 30 dB</small></h3><canvas class="heat" aria-label="Phổ Doppler"></canvas></section>
-<h3>Điểm ngã <output></output></h3>
-<canvas class="score" aria-label="Điểm ngã và ngưỡng cảnh báo"></canvas>
-<div class="key"><span id="threshKey">┄ Ngưỡng 1.31</span> · × Bỏ qua suy luận · <span>– Chưa đủ dữ liệu</span> · <em>▲ Cảnh báo</em></div>
-<div class="stats"></div>
-<details><summary></summary><div class="events"></div></details>
-</article>
-</template>
+</div>
+<div class="fm-topbar-right">
+<label class="fm-model-picker"><span>Model</span><select id="modelSelect" aria-label="Chọn model phát hiện ngã" disabled><option value="v121">Fall 1.2.1 (Mặc định · 2.4 GHz BW20)</option><option value="v10">DeFallNet V1.0 (Cũ · 5 GHz 80 MHz)</option></select></label>
+<button type="button" class="fm-gate-btn" role="switch" id="doppler" aria-checked="true" disabled title="Tắt để chạy model trên mọi cửa sổ hợp lệ"><i class="fm-sw-dot"></i>Doppler <span></span></button>
+<button type="button" class="fm-gate-btn" role="switch" id="coherence" aria-checked="true" disabled title="Tắt để giữ nguyên xác suất từ model"><i class="fm-sw-dot"></i>Coherence <span></span></button>
+<a id="config" class="fm-config-link" target="_top">Chọn TX và điều khiển thu ↗</a>
+</div>
+</header>
+<div class="fm-gate-note"><small id="gateStatus" role="status">Đang đọc cấu hình…</small></div>
+<div class="fm-tx-strip" id="tx-strip" aria-label="Chọn nhanh TX"></div>
+<div class="fm-timeline-card" id="timeline" aria-label="Thanh tua thời gian 60 giây">
+<div class="fm-track-wrap">
+<canvas id="fm-sparkline" aria-label="Đồ thị thu nhỏ điểm ngã 60 giây"></canvas>
+<input type="range" id="seek" min="0" max="60" step="0.05" value="60" aria-label="Xem cùng thời điểm trên các TX">
+<div class="fm-ticks">
+<span id="left">0.0 s</span>
+<span id="tl-hint" class="fm-tl-hint">● Trực tiếp</span>
+<span id="right">0.0 s</span>
+</div>
+</div>
+<div class="fm-tl-controls">
+<div class="fm-tl-row">
+<button type="button" id="pause" class="fm-tl-btn primary">Tạm dừng</button>
+<button type="button" id="step-back" class="fm-tl-btn mono" title="Lùi 1 giây">−1s</button>
+<button type="button" id="step-fwd" class="fm-tl-btn mono" title="Tiến 1 giây">+1s</button>
+<button type="button" id="latest" class="fm-tl-btn" disabled>Về cuối</button>
+</div>
+<div class="fm-tl-row">
+<div class="fm-segmented compact" id="span-btns" role="radiogroup" aria-label="Cửa sổ thời gian">
+<button type="button" data-span="5">5s</button>
+<button type="button" data-span="10" aria-pressed="true">10s</button>
+<button type="button" data-span="30">30s</button>
+<button type="button" data-span="60">60s</button>
+</div>
+</div>
+</div>
+</div>
+<main class="fm-stage" id="fm-stage"></main>
+<footer class="fm-foot">
+<span><span id="session"></span> · <span id="footerNote">Đang sử dụng Fall 1.2.1 (tối ưu 2.4 GHz BW20).</span></span>
+<span class="fm-foot-key"><span id="threshKey">┄ Ngưỡng 1.31</span> · ● Điểm suy luận · <em>▲ Cảnh báo</em> · Nhấp/kéo biểu đồ hoặc chốt đỏ để tua</span>
+</footer>
+</div>
 </body></html>

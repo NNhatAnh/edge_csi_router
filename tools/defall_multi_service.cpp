@@ -1,4 +1,4 @@
-// Standalone DeFallNet V1.0 service for up to two targets on one raw CFR stream.
+// Standalone DeFallNet V1.0 service for up to ten targets on one raw CFR stream.
 #include "csi_parser.hpp"
 #include "fall/alarm_merge.hpp"
 #include "fall/fall_detector.hpp"
@@ -32,7 +32,7 @@
 
 namespace {
 
-constexpr size_t kMaxLinks = 2;
+constexpr size_t kMaxLinks = 10;
 constexpr size_t kMaxEvents = 50;
 
 struct Options {
@@ -1145,7 +1145,7 @@ bool parseArgs(int argc, char **argv, Options &o) {
             std::string mac = next();
             if (!normalizeMac(mac) || o.replay_macs.size() == kMaxLinks ||
                 std::find(o.replay_macs.begin(), o.replay_macs.end(), mac) != o.replay_macs.end()) {
-                std::fprintf(stderr, "--mac requires up to two distinct colon-separated MAC addresses\n");
+                std::fprintf(stderr, "--mac requires up to ten distinct colon-separated MAC addresses\n");
                 return false;
             }
             o.replay_macs.push_back(std::move(mac));
