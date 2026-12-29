@@ -1008,7 +1008,6 @@ bool MotionDetector::stepDopplerWindow() {
     const auto &sos_hp = high_rate ? sos_hp2_250_ : sos_hp2_100_;
     const auto &sos_bp = high_rate ? sos_bp_250_ : sos_bp_100_;
 
-    std::vector<double> tone_pb(n_tones_use * n_fine_bins * n_frames, 0.0);
     for (size_t f = 0; f < n_tones_use; ++f) {
         const std::vector<double> hp = sosfiltfiltVec(sos_hp, a_doppler[f]);
         const std::vector<double> bp = sosfiltfiltVec(sos_bp, a_doppler[f]);
@@ -1033,26 +1032,12 @@ bool MotionDetector::stepDopplerWindow() {
                 const size_t k = k_min + ki;
                 const double fk = static_cast<double>(k) * df_fine;
                 if (fk > max_frequency_hz_ + 1.0e-6) continue;
-                tone_pb[(f * n_fine_bins + ki) * n_frames + ti] =
-                    (fft_re[k] * fft_re[k] + fft_im[k] * fft_im[k]) * scale_sq;
+                pb_fine[ki * n_frames + ti] += (fft_re[k] * fft_re[k] + fft_im[k] * fft_im[k]) * scale_sq;
             }
         }
     }
-    // Trimmed mean across tones (drop top 20% noisy/faded tones so a few bad tones cannot dominate).
-    const size_t keep_tones = (n_tones_use >= 5) ? std::max<size_t>(1, (n_tones_use * 4) / 5) : n_tones_use;
-    std::vector<double> tone_vals(n_tones_use, 0.0);
-    for (size_t ki = 0; ki < n_fine_bins; ++ki) {
-        for (size_t ti = 0; ti < n_frames; ++ti) {
-            if (!eval_frame[ti]) continue;
-            for (size_t f = 0; f < n_tones_use; ++f)
-                tone_vals[f] = tone_pb[(f * n_fine_bins + ki) * n_frames + ti];
-            std::nth_element(tone_vals.begin(), tone_vals.begin() + keep_tones - 1, tone_vals.end());
-            double sum_keep = 0.0;
-            for (size_t f = 0; f < keep_tones; ++f)
-                sum_keep += tone_vals[f];
-            pb_fine[ki * n_frames + ti] = sum_keep / static_cast<double>(keep_tones);
-        }
-    }
+    for (double &v : pb_fine)
+        v /= static_cast<double>(n_tones_use);
 
     // Chỉ chia trung bình cho đúng các bin hợp lệ <= min(45.5, max_frequency_hz_) để tránh tụt năng lượng giả khi cadence < 90 Hz
     size_t low_band_count = 0;
