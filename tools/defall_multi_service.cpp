@@ -29,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -186,6 +187,60 @@ bool normalizeMac(std::string &mac) {
     return true;
 }
 
+std::string urlDecode(const std::string &s) {
+    std::string out;
+    out.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == '+') {
+            out.push_back(' ');
+        } else if (s[i] == '%' && i + 2 < s.size() &&
+                   std::isxdigit(static_cast<unsigned char>(s[i + 1])) &&
+                   std::isxdigit(static_cast<unsigned char>(s[i + 2]))) {
+            const char hex[3] = {s[i + 1], s[i + 2], '\0'};
+            out.push_back(static_cast<char>(std::strtoul(hex, nullptr, 16)));
+            i += 2;
+        } else {
+            out.push_back(s[i]);
+        }
+    }
+    return out;
+}
+
+std::string formValue(const std::string &body, const std::string &key) {
+    size_t pos = 0;
+    while (pos <= body.size()) {
+        size_t amp = body.find('&', pos);
+        if (amp == std::string::npos)
+            amp = body.size();
+        const size_t eq = body.find('=', pos);
+        if (eq != std::string::npos && eq < amp &&
+            urlDecode(body.substr(pos, eq - pos)) == key) {
+            return urlDecode(body.substr(eq + 1, amp - eq - 1));
+        }
+        if (amp == body.size())
+            break;
+        pos = amp + 1;
+    }
+    return "";
+}
+
+bool parseRoleStrict(const std::string &raw, fall::TxElevation &out) {
+    const std::string s = lower(raw);
+    if (s == "auto") {
+        out = fall::TxElevation::Auto;
+        return true;
+    }
+    if (s == "high") {
+        out = fall::TxElevation::High;
+        return true;
+    }
+    if (s == "low") {
+        out = fall::TxElevation::Low;
+        return true;
+    }
+    return false;
+}
+
 std::vector<std::string> jsonTargets(const std::string &js) {
     std::vector<std::string> targets;
     size_t pos = jsonValue(js, "targets");
@@ -221,6 +276,7 @@ struct ShadowEventRecord {
     float fall_score = 0.0f;
     bool blocked = false;
     fall::ShadowInspect inspect{};
+    fall::FusedShadowMetrics fused{};
 };
 
 struct Link {
@@ -239,14 +295,29 @@ struct Link {
 
     mutable std::mutex shadow_m;
     fall::ShadowMetrics last_shadow{};
+    fall::FusedShadowMetrics last_shadow_fused{};
     bool last_shadow_from_alarm = false;
     bool last_shadow_blocked = false;
     double last_shadow_eval_t = -1.0;
     std::deque<ShadowEventRecord> shadow_events;
 };
 
+std::string shadowFusedJson(const fall::FusedShadowMetrics &f, bool configured = false) {
+    std::ostringstream oss;
+    oss << std::fixed
+        << "{\"active\":" << (f.active ? "true" : "false")
+        << ",\"configured\":" << (configured ? "true" : "false")
+        << ",\"pass\":" << (f.pass ? "true" : "false")
+        << ",\"score\":" << std::setprecision(4) << f.score
+        << ",\"low_score\":" << std::setprecision(4) << f.low_score
+        << ",\"high_block\":" << std::setprecision(4) << f.high_block
+        << ",\"high_clear\":" << std::setprecision(4) << f.high_clear << "}";
+    return oss.str();
+}
+
 std::string shadowJsonFor(const Link &link, bool replay_mode) {
     fall::ShadowMetrics sm;
+    fall::FusedShadowMetrics fused{};
     bool from_alarm = false;
     bool blocked = false;
     const double now_t = replay_mode ? link.shadow.lastTime() : monoSec();
@@ -256,6 +327,7 @@ std::string shadowJsonFor(const Link &link, bool replay_mode) {
                                   (now_t - link.last_shadow_eval_t) <= 8.0;
         if (recent_alarm) {
             sm = link.last_shadow;
+            fused = link.last_shadow_fused;
             from_alarm = true;
             blocked = link.last_shadow_blocked;
         }
@@ -263,9 +335,11 @@ std::string shadowJsonFor(const Link &link, bool replay_mode) {
     if (!from_alarm && now_t > 0.0) {
         sm = link.shadow.latestPreview(now_t);
     }
+    const fall::TxElevation role = sm.ready ? sm.role : link.shadow.elevation();
     std::ostringstream oss;
     oss << std::fixed << std::setprecision(4)
         << "{\"ready\":" << (sm.ready ? "true" : "false")
+        << ",\"role\":\"" << fall::txElevationToString(role) << "\""
         << ",\"score\":" << sm.score
         << ",\"rssi_drop_db\":" << std::setprecision(2) << sm.rssi_drop_db
         << ",\"los_drop\":" << std::setprecision(3) << sm.los_drop
@@ -274,10 +348,66 @@ std::string shadowJsonFor(const Link &link, bool replay_mode) {
         << ",\"from_alarm\":" << (from_alarm ? "true" : "false")
         << ",\"blocked\":" << (blocked ? "true" : "false")
         << ",\"blocked_count\":" << link.shadow_blocked.load()
+        << ",\"fused\":" << shadowFusedJson(fused, fused.active)
         << ",\"pre_samples\":" << sm.pre_samples
         << ",\"post_samples\":" << sm.post_samples << "}";
     return oss.str();
 }
+
+struct ShadowHub {
+    // Leaf lock shared only to evaluate peer High/Low links without acquiring g_cap.m.
+    // updateLinks() clears this table before destroying any Link (~Link() joins detector worker).
+    std::mutex m;
+    std::vector<Link *> links;
+
+    void setLinks(std::vector<Link *> next) {
+        std::lock_guard<std::mutex> lk(m);
+        links = std::move(next);
+    }
+
+    fall::FusedShadowMetrics evaluateFusion(const Link *self, const fall::ShadowMetrics &self_sm,
+                                            double t_peak) {
+        if (!self_sm.ready || self_sm.role == fall::TxElevation::Auto)
+            return {};
+        std::lock_guard<std::mutex> lk(m);
+        bool have_peer = false;
+        fall::ShadowMetrics best_peer{};
+        float best_rank = -1.0f;
+        for (Link *peer : links) {
+            if (!peer || peer == self)
+                continue;
+            const fall::TxElevation pr = peer->shadow.elevation();
+            if (self_sm.role == fall::TxElevation::Low && pr != fall::TxElevation::High)
+                continue;
+            if (self_sm.role == fall::TxElevation::High && pr != fall::TxElevation::Low)
+                continue;
+            const fall::ShadowMetrics pm = peer->shadow.evaluate(t_peak);
+            if (!pm.ready)
+                continue;
+            const float rank = (pr == fall::TxElevation::Low)
+                                   ? pm.score
+                                   : (std::abs(pm.rssi_drop_db) + pm.tone_shift * 10.0f);
+            if (!have_peer || rank > best_rank) {
+                have_peer = true;
+                best_peer = pm;
+                best_rank = rank;
+            }
+        }
+        if (!have_peer)
+            return {};
+        return (self_sm.role == fall::TxElevation::Low)
+                   ? fall::ShadowTracker::fuseHighLow(self_sm, best_peer)
+                   : fall::ShadowTracker::fuseHighLow(best_peer, self_sm);
+    }
+};
+
+struct StoppedShadowLink {
+    std::string mac;
+    uint64_t shadow_blocked = 0;
+    double anchor_t = -1.0;
+    fall::ShadowArchive archive;
+    std::deque<ShadowEventRecord> events;
+};
 
 struct Capture {
     // Status, link ownership and ingest counters share this lock. Detector callbacks never take it.
@@ -289,6 +419,8 @@ struct Capture {
     std::string links_model;
     std::vector<std::string> targets;
     std::vector<std::unique_ptr<Link>> links;
+    std::vector<StoppedShadowLink> stopped_shadow_links;
+    std::unordered_map<std::string, fall::TxElevation> role_by_mac;
     uint64_t policy_gen = 0;
 };
 
@@ -314,6 +446,7 @@ constexpr std::pair<const char *, ParserStat> kParserStats[] = {
 };
 
 Capture g_cap;
+ShadowHub g_shadow_hub;
 Ingest g_in;
 std::atomic<unsigned> g_gates{fall::Doppler | fall::Coherence};
 fall::FallDetector g_idle;
@@ -425,6 +558,7 @@ void updateLinks(const Options &o, Events &events) {
                                      [&](const auto &link) { return link && link->mac == mac; });
         next.push_back(it == g_cap.links.end() ? nullptr : std::move(*it));
     }
+    g_shadow_hub.setLinks({});
     g_cap.links.clear();  // Stop departed workers before starting replacements.
     g_cap.links_model = g_cap.active_model;
     const std::string mpath = modelPathFor(o, g_cap.active_model);
@@ -433,6 +567,8 @@ void updateLinks(const Options &o, Events &events) {
             continue;
         auto link = std::make_unique<Link>(keys[i]);
         link->replay_mode = !o.replay.empty();
+        if (const auto it = g_cap.role_by_mac.find(keys[i]); it != g_cap.role_by_mac.end())
+            link->shadow.setElevation(it->second);
         std::string err;
         if (!link->detector.init(mpath, detectorConfig(o), err)) {
             std::fprintf(stderr, "[defall_multi] cannot load %s for %s: %s\n", mpath.c_str(),
@@ -454,11 +590,14 @@ void updateLinks(const Options &o, Events &events) {
             }
             const fall::ShadowInspect si = ptr->shadow.inspect(t_peak);
             const fall::ShadowMetrics &sm = si.metrics;
+            const fall::FusedShadowMetrics fused = g_shadow_hub.evaluateFusion(ptr, sm, t_peak);
             const bool shadow_gate_on = (g_gates.load() & fall::Shadow) != 0;
-            const bool blocked = shadow_gate_on && sm.ready && !sm.pass;
+            const bool eval_pass = fused.active ? fused.pass : sm.pass;
+            const bool blocked = shadow_gate_on && sm.ready && !eval_pass;
             {
                 std::lock_guard<std::mutex> lk(ptr->shadow_m);
                 ptr->last_shadow = sm;
+                ptr->last_shadow_fused = fused;
                 ptr->last_shadow_from_alarm = true;
                 ptr->last_shadow_blocked = blocked;
                 ptr->last_shadow_eval_t = now_t;
@@ -469,14 +608,16 @@ void updateLinks(const Options &o, Events &events) {
                 ev.fall_score = r.score;
                 ev.blocked = blocked;
                 ev.inspect = si;
+                ev.fused = fused;
                 ptr->shadow_events.push_back(std::move(ev));
                 while (ptr->shadow_events.size() > 20)
                     ptr->shadow_events.pop_front();
             }
             if (blocked) {
                 ++ptr->shadow_blocked;
-                std::printf("[defall_multi] SHADOW_FILTERED mac=%s t=%.2f fall_score=%.3f shadow=%.3f tone=%.2f rssi_drop=%.2fdB\n",
-                            ptr->mac.c_str(), r.end, r.score, sm.score, sm.tone_shift, sm.rssi_drop_db);
+                std::printf("[defall_multi] SHADOW_FILTERED mac=%s role=%s t=%.2f fall_score=%.3f shadow=%.3f fused=%.3f(active=%d) tone=%.2f rssi_drop=%.2fdB\n",
+                            ptr->mac.c_str(), fall::txElevationToString(sm.role), r.end, r.score,
+                            sm.score, fused.score, fused.active ? 1 : 0, sm.tone_shift, sm.rssi_drop_db);
                 std::fflush(stdout);
                 return false;
             }
@@ -495,9 +636,14 @@ void updateLinks(const Options &o, Events &events) {
         link->detector.start();
         next[i] = std::move(link);
     }
-    for (auto &link : next)
-        if (link)
+    std::vector<Link *> active_ptrs;
+    for (auto &link : next) {
+        if (link) {
+            active_ptrs.push_back(link.get());
             g_cap.links.push_back(std::move(link));
+        }
+    }
+    g_shadow_hub.setLinks(std::move(active_ptrs));
 }
 
 std::string shadowInspectJson(const fall::ShadowInspect &si) {
@@ -505,6 +651,7 @@ std::string shadowInspectJson(const fall::ShadowInspect &si) {
     std::ostringstream oss;
     oss << std::fixed
         << "{\"ready\":" << (m.ready ? "true" : "false")
+        << ",\"role\":\"" << fall::txElevationToString(m.role) << "\""
         << ",\"score\":" << std::setprecision(4) << m.score
         << ",\"rssi_drop_db\":" << std::setprecision(2) << m.rssi_drop_db
         << ",\"los_drop\":" << std::setprecision(3) << m.los_drop
@@ -526,7 +673,193 @@ std::string shadowInspectJson(const fall::ShadowInspect &si) {
     return oss.str();
 }
 
-std::string shadowDetailLocked(bool running) {
+void captureStoppedShadowsLocked() {
+    g_cap.stopped_shadow_links.clear();
+    for (const auto &link : g_cap.links) {
+        if (!link)
+            continue;
+        StoppedShadowLink sl;
+        sl.mac = link->mac;
+        sl.shadow_blocked = link->shadow_blocked.load();
+        sl.archive = link->shadow.exportArchive();
+        sl.anchor_t = link->replay_mode ? link->shadow.lastTime() : monoSec();
+        if (sl.anchor_t <= 0.0)
+            sl.anchor_t = sl.archive.last_t;
+        {
+            std::lock_guard<std::mutex> lk(link->shadow_m);
+            sl.events = link->shadow_events;
+        }
+        g_cap.stopped_shadow_links.push_back(std::move(sl));
+    }
+}
+
+fall::FusedShadowMetrics fusedShadowAtLocked(const std::string &self_mac, fall::TxElevation self_role,
+                                             const fall::ShadowMetrics &self_sm, double t_peak) {
+    bool has_low_role = (self_role == fall::TxElevation::Low);
+    bool has_high_role = (self_role == fall::TxElevation::High);
+    bool have_low_ready = (self_role == fall::TxElevation::Low && self_sm.ready);
+    bool have_high_ready = (self_role == fall::TxElevation::High && self_sm.ready);
+    fall::ShadowMetrics best_low = have_low_ready ? self_sm : fall::ShadowMetrics{};
+    fall::ShadowMetrics best_high = have_high_ready ? self_sm : fall::ShadowMetrics{};
+    float best_low_score = have_low_ready ? self_sm.score : -1.0f;
+    float best_high_rank = have_high_ready
+                               ? (std::abs(self_sm.rssi_drop_db) + self_sm.tone_shift * 10.0f)
+                               : -1.0f;
+
+    auto considerPeer = [&](const std::string &mac, fall::TxElevation pr, const fall::ShadowMetrics &pm) {
+        if (mac == self_mac)
+            return;
+        if (pr == fall::TxElevation::Low) {
+            has_low_role = true;
+            if (pm.ready && (!have_low_ready || pm.score > best_low_score)) {
+                have_low_ready = true;
+                best_low = pm;
+                best_low_score = pm.score;
+            }
+        } else if (pr == fall::TxElevation::High) {
+            has_high_role = true;
+            if (pm.ready) {
+                const float rank = std::abs(pm.rssi_drop_db) + pm.tone_shift * 10.0f;
+                if (!have_high_ready || rank > best_high_rank) {
+                    have_high_ready = true;
+                    best_high = pm;
+                    best_high_rank = rank;
+                }
+            }
+        }
+    };
+
+    if (!g_cap.links.empty()) {
+        for (const auto &link : g_cap.links) {
+            if (!link)
+                continue;
+            const fall::TxElevation pr = link->shadow.elevation();
+            const fall::ShadowMetrics pm = (t_peak > 0.0) ? link->shadow.evaluate(t_peak) : fall::ShadowMetrics{};
+            considerPeer(link->mac, pr, pm);
+        }
+    } else {
+        for (const auto &sl : g_cap.stopped_shadow_links) {
+            const fall::ShadowMetrics pm =
+                (t_peak > 0.0) ? fall::ShadowTracker::evaluateArchive(sl.archive, t_peak) : fall::ShadowMetrics{};
+            considerPeer(sl.mac, sl.archive.role, pm);
+        }
+    }
+    if (!have_low_ready || !have_high_ready)
+        return {};
+    (void)has_low_role;
+    (void)has_high_role;
+    return fall::ShadowTracker::fuseHighLow(best_low, best_high);
+}
+
+std::string shadowDetailLocked(bool running, double span_s = 18.0) {
+    span_s = std::clamp(span_s, 18.0, fall::ShadowTracker::kHistorySpanS);
+    const size_t max_pts = (span_s > 65.0) ? 420 : ((span_s > 25.0) ? 240 : 120);
+
+    bool has_low_role = false, has_high_role = false;
+    bool have_low_ready = false, have_high_ready = false;
+    fall::ShadowMetrics best_low{}, best_high{};
+    float best_low_score = -1.0f, best_high_rank = -1.0f;
+    double top_anchor = 0.0;
+
+    std::ostringstream links_out;
+    bool first = true;
+
+    auto emitLink = [&](const std::string &mac, fall::TxElevation link_role, uint64_t blocked_cnt,
+                        double now_t, double min_rel, const fall::ShadowInspect &live_insp_in,
+                        const std::vector<fall::ShadowSeriesPoint> &series,
+                        const std::deque<ShadowEventRecord> &evs) {
+        if (link_role == fall::TxElevation::Low) has_low_role = true;
+        if (link_role == fall::TxElevation::High) has_high_role = true;
+        if (now_t > top_anchor) top_anchor = now_t;
+
+        fall::ShadowInspect live_insp = live_insp_in;
+        live_insp.metrics.role = link_role;
+        if (live_insp.metrics.ready) {
+            if (link_role == fall::TxElevation::Low && (!have_low_ready || live_insp.metrics.score > best_low_score)) {
+                have_low_ready = true;
+                best_low = live_insp.metrics;
+                best_low_score = live_insp.metrics.score;
+            }
+            if (link_role == fall::TxElevation::High) {
+                const float rank = std::abs(live_insp.metrics.rssi_drop_db) + live_insp.metrics.tone_shift * 10.0f;
+                if (!have_high_ready || rank > best_high_rank) {
+                    have_high_ready = true;
+                    best_high = live_insp.metrics;
+                    best_high_rank = rank;
+                }
+            }
+        }
+        links_out << (first ? "" : ",") << "{\"mac\":\"" << escapeJsonString(mac)
+                  << "\",\"role\":\"" << fall::txElevationToString(link_role) << "\""
+                  << ",\"shadow_blocked\":" << blocked_cnt
+                  << ",\"t_anchor\":" << std::setprecision(4) << now_t
+                  << ",\"min_rel\":" << std::setprecision(2) << min_rel
+                  << ",\"inspect\":" << shadowInspectJson(live_insp)
+                  << ",\"series\":[";
+        for (size_t i = 0; i < series.size(); ++i) {
+            const auto &p = series[i];
+            links_out << (i ? "," : "") << "[" << std::setprecision(2) << (p.t_s - now_t)
+                      << "," << std::setprecision(2) << p.rssi_dbm
+                      << "," << std::setprecision(3) << p.los_ratio
+                      << "," << std::setprecision(3) << p.score
+                      << "," << std::setprecision(3) << p.tone_shift << "]";
+        }
+        links_out << "],\"events\":[";
+        bool first_ev = true;
+        for (const auto &ev : evs) {
+            links_out << (first_ev ? "" : ",") << "{\"t_rel\":" << std::setprecision(2) << (ev.t_peak_s - now_t)
+                      << ",\"wall_ms\":" << ev.wall_ms
+                      << ",\"fall_score\":" << std::setprecision(3) << ev.fall_score
+                      << ",\"blocked\":" << (ev.blocked ? "true" : "false")
+                      << ",\"inspect\":" << shadowInspectJson(ev.inspect)
+                      << ",\"fused\":" << shadowFusedJson(ev.fused, ev.fused.active) << "}";
+            first_ev = false;
+        }
+        links_out << "]}";
+        first = false;
+    };
+
+    if (!g_cap.links.empty()) {
+        for (const auto &link : g_cap.links) {
+            const double now_t = link->replay_mode ? link->shadow.lastTime() : monoSec();
+            const auto bounds = link->shadow.timeBounds();
+            const double min_rel = (now_t > 0.0 && bounds.first >= 0.0)
+                                       ? std::max(-span_s, std::min(0.0, bounds.first - now_t))
+                                       : 0.0;
+            const fall::ShadowInspect live_insp =
+                (now_t > 0.0) ? link->shadow.latestInspect(now_t) : fall::ShadowInspect{};
+            const auto series = (now_t > 0.0) ? link->shadow.recentSeries(now_t, span_s, max_pts)
+                                              : std::vector<fall::ShadowSeriesPoint>{};
+            std::deque<ShadowEventRecord> evs;
+            {
+                std::lock_guard<std::mutex> lk(link->shadow_m);
+                evs = link->shadow_events;
+            }
+            emitLink(link->mac, link->shadow.elevation(), link->shadow_blocked.load(),
+                     now_t, min_rel, live_insp, series, evs);
+        }
+    } else if (!running && !g_cap.stopped_shadow_links.empty()) {
+        for (const auto &sl : g_cap.stopped_shadow_links) {
+            const double now_t = (sl.anchor_t > 0.0) ? sl.anchor_t : sl.archive.last_t;
+            const double first_t = sl.archive.samples.empty() ? now_t : sl.archive.samples.front().t_s;
+            const double min_rel = (now_t > 0.0)
+                                       ? std::max(-span_s, std::min(0.0, first_t - now_t))
+                                       : 0.0;
+            const fall::ShadowInspect live_insp =
+                (now_t > 0.0) ? fall::ShadowTracker::inspectArchive(sl.archive, now_t - 4.5)
+                              : fall::ShadowInspect{};
+            const auto series = (now_t > 0.0) ? fall::ShadowTracker::archiveSeries(sl.archive, now_t, span_s, max_pts)
+                                              : std::vector<fall::ShadowSeriesPoint>{};
+            emitLink(sl.mac, sl.archive.role, sl.shadow_blocked,
+                     now_t, min_rel, live_insp, series, sl.events);
+        }
+    }
+
+    const fall::FusedShadowMetrics fused =
+        (have_low_ready && have_high_ready)
+            ? fall::ShadowTracker::fuseHighLow(best_low, best_high)
+            : fall::FusedShadowMetrics{};
+
     std::ostringstream out;
     out << std::fixed
         << "{\"session_id\":\"" << escapeJsonString(g_cap.session_id)
@@ -534,50 +867,18 @@ std::string shadowDetailLocked(bool running) {
         << ",\"active_model\":\"" << escapeJsonString(g_cap.active_model)
         << "\",\"shadow_gate\":" << ((g_gates.load() & fall::Shadow) ? "true" : "false")
         << ",\"threshold\":" << std::setprecision(2) << fall::ShadowTracker::kDefaultThreshold
-        << ",\"links\":[";
-    bool first = true;
-    for (const auto &link : g_cap.links) {
-        const double now_t = link->replay_mode ? link->shadow.lastTime() : monoSec();
-        const fall::ShadowInspect live_insp = (now_t > 0.0) ? link->shadow.latestInspect(now_t) : fall::ShadowInspect{};
-        const auto series = (now_t > 0.0) ? link->shadow.recentSeries(now_t, 18.0, 120)
-                                          : std::vector<fall::ShadowSeriesPoint>{};
-        std::deque<ShadowEventRecord> evs;
-        {
-            std::lock_guard<std::mutex> lk(link->shadow_m);
-            evs = link->shadow_events;
-        }
-        out << (first ? "" : ",") << "{\"mac\":\"" << escapeJsonString(link->mac)
-            << "\",\"shadow_blocked\":" << link->shadow_blocked.load()
-            << ",\"inspect\":" << shadowInspectJson(live_insp)
-            << ",\"series\":[";
-        for (size_t i = 0; i < series.size(); ++i) {
-            const auto &p = series[i];
-            out << (i ? "," : "") << "[" << std::setprecision(2) << (p.t_s - now_t)
-                << "," << std::setprecision(2) << p.rssi_dbm
-                << "," << std::setprecision(3) << p.los_ratio
-                << "," << std::setprecision(3) << p.score
-                << "," << std::setprecision(3) << p.tone_shift << "]";
-        }
-        out << "],\"events\":[";
-        bool first_ev = true;
-        for (const auto &ev : evs) {
-            out << (first_ev ? "" : ",") << "{\"t_rel\":" << std::setprecision(2) << (ev.t_peak_s - now_t)
-                << ",\"wall_ms\":" << ev.wall_ms
-                << ",\"fall_score\":" << std::setprecision(3) << ev.fall_score
-                << ",\"blocked\":" << (ev.blocked ? "true" : "false")
-                << ",\"inspect\":" << shadowInspectJson(ev.inspect) << "}";
-            first_ev = false;
-        }
-        out << "]}";
-        first = false;
-    }
-    out << "]}";
+        << ",\"span_s\":" << std::setprecision(1) << span_s
+        << ",\"max_span_s\":" << std::setprecision(1) << fall::ShadowTracker::kHistorySpanS
+        << ",\"t_anchor\":" << std::setprecision(4) << top_anchor
+        << ",\"fused\":" << shadowFusedJson(fused, has_low_role && has_high_role)
+        << ",\"links\":[" << links_out.str() << "]}";
     return out.str();
 }
 
 // g_cap.m protects link lifetimes. Retain the final display buffer on stop
 // without retaining workers or touching the detector decision path.
-std::string traceLocked(bool running) {
+std::string traceLocked(bool running, double trace_s = -1.0) {
+    const double want_s = (trace_s > 0.0) ? std::clamp(trace_s, 12.0, 60.0) : (running ? 12.0 : 60.0);
     std::ostringstream out;
     out << "{\"session_id\":\"" << escapeJsonString(g_cap.session_id)
         << "\",\"running\":" << (running ? "true" : "false")
@@ -586,7 +887,7 @@ std::string traceLocked(bool running) {
     for (const auto &link : g_cap.links) {
         out << (first ? "" : ",") << "{\"mac\":\"" << escapeJsonString(link->mac)
             << "\",\"shadow\":" << shadowJsonFor(*link, link->replay_mode)
-            << ",\"snapshot\":" << link->detector.snapshotJson(running ? 12.0 : 60.0) << "}";
+            << ",\"snapshot\":" << link->detector.snapshotJson(want_s) << "}";
         first = false;
     }
     out << "]}";
@@ -614,11 +915,13 @@ void statusLoop(const Options &o, Events &events) {
                     ++g_cap.policy_gen;
                 if (!running && g_cap.running) {
                     g_cap.stopped_trace = traceLocked(false);
-                    g_cap.stopped_shadow = shadowDetailLocked(false);
+                    captureStoppedShadowsLocked();
+                    g_cap.stopped_shadow = shadowDetailLocked(false, 60.0);
                 }
                 if (running && sid != g_cap.session_id) {
                     g_cap.stopped_trace.clear();
                     g_cap.stopped_shadow.clear();
+                    g_cap.stopped_shadow_links.clear();
                     g_cap.links.clear();
                 }
                 g_cap.running = running;
@@ -1190,7 +1493,17 @@ void handleClient(int fd, const Options &o, Events &events) {
         }
         body = plain;
     }
-    const std::string path = target.substr(0, target.find('?'));
+    const size_t qpos = target.find('?');
+    const std::string path = target.substr(0, qpos);
+    const std::string query = (qpos == std::string::npos) ? "" : target.substr(qpos + 1);
+    auto parseQueryDouble = [&](const std::string &key, double def_val) -> double {
+        const std::string raw = formValue(query, key);
+        if (raw.empty())
+            return def_val;
+        char *endp = nullptr;
+        const double v = std::strtod(raw.c_str(), &endp);
+        return (endp != raw.c_str() && std::isfinite(v)) ? v : def_val;
+    };
     std::string out;
 
     if (path == "/api/fall/model") {
@@ -1206,6 +1519,7 @@ void handleClient(int fd, const Options &o, Events &events) {
                     g_cap.active_model = want;
                     g_cap.stopped_trace.clear();
                     g_cap.stopped_shadow.clear();
+                    g_cap.stopped_shadow_links.clear();
                     updateLinks(o, events);
                     std::printf("[defall_multi] switched active model -> %s\n", want.c_str());
                     std::fflush(stdout);
@@ -1241,14 +1555,101 @@ void handleClient(int fd, const Options &o, Events &events) {
         }
     } else if (path == "/api/fall/trace" && method == "GET") {
         std::lock_guard<std::mutex> lk(g_cap.m);
+        const double trace_s = parseQueryDouble("trace_s", -1.0);
         out = response("200 OK", "application/json; charset=utf-8",
                        !g_cap.running && !g_cap.stopped_trace.empty()
-                           ? g_cap.stopped_trace : traceLocked(g_cap.running));
+                           ? g_cap.stopped_trace : traceLocked(g_cap.running, trace_s));
     } else if (path == "/api/fall/shadow" && method == "GET") {
         std::lock_guard<std::mutex> lk(g_cap.m);
-        out = response("200 OK", "application/json; charset=utf-8",
-                       !g_cap.running && !g_cap.stopped_shadow.empty()
-                           ? g_cap.stopped_shadow : shadowDetailLocked(g_cap.running));
+        const double span_s = parseQueryDouble("span", 18.0);
+        const bool have_archives = !g_cap.links.empty() || !g_cap.stopped_shadow_links.empty();
+        std::string payload = (!g_cap.running && !g_cap.stopped_shadow.empty() && !have_archives)
+                                  ? g_cap.stopped_shadow
+                                  : shadowDetailLocked(g_cap.running, span_s);
+        out = response("200 OK", "application/json; charset=utf-8", payload);
+    } else if (path == "/api/fall/shadow/inspect" && method == "GET") {
+        std::string mac = formValue(query, "mac");
+        const double t_rel = parseQueryDouble("t_rel", 0.0);
+        const double anchor_q = parseQueryDouble("anchor", -1.0);
+        if (!normalizeMac(mac)) {
+            out = response("400 Bad Request", "text/plain", "invalid mac");
+        } else {
+            std::lock_guard<std::mutex> lk(g_cap.m);
+            bool found = false;
+            double now_t = -1.0;
+            fall::TxElevation role = fall::TxElevation::Auto;
+            fall::ShadowInspect insp{};
+            if (!g_cap.links.empty()) {
+                for (const auto &link : g_cap.links) {
+                    if (link && link->mac == mac) {
+                        found = true;
+                        role = link->shadow.elevation();
+                        now_t = (anchor_q > 0.0)
+                                    ? anchor_q
+                                    : (link->replay_mode ? link->shadow.lastTime() : monoSec());
+                        insp = (now_t > 0.0) ? link->shadow.inspect(now_t + t_rel) : fall::ShadowInspect{};
+                        break;
+                    }
+                }
+            } else {
+                for (const auto &sl : g_cap.stopped_shadow_links) {
+                    if (sl.mac == mac) {
+                        found = true;
+                        role = sl.archive.role;
+                        now_t = (anchor_q > 0.0) ? anchor_q : sl.anchor_t;
+                        insp = (now_t > 0.0)
+                                   ? fall::ShadowTracker::inspectArchive(sl.archive, now_t + t_rel)
+                                   : fall::ShadowInspect{};
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                out = response("404 Not Found", "text/plain", "link not found");
+            } else {
+                const double t_peak = (now_t > 0.0) ? (now_t + t_rel) : -1.0;
+                const fall::FusedShadowMetrics fused =
+                    (t_peak > 0.0) ? fusedShadowAtLocked(mac, role, insp.metrics, t_peak)
+                                   : fall::FusedShadowMetrics{};
+                std::ostringstream oss;
+                oss << std::fixed
+                    << "{\"ok\":true,\"mac\":\"" << escapeJsonString(mac)
+                    << "\",\"t_rel\":" << std::setprecision(2) << t_rel
+                    << ",\"t_peak\":" << std::setprecision(4) << t_peak
+                    << ",\"inspect\":" << shadowInspectJson(insp)
+                    << ",\"fused\":" << shadowFusedJson(fused, fused.active) << "}";
+                out = response("200 OK", "application/json; charset=utf-8", oss.str());
+            }
+        }
+    } else if (path == "/api/fall/shadow_role") {
+        if (method != "POST") {
+            out = response("405 Method Not Allowed", "text/plain", "method");
+        } else if (head.find("\r\nx-fall-control: 1") == std::string::npos) {
+            out = response("403 Forbidden", "text/plain", "missing control header");
+        } else {
+            std::string mac = formValue(body, "mac");
+            const std::string role_str = formValue(body, "role");
+            fall::TxElevation role = fall::TxElevation::Auto;
+            if (!normalizeMac(mac) || !parseRoleStrict(role_str, role)) {
+                out = response("400 Bad Request", "text/plain", "invalid mac or role");
+            } else {
+                std::lock_guard<std::mutex> lk(g_cap.m);
+                g_cap.role_by_mac[mac] = role;
+                for (auto &link : g_cap.links) {
+                    if (link && link->mac == mac)
+                        link->shadow.setElevation(role);
+                }
+                for (auto &sl : g_cap.stopped_shadow_links) {
+                    if (sl.mac == mac)
+                        sl.archive.role = role;
+                }
+                const bool have_archives = !g_cap.links.empty() || !g_cap.stopped_shadow_links.empty();
+                std::string payload = (!g_cap.running && !g_cap.stopped_shadow.empty() && !have_archives)
+                                          ? g_cap.stopped_shadow
+                                          : shadowDetailLocked(g_cap.running, 60.0);
+                out = response("200 OK", "application/json; charset=utf-8", payload);
+            }
+        }
     } else if (path == "/api/fall" || path == "/api/fall/live" || path == "/api/fall/links") {
         out = response("200 OK", "application/json; charset=utf-8",
                        liveJson(o, events, path == "/api/fall/live", path == "/api/fall/links"));

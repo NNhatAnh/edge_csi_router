@@ -19,6 +19,9 @@
     let logVisible = false;
     let lastSampleSec = -1;
     let prevShadowPass = false;
+    const motionByMac = new Map();
+    let selectedLogMac = '';
+    let forceBackfill = true;
 
     function loadState() {
         try {
@@ -207,10 +210,27 @@
         }
         .fl-motion-canvas {
             width: 100%;
-            height: 54px;
+            height: 76px;
             display: block;
             border-radius: 6px;
             background: #07111C;
+        }
+        .fl-section-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 10px;
+            flex-wrap: wrap;
+        }
+        .fl-tx-select {
+            height: 26px;
+            padding: 0 8px;
+            border-radius: 6px;
+            border: 1px solid #294052;
+            background: #101D2B;
+            color: #E2E8F0;
+            font-family: "JetBrains Mono", Consolas, monospace;
+            font-size: 11px;
         }
 
         .fl-table-wrap { overflow-x: auto; }
@@ -304,7 +324,13 @@
         </section>
 
         <section class="fl-section-card">
-            <div class="fl-section-title">Mức chuyển động, 30 giây gần nhất</div>
+            <div class="fl-section-head">
+                <div class="fl-section-title">Mức chuyển động, 30 giây gần nhất</div>
+                <div style="display:flex;align-items:center;gap:8px">
+                    <span class="fl-meta-txt" id="fl-motion-span">—</span>
+                    <select class="fl-tx-select" id="fl-tx-select" aria-label="Chọn TX hiển thị chuyển động"></select>
+                </div>
+            </div>
             <canvas class="fl-motion-canvas" id="fl-motion-canvas"></canvas>
         </section>
 
@@ -327,7 +353,7 @@
         </section>
 
         <section class="fl-section-card">
-            <div class="fl-section-title">Các chuyển động gần đây</div>
+            <div class="fl-section-title">Nhật ký sự kiện (khi Model báo ngã hoặc kết thúc lượt bấm động tác)</div>
             <div class="fl-table-wrap fl-recent-scroll">
                 <table class="fl-table">
                     <thead>
@@ -336,7 +362,7 @@
                             <th>Model</th>
                             <th>Điểm</th>
                             <th>Độ phủ bóng</th>
-                            <th>Điểm</th>
+                            <th>Điểm (dRSSI · dLoS · tone)</th>
                             <th>Kết quả cuối</th>
                             <th>Thực tế</th>
                         </tr>
@@ -351,7 +377,55 @@
     // ------------------------------------------------------------------------
     // 3. Action Press & Export Controls
     // ------------------------------------------------------------------------
+    function fmtShadowDetail(insp) {
+        if (!insp || !insp.ready) return '—';
+        const s = typeof insp.score === 'number' ? insp.score.toFixed(2) : '—';
+        const rd = typeof insp.rssi_drop_db === 'number' ? insp.rssi_drop_db.toFixed(2) : '—';
+        const ld = typeof insp.los_drop === 'number' ? insp.los_drop.toFixed(3) : '—';
+        const ts = typeof insp.tone_shift === 'number' ? Math.round(insp.tone_shift * 100) + '%' : '—';
+        return `${s} (${rd}dB · ${ld} · ${ts})`;
+    }
+
+    function finalizeUnloggedTrials(forceLast = false) {
+        const now = Date.now();
+        const cur = getCurrentLinkSnapshot();
+        let changed = false;
+        for (let i = 0; i < state.trials.length; i++) {
+            const tr = state.trials[i];
+            if (tr.logged) continue;
+            const isLast = i === state.trials.length - 1;
+            const expired = (now - tr.pressWallMs) > TRIAL_WINDOW_MS;
+            if (!isLast || forceLast || expired) {
+                tr.logged = true;
+                changed = true;
+                state.logs.unshift({
+                    wall_ms: now,
+                    model_alarm: false,
+                    model_score_str: cur ? fmtScore(cur.score, cur.logit) : '—',
+                    shadow_ready: cur ? cur.shadowReady : false,
+                    shadow_pass: cur ? (cur.shadowPass || tr.shadowHit) : tr.shadowHit,
+                    shadow_score_str: cur && cur.shadowScore != null ? cur.shadowScore.toFixed(2) : '—',
+                    shadow_detail: cur ? fmtShadowDetail({
+                        ready: cur.shadowReady,
+                        score: cur.shadowScore,
+                        rssi_drop_db: cur.rssiDrop,
+                        los_drop: cur.toneShift != null ? cur.losDrop : null,
+                        tone_shift: cur.toneShift
+                    }) : '—',
+                    blocked: false,
+                    final_alarm: false,
+                    actual: tr.type
+                });
+            }
+        }
+        if (changed) {
+            if (state.logs.length > MAX_LOGS) state.logs.length = MAX_LOGS;
+            saveState();
+        }
+    }
+
     function triggerActionPress(type) {
+        finalizeUnloggedTrials(true);
         const cur = getCurrentLinkSnapshot();
         const sessionSec = cur ? Math.max(0, (cur.t || 0) - (cur.t0 || 0)) : 0;
         state.trials.push({
@@ -361,11 +435,13 @@
             pressSessionSec: sessionSec,
             modelHit: false,
             shadowHit: false,
-            finalHit: false
+            finalHit: false,
+            logged: false
         });
         saveState();
         updatePressUI();
         renderCountTable();
+        renderLogTable();
     }
 
     panel.querySelectorAll('.fl-press-btn').forEach(btn => {
@@ -389,13 +465,13 @@
     };
 
     document.getElementById('fl-btn-export').onclick = () => {
-        const header = ['Luc', 'Model', 'Diem_Model', 'Do_phu_bong', 'Diem_Phu_bong', 'Ket_qua_cuoi', 'Thuc_te'];
+        const header = ['Luc', 'Model', 'Diem_Model', 'Do_phu_bong', 'Chi_tiet_Phu_bong', 'Ket_qua_cuoi', 'Thuc_te'];
         const rows = state.logs.map(item => [
             fmtTime(item.wall_ms),
             item.model_alarm ? 'Nghi nga' : 'Khong phai nga',
             item.model_score_str || '',
             item.shadow_ready ? (item.shadow_pass ? 'Co phu bong' : 'Khong phu bong') : 'Chua du mau',
-            item.shadow_score_str || '',
+            item.shadow_detail || item.shadow_score_str || '',
             item.final_alarm ? 'Bao nga' : (item.blocked ? 'Khong bao nga (Bi chan)' : 'Khong bao nga'),
             gtLabel(item.actual)
         ]);
@@ -479,6 +555,58 @@
         }
     }
 
+    function ingestTraceMotion(tr) {
+        const traceLinks = Array.isArray(tr?.links) ? tr.links : [];
+        for (const tl of traceLinks) {
+            const mac = (tl.mac || '').toUpperCase();
+            const snap = tl.snapshot || {};
+            const incoming = Array.isArray(snap.filtered) ? snap.filtered : [];
+            const sess = typeof snap.session === 'number' ? snap.session : -1;
+            let entry = motionByMac.get(mac);
+            if (!entry) {
+                entry = { session: sess, rows: [] };
+                motionByMac.set(mac, entry);
+            }
+            if (sess !== entry.session) {
+                entry.session = sess;
+                entry.rows = [];
+            }
+            if (!incoming.length) continue;
+            if (entry.rows.length && incoming[0][0] < entry.rows[entry.rows.length - 1][0] - 1.0 &&
+                incoming[incoming.length - 1][0] < entry.rows[entry.rows.length - 1][0] - 1.0) {
+                entry.rows = [];
+            }
+            let lastT = entry.rows.length ? entry.rows[entry.rows.length - 1][0] : -1e30;
+            for (const pt of incoming) {
+                if (!Array.isArray(pt) || pt.length < 2) continue;
+                if (pt[0] > lastT + 1e-6) {
+                    entry.rows.push([pt[0], pt[1]]);
+                    lastT = pt[0];
+                }
+            }
+            if (entry.rows.length) {
+                const cutoff = entry.rows[entry.rows.length - 1][0] - 35.0;
+                while (entry.rows.length && entry.rows[0][0] < cutoff) {
+                    entry.rows.shift();
+                }
+            }
+        }
+    }
+
+    function needsMotionBackfill() {
+        if (forceBackfill) return true;
+        const traceLinks = Array.isArray(lastTrace?.links) ? lastTrace.links : [];
+        if (!lastTrace?.running || !traceLinks.length) return false;
+        const mac = selectedLogMac || (traceLinks[0].mac || '').toUpperCase();
+        const entry = motionByMac.get(mac);
+        const tl = traceLinks.find(x => (x.mac || '').toUpperCase() === mac) || traceLinks[0];
+        const snap = tl?.snapshot || {};
+        const sessionDur = Math.max(0, (snap.t || 0) - (snap.t0 || 0));
+        if (!entry || entry.rows.length < 2) return sessionDur > 13.0;
+        const span = entry.rows[entry.rows.length - 1][0] - entry.rows[0][0];
+        return sessionDur > 14.0 && span < 27.5;
+    }
+
     function getCurrentLinkSnapshot() {
         const traceLinks = Array.isArray(lastTrace?.links) ? lastTrace.links : [];
         const shadowLinks = Array.isArray(lastShadow?.links) ? lastShadow.links : [];
@@ -486,7 +614,27 @@
         const shadowGate = Boolean(lastShadow?.shadow_gate);
         const shadowThresh = typeof lastShadow?.threshold === 'number' ? lastShadow.threshold : 0.45;
 
-        let best = null;
+        const macs = traceLinks.map(tl => (tl.mac || '').toUpperCase()).filter(Boolean);
+        if (!selectedLogMac || !macs.includes(selectedLogMac)) {
+            selectedLogMac = macs[0] || '';
+        }
+        const txSel = document.getElementById('fl-tx-select');
+        if (txSel) {
+            const curOpts = Array.from(txSel.options).map(o => o.value);
+            if (curOpts.join(',') !== macs.join(',')) {
+                txSel.replaceChildren();
+                macs.forEach((m, idx) => {
+                    const opt = document.createElement('option');
+                    opt.value = m;
+                    opt.textContent = `TX ${idx + 1} · ${m}`;
+                    txSel.appendChild(opt);
+                });
+            }
+            if (selectedLogMac && txSel.value !== selectedLogMac) txSel.value = selectedLogMac;
+            txSel.hidden = macs.length <= 1;
+        }
+
+        let chosen = null;
         for (const tl of traceLinks) {
             const mac = (tl.mac || '').toUpperCase();
             const snap = tl.snapshot || {};
@@ -499,34 +647,50 @@
             const shadowPass = Boolean(insp.pass);
             const blocked = shadowGate && shadowReady && !shadowPass;
             const finalAlarm = modelAlarm && !blocked;
+            const buffered = motionByMac.get(mac)?.rows || (Array.isArray(snap.filtered) ? snap.filtered : []);
 
-            if (!best || (finalAlarm && !best.finalAlarm) || ((score ?? -999) > (best.score ?? -999))) {
-                best = {
-                    mac,
-                    logit,
-                    tau: snap.tau,
-                    t: snap.t || 0,
-                    t0: snap.t0 || 0,
-                    rateHz: snap.rate_hz || 0,
-                    filtered: Array.isArray(snap.filtered) ? snap.filtered : [],
-                    score,
-                    modelAlarm,
-                    shadowGate,
-                    shadowThresh,
-                    shadowReady,
-                    shadowPass,
-                    shadowScore: typeof insp.score === 'number' ? insp.score : null,
-                    blocked,
-                    finalAlarm,
-                    running: Boolean(lastTrace?.running)
-                };
+            const item = {
+                mac,
+                logit,
+                tau: snap.tau,
+                t: snap.t || 0,
+                t0: snap.t0 || 0,
+                rateHz: snap.rate_hz || 0,
+                filtered: buffered,
+                score,
+                modelAlarm,
+                shadowGate,
+                shadowThresh,
+                shadowReady,
+                shadowPass,
+                shadowScore: typeof insp.score === 'number' ? insp.score : null,
+                rssiDrop: typeof insp.rssi_drop_db === 'number' ? insp.rssi_drop_db : null,
+                losDrop: typeof insp.los_drop === 'number' ? insp.los_drop : null,
+                toneShift: typeof insp.tone_shift === 'number' ? insp.tone_shift : null,
+                blocked,
+                finalAlarm,
+                running: Boolean(lastTrace?.running)
+            };
+            if (mac === selectedLogMac) {
+                chosen = item;
+                break;
             }
+            if (!chosen) chosen = item;
         }
-        return best;
+        return chosen;
+    }
+
+    const txSelectEl = document.getElementById('fl-tx-select');
+    if (txSelectEl) {
+        txSelectEl.onchange = () => {
+            selectedLogMac = (txSelectEl.value || '').toUpperCase();
+            renderAll();
+        };
     }
 
     function drawMotionChart(cur) {
         const canvas = document.getElementById('fl-motion-canvas');
+        const spanEl = document.getElementById('fl-motion-span');
         if (!canvas) return;
         const w = canvas.clientWidth, h = canvas.clientHeight;
         if (w < 60 || h < 20) return;
@@ -541,28 +705,67 @@
         ctx.fillStyle = '#07111C';
         ctx.fillRect(0, 0, w, h);
 
+        const padL = 8, padR = 8, padT = 6, padB = 18;
+        const pw = Math.max(20, w - padL - padR);
+        const ph = Math.max(14, h - padT - padB);
+
         const rows = cur?.filtered || [];
         if (rows.length < 2) {
+            if (spanEl) spanEl.textContent = 'Đang tích lũy dữ liệu…';
+            ctx.fillStyle = '#64748B';
+            ctx.font = '11px "Inter", sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText('Chờ dữ liệu chuyển động…', w / 2, h / 2 - 4);
             ctx.restore();
             return;
         }
+
         const tEnd = rows[rows.length - 1][0];
-        const tStart = tEnd - 30;
+        const tStart = tEnd - 30.0;
+        const actualSpan = Math.min(30.0, Math.max(0, tEnd - Math.max(tStart, rows[0][0])));
+        if (spanEl) {
+            spanEl.textContent = `Đang vẽ ${actualSpan.toFixed(1)}/30.0 giây`;
+        }
+
+        const xOf = t => padL + ((Math.max(tStart, Math.min(tEnd, t)) - tStart) / 30.0) * pw;
+        ctx.strokeStyle = 'rgba(41, 64, 82, 0.45)';
+        ctx.lineWidth = 1;
+        ctx.font = '10px "JetBrains Mono", monospace';
+        ctx.fillStyle = '#64748B';
+        ctx.textBaseline = 'top';
+        for (const rel of [-30, -15, 0]) {
+            const x = xOf(tEnd + rel);
+            ctx.beginPath();
+            ctx.moveTo(x, padT);
+            ctx.lineTo(x, padT + ph);
+            ctx.stroke();
+            ctx.textAlign = rel === -30 ? 'left' : (rel === 0 ? 'right' : 'center');
+            ctx.fillText(rel === 0 ? 'Hiện tại' : `${rel}s`, x, padT + ph + 3);
+        }
+
         let maxV = 0.05;
         for (const r of rows) if (r[0] >= tStart && r[1] > maxV) maxV = r[1];
 
         ctx.strokeStyle = '#38BDF8';
-        ctx.lineWidth = 1.6;
+        ctx.lineWidth = 1.8;
         ctx.beginPath();
-        let started = false;
+        let firstX = null, lastX = null;
         for (const r of rows) {
             if (r[0] < tStart) continue;
-            const x = ((r[0] - tStart) / 30) * w;
-            const y = h - 4 - (r[1] / maxV) * (h - 10);
-            if (!started) { ctx.moveTo(x, y); started = true; }
+            const x = xOf(r[0]);
+            const y = padT + ph - (r[1] / maxV) * (ph - 2);
+            if (firstX == null) { ctx.moveTo(x, y); firstX = x; }
             else ctx.lineTo(x, y);
+            lastX = x;
         }
         ctx.stroke();
+        if (firstX != null && lastX != null) {
+            ctx.lineTo(lastX, padT + ph);
+            ctx.lineTo(firstX, padT + ph);
+            ctx.closePath();
+            ctx.fillStyle = 'rgba(56, 189, 248, 0.12)';
+            ctx.fill();
+        }
         ctx.restore();
     }
 
@@ -656,7 +859,7 @@
                 <td class="${item.model_alarm ? 'fl-txt-fall' : 'fl-txt-muted'}">${item.model_alarm ? 'Nghi ngã' : 'Không phải ngã'}</td>
                 <td class="mono">${item.model_score_str || '—'}</td>
                 <td class="${item.shadow_ready ? (item.shadow_pass ? 'fl-txt-pass' : 'fl-txt-warn') : 'fl-txt-muted'}">${!item.shadow_ready ? 'Chưa đủ mẫu' : (item.shadow_pass ? 'Có phủ bóng' : 'Không phủ bóng')}</td>
-                <td class="mono">${item.shadow_score_str || '—'}</td>
+                <td class="mono">${item.shadow_detail || item.shadow_score_str || '—'}</td>
                 <td class="${item.final_alarm ? 'fl-txt-fall' : (item.blocked ? 'fl-txt-warn' : 'fl-txt-muted')}">${item.final_alarm ? 'Báo ngã' : (item.blocked ? 'Không (Bị chặn)' : 'Không báo ngã')}</td>
                 <td class="${item.actual ? (isFallAction(item.actual) ? 'fl-txt-fall' : 'fl-txt-pass') : 'fl-txt-muted'}">${gtLabel(item.actual)}</td>
             </tr>
@@ -687,13 +890,16 @@
 
     async function pollEvaluation() {
         try {
+            const traceUrl = needsMotionBackfill() ? '/api/fall/trace?trace_s=32' : '/api/fall/trace';
             const [tr, sh] = await Promise.all([
-                fetchJson('/api/fall/trace'),
+                fetchJson(traceUrl),
                 fetchJson('/api/fall/shadow')
             ]);
             lastTrace = tr;
             lastShadow = sh;
             lastPollError = false;
+            forceBackfill = false;
+            ingestTraceMotion(tr);
 
             const sid = sh.session_id || tr.session_id || '';
             const logit = (sh.active_model || tr.active_model) === 'v121';
@@ -712,6 +918,7 @@
                             const insp = ev.inspect || {};
                             attributeHit('model');
                             if (!ev.blocked) attributeHit('final');
+                            if (act) act.logged = true;
                             state.logs.unshift({
                                 wall_ms: ev.wall_ms || Date.now(),
                                 model_alarm: true,
@@ -719,6 +926,7 @@
                                 shadow_ready: Boolean(insp.ready),
                                 shadow_pass: Boolean(insp.pass),
                                 shadow_score_str: typeof insp.score === 'number' ? insp.score.toFixed(2) : '—',
+                                shadow_detail: fmtShadowDetail(insp),
                                 blocked: Boolean(ev.blocked),
                                 final_alarm: !ev.blocked,
                                 actual: act ? act.type : ''
@@ -729,32 +937,16 @@
             }
             seededEvents = true;
 
-            // 2. Attribute shadow rising edge
+            // 2. Attribute shadow rising edge & finalize expired trials that had no model alarm
             if (cur && cur.running) {
                 if (cur.shadowReady && cur.shadowPass && !prevShadowPass) {
                     attributeHit('shadow');
                 }
                 prevShadowPass = Boolean(cur.shadowReady && cur.shadowPass);
-
-                // 3. Periodic 1s live sample row (like "Các chuyển động gần đây")
-                const secFloor = Math.floor(cur.t);
-                if (secFloor > lastSampleSec && cur.score != null) {
-                    lastSampleSec = secFloor;
-                    state.logs.unshift({
-                        wall_ms: Date.now(),
-                        model_alarm: cur.modelAlarm,
-                        model_score_str: fmtScore(cur.score, cur.logit),
-                        shadow_ready: cur.shadowReady,
-                        shadow_pass: cur.shadowPass,
-                        shadow_score_str: cur.shadowScore != null ? cur.shadowScore.toFixed(2) : '—',
-                        blocked: cur.blocked,
-                        final_alarm: cur.finalAlarm,
-                        actual: act ? act.type : ''
-                    });
-                }
             } else {
                 prevShadowPass = false;
             }
+            finalizeUnloggedTrials(false);
 
             if (state.logs.length > MAX_LOGS) state.logs.length = MAX_LOGS;
             saveState();

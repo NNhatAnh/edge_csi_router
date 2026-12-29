@@ -142,6 +142,142 @@
 }
 .sh-ev-pill.alarm { background: rgba(239, 68, 68, 0.16); color: #FCA5A5; border: 1px solid rgba(239, 68, 68, 0.45); }
 .sh-ev-pill.blocked { background: rgba(245, 158, 11, 0.16); color: #FCD34D; border: 1px solid rgba(245, 158, 11, 0.45); }
+.sh-role-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    flex-shrink: 0;
+}
+.sh-role-left {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+}
+.sh-role-group {
+    display: inline-flex;
+    gap: 4px;
+    background: var(--bg-card);
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--border-soft);
+}
+.sh-role-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 8px;
+    border-radius: 5px;
+    cursor: pointer;
+}
+.sh-role-btn:hover { color: var(--text-primary); }
+.sh-role-btn.active {
+    background: rgba(34, 211, 238, 0.16);
+    color: #67E8F9;
+    box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.45);
+}
+.sh-role-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.sh-fused-pill {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--border-soft);
+    background: var(--bg-card);
+    color: var(--text-secondary);
+}
+.sh-fused-pill.pass {
+    color: #86EFAC;
+    border-color: rgba(34, 197, 94, 0.45);
+    background: rgba(34, 197, 94, 0.10);
+}
+.sh-fused-pill.block {
+    color: #FCD34D;
+    border-color: rgba(245, 158, 11, 0.45);
+    background: rgba(245, 158, 11, 0.10);
+}
+.sh-tx-role {
+    font-family: var(--font-mono);
+    font-size: 9.5px;
+    padding: 1px 5px;
+    border-radius: 999px;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    color: var(--text-secondary);
+}
+.sh-tx-role.high { color: #38BDF8; border-color: rgba(56, 189, 248, 0.45); }
+.sh-tx-role.low { color: #34D399; border-color: rgba(52, 211, 153, 0.45); }
+.sh-replay-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 10px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+    flex-shrink: 0;
+}
+.sh-span-grp, .sh-trans-grp {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    background: var(--bg-card);
+    padding: 2px;
+    border-radius: 7px;
+    border: 1px solid var(--border-soft);
+}
+.sh-mini-btn {
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 4px 7px;
+    border-radius: 5px;
+    cursor: pointer;
+}
+.sh-mini-btn:hover:not(:disabled) { color: var(--text-primary); background: rgba(148, 163, 184, 0.12); }
+.sh-mini-btn.active {
+    background: rgba(34, 211, 238, 0.16);
+    color: #67E8F9;
+    box-shadow: inset 0 0 0 1px rgba(34, 211, 238, 0.45);
+}
+.sh-mini-btn.play-on {
+    background: rgba(34, 197, 94, 0.18);
+    color: #86EFAC;
+}
+.sh-mini-btn:disabled { opacity: 0.4; cursor: not-allowed; }
+.sh-scrub-wrap {
+    flex: 1;
+    min-width: 170px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.sh-scrub-range {
+    flex: 1;
+    accent-color: #22D3EE;
+    cursor: pointer;
+    height: 5px;
+}
+.sh-scrub-lbl {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: #E2E8F0;
+    min-width: 145px;
+    text-align: right;
+}
 @media (max-width: 980px) {
     .fm-shell { height: auto; min-height: 100vh; overflow-y: auto; }
     .sh-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -149,7 +285,7 @@
     .sh-canvas-box { min-height: 170px; }
 }
 </style>
-<script defer src="/shadow.js?v=1"></script>
+<script defer src="/shadow.js?v=3"></script>
 </head>
 <body>
 <div class="fm-shell">
@@ -170,6 +306,36 @@
 
     <div class="fm-gate-note" id="sh-note">Đang đọc dữ liệu Trước (-4.0..-1.5s) và Sau (+1.8..+4.3s) trên luồng CSI 40–50 Hz…</div>
     <div class="fm-tx-strip" id="sh-tx-strip" aria-label="Chọn TX quan sát"></div>
+    <div class="sh-role-bar">
+        <div class="sh-role-left">
+            <span>Vị trí đặt TX đang chọn (<b id="sh-role-tx">—</b>):</span>
+            <div class="sh-role-group" id="sh-role-group" role="group" aria-label="Độ cao đặt TX">
+                <button type="button" class="sh-role-btn" data-role="auto">Tự động (có hướng)</button>
+                <button type="button" class="sh-role-btn" data-role="high">Đặt Cao (~1.2m)</button>
+                <button type="button" class="sh-role-btn" data-role="low">Đặt Thấp (~0.3m)</button>
+            </div>
+        </div>
+        <span class="sh-fused-pill" id="sh-fused-pill">Ghép Cao + Thấp: Chưa kích hoạt (chọn 1 TX Cao &amp; 1 TX Thấp)</span>
+    </div>
+    <div class="sh-replay-bar">
+        <div class="sh-span-grp" id="sh-span-grp" title="Độ dài trục thời gian hiển thị">
+            <button type="button" class="sh-mini-btn active" data-span="18">18s</button>
+            <button type="button" class="sh-mini-btn" data-span="60">60s</button>
+            <button type="button" class="sh-mini-btn" data-span="120">120s</button>
+        </div>
+        <button type="button" class="fm-gate-btn" id="sh-replay-btn" title="Đóng băng mốc thời gian và tua lại tối đa 120 giây">⏪ Tua lại</button>
+        <div class="sh-trans-grp">
+            <button type="button" class="sh-mini-btn" id="sh-step-m5" title="Lùi 5 giây">⏮ -5s</button>
+            <button type="button" class="sh-mini-btn" id="sh-step-m05" title="Lùi 0.5 giây">◀ -0.5s</button>
+            <button type="button" class="sh-mini-btn" id="sh-play-btn" title="Phát tự động vùng đã ghi">▶ Phát</button>
+            <button type="button" class="sh-mini-btn" id="sh-step-p05" title="Tới 0.5 giây">+0.5s ▶</button>
+            <button type="button" class="sh-mini-btn" id="sh-step-p5" title="Tới 5 giây">+5s ⏭</button>
+        </div>
+        <div class="sh-scrub-wrap">
+            <input type="range" class="sh-scrub-range" id="sh-scrub" min="-18" max="0" step="0.1" value="-4.5" aria-label="Tua lại theo giây">
+            <span class="sh-scrub-lbl" id="sh-scrub-lbl">Trực tiếp (-4.5s)</span>
+        </div>
+    </div>
 
     <section class="sh-kpi-grid">
         <div class="sh-kpi-card" id="sh-card-score">
@@ -198,7 +364,7 @@
         <div class="sh-col">
             <article class="sh-chart-card">
                 <div class="sh-chart-head">
-                    <strong>1. Độ phủ bóng &amp; Độ lệch phổ theo thời gian (18 giây gần nhất)</strong>
+                    <strong id="sh-c1-title">1. Độ phủ bóng &amp; Độ lệch phổ theo thời gian (18 giây gần nhất)</strong>
                     <small><span style="color:#22D3EE">● Score (%)</span> · <span style="color:#F59E0B">● ΔTone (%)</span> · <span style="color:#EF4444">▲ Mốc ngã</span> · <span style="color:#94A3B8">┄ Ngưỡng 32%</span></small>
                 </div>
                 <div class="sh-canvas-box"><canvas id="sh-cv-score"></canvas></div>
