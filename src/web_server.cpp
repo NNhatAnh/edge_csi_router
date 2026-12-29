@@ -2809,17 +2809,24 @@ std::string WebServer::buildMultiSummaryJson() const {
             }
         }
 
-        if (s.live) ++live_count;
-        if (s.motion_calibrated) any_calibrated = true;
-        if (s.presence_status == "human_moving") any_moving = true;
-        if (s.wave_detected || s.macro_activity == "waving") any_waving = true;
-        if (s.doppler_energy_db > max_energy_db && s.doppler_energy_db >= 0.25f) {
-            max_energy_db = s.doppler_energy_db;
-            dom_doppler_hz = s.doppler_hz;
-            dom_mac = s.mac_upper;
-            dom_name = s.hostname.empty() ? s.mac_upper : s.hostname;
+        if (!s.live) {
+            s.presence_status = "offline";
+            s.macro_activity = "none";
+            s.wave_detected = false;
         }
-        if (s.motion_score > max_motion_score) max_motion_score = s.motion_score;
+        if (s.live) {
+            ++live_count;
+            if (s.motion_calibrated) any_calibrated = true;
+            if (s.presence_status == "human_moving") any_moving = true;
+            if (s.wave_detected || s.macro_activity == "waving") any_waving = true;
+            if (s.doppler_energy_db > max_energy_db && s.doppler_energy_db >= 0.25f) {
+                max_energy_db = s.doppler_energy_db;
+                dom_doppler_hz = s.doppler_hz;
+                dom_mac = s.mac_upper;
+                dom_name = s.hostname.empty() ? s.mac_upper : s.hostname;
+            }
+            if (s.motion_score > max_motion_score) max_motion_score = s.motion_score;
+        }
         s.delta_energy = std::max(0.05, static_cast<double>(s.doppler_energy_db));
         sum_delta += s.delta_energy;
         snaps.push_back(std::move(s));
