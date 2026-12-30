@@ -481,6 +481,19 @@ size_t MotionDetector::getShared100HzWindow(double span_s, std::vector<SharedFro
     return out.size();
 }
 
+void MotionDetector::getEnergyTrace(double since_s, double span_s,
+                                    std::vector<std::pair<double, float>> &out) const {
+    out.clear();
+    if (trace_cols_.empty()) return;
+    // Overlapping STFT windows can add a column behind the last shared CSI row.
+    // Resend one window step; the receiver deduplicates by column timestamp.
+    const double cutoff = std::max(trace_cols_.back().t - span_s, since_s - kStepS);
+    for (const auto &col : trace_cols_) {
+        if (col.t >= cutoff && std::isfinite(col.energy_db))
+            out.emplace_back(col.t, col.energy_db);
+    }
+}
+
 bool MotionDetector::isMotionGateOpen(float gate_db, double span_s) const {
     if (trace_cols_.empty())
         return false;

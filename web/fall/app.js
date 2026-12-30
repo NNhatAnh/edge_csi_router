@@ -33,7 +33,7 @@ let rmsYBoundsCache = new Map();   // mac -> { lo, hi }
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const clock = t => Math.max(0, t - origin).toFixed(1) + ' s';
-const isLogitModel = s => s?.score_unit === 'logit' || activeModel === 'v121';
+const isLogitModel = s => s?.score_unit === 'logit' || ['v131', 'v13_10s'].includes(activeModel);
 const fmtScore = (v, logit) => v == null || !Number.isFinite(v) ? '—' : (logit ? v.toFixed(2) : (v * 100).toFixed(1) + '%');
 const rawEnd = () => Math.max(origin, ...tracks.map(a => Number.isFinite(a.snap?.t) ? a.snap.t : origin));
 const displayEndNow = () => (frozen || !running || offline || !tracks.length) ? rawEnd() : Math.max(origin, smoothEnd);
@@ -60,7 +60,7 @@ function roundRectPath(ctx, x, y, w, h, r) {
 }
 
 // Keep 1 anchor point immediately before `start` and 1 immediately after `endT`
-// so sparse event-driven series (Fall 1.2.1 with dt = 2.1..9.0 s) never vanish.
+// so sparse event-driven series (Fall 1.3 with dt = 2.1..9.0 s) never vanish.
 function sliceWithAnchors(rows, start, endT, getVal) {
     if (!rows || !rows.length) return [];
     let firstIn = -1, lastIn = -1;
@@ -135,11 +135,10 @@ function create(links) {
     lastProgressWallMs = 0;
     scoreYBoundsCache.clear();
     rmsYBoundsCache.clear();
-    tracks = links.map(({ mac, shadow, snapshot }, i) => ({
+    tracks = links.map(({ mac, snapshot }, i) => ({
         seq: i,
         mac: mac.toLowerCase(),
         color: TX_COLORS[i % TX_COLORS.length],
-        shadow: shadow || null,
         snap: snapshot,
         rms: [],
         pred: [],
@@ -610,7 +609,7 @@ function drawScoreCanvas(canvas, list, start, span, yBounds, opts) {
                 ctx.fillText('▲', xOf(t), padT + 8);
             }
             if (!Number.isFinite(s)) continue;
-            pts.push({ t, v: s, x: xOf(t), y: yOf(s), isAlarm: s >= opts.tau });
+            pts.push({ t, v: s, x: xOf(t), y: yOf(s), isAlarm: Boolean(flags & 4) });
         }
         if (!pts.length) continue;
         anyPoints = true;
@@ -650,7 +649,7 @@ function drawScoreCanvas(canvas, list, start, span, yBounds, opts) {
             ctx.lineCap = 'round';
             ctx.stroke();
 
-            // Subtle dashed hold extension to live right edge when Fall 1.2.1 awaits next peak
+            // Subtle dashed hold extension to live right edge when Fall 1.3 awaits next peak
             const lastPt = pts[pts.length - 1];
             const txLiveEnd = Math.min(endT, Number.isFinite(tx.snap?.t) ? tx.snap.t : endT);
             if (opts.logit && lastPt.t < txLiveEnd - 0.3 && txLiveEnd > start) {
@@ -665,7 +664,7 @@ function drawScoreCanvas(canvas, list, start, span, yBounds, opts) {
             }
         }
 
-        // Markers at actual model evaluation timestamps (keeps sparse Fall 1.2.1 points unmistakable)
+        // Markers at actual model evaluation timestamps (keeps sparse Fall 1.3 points unmistakable)
         if (!opts.overlay || isHi) {
             const dotR = opts.logit ? 3.2 : 2.1;
             for (let i = 0; i < pts.length; i++) {
@@ -711,7 +710,7 @@ function drawScoreCanvas(canvas, list, start, span, yBounds, opts) {
         ctx.font = '11px "Segoe UI", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(opts.logit ? 'Đang chờ đỉnh SNR ≥ 3.0 để model Fall 1.2.1 đánh giá…' : 'Đang chờ đủ cửa sổ dữ liệu…', padL + plotW / 2, padT + plotH / 2);
+        ctx.fillText(opts.logit ? 'Đang chờ đỉnh SNR ≥ 3.0 để model Fall 1.3 đánh giá…' : 'Đang chờ đủ cửa sổ dữ liệu…', padL + plotW / 2, padT + plotH / 2);
     }
 
     tips.sort((a, b) => a.pt.y - b.pt.y);
@@ -990,15 +989,6 @@ function buildStageDom() {
     };
 }
 
-function fmtShadowLine(sh) {
-    if (!sh || !sh.ready) return 'Phủ bóng: chờ đủ mẫu tĩnh';
-    const pct = Math.round((sh.score || 0) * 100);
-    const tonePct = Math.round((sh.tone_shift || 0) * 100);
-    const rssi = Number.isFinite(sh.rssi_drop_db) ? ((sh.rssi_drop_db >= 0 ? '+' : '') + sh.rssi_drop_db.toFixed(1) + ' dB') : '—';
-    const tag = sh.blocked ? ' · ĐÃ CHẶN' : (sh.blocked_count > 0 ? ` · chặn ${sh.blocked_count}` : '');
-    return `Phủ bóng ${pct}% (ΔTone ${tonePct}% · ΔRSSI ${rssi})${tag}`;
-}
-
 function getIsAlarmAt(mark) {
     return tx => {
         const alarms = tx.snap.alarms || [];
@@ -1022,7 +1012,7 @@ function renderChartsOnly() {
     const endT = start + span;
     const refSnap = tracks[0]?.snap;
     const logit = isLogitModel(refSnap);
-    const tau = typeof refSnap?.tau === 'number' ? refSnap.tau : (logit ? 1.31 : 0.4);
+    const tau = typeof refSnap?.tau === 'number' ? refSnap.tau : (logit ? -0.945554 : 0.4);
     const isAlarmAt = getIsAlarmAt(mark);
 
     $('right').textContent = clock(t);
@@ -1095,7 +1085,7 @@ function updateUiAndCharts() {
     const isAlarmAt = getIsAlarmAt(mark);
     const refSnap = tracks[0]?.snap;
     const logit = isLogitModel(refSnap);
-    const tau = typeof refSnap?.tau === 'number' ? refSnap.tau : (logit ? 1.31 : 0.4);
+    const tau = typeof refSnap?.tau === 'number' ? refSnap.tau : (logit ? -0.945554 : 0.4);
 
     // TX Quick Strip
     const strip = $('tx-strip');
@@ -1140,6 +1130,8 @@ function updateUiAndCharts() {
     if (!dom || !tracks.length) return;
 
     const scoreTextFor = (tx, s) => {
+        if (running && !frozen && cursor == null && Number.isFinite(s.pending_score))
+            return { text: fmtScore(s.pending_score, true), val: s.pending_score, hasScore: true };
         const p = near(tx.pred, mark);
         const txLogit = isLogitModel(s);
         const maxGap = txLogit ? 15.0 : 0.9;
@@ -1160,7 +1152,7 @@ function updateUiAndCharts() {
             el.hidden = false;
             el.className = 'fm-chip-note warn';
             el.textContent = `Trễ ${lagS.toFixed(1)}s`;
-        } else if (isLogitModel(tx.snap) && !tx.pred.length && tx.rms.length > 0) {
+        } else if (!tx.snap.pending && isLogitModel(tx.snap) && !tx.pred.length && tx.rms.length > 0) {
             el.hidden = false;
             el.className = 'fm-chip-note';
             el.textContent = 'Chờ đỉnh SNR';
@@ -1175,7 +1167,7 @@ function updateUiAndCharts() {
         const stale = running && Date.now() - tx.updated > 3000;
         const alm = isAlarmAt(tx);
         const sc = scoreTextFor(tx, s);
-        const badgeText = offline ? 'Mất kết nối' : alm ? 'CẢNH BÁO NGÃ' : frozen ? 'Đang xem lại' : stale ? 'Chờ CSI' : !running ? 'Xem lại' : !s.last?.valid ? (isLogitModel(s) ? 'Theo dõi 50 Hz' : 'Chờ cửa sổ') : s.last.gated ? 'Yên tĩnh' : 'Đang đánh giá';
+        const badgeText = offline ? 'Mất kết nối' : alm ? 'CẢNH BÁO NGÃ' : frozen ? 'Đang xem lại' : stale ? 'Chờ CSI' : !running ? 'Xem lại' : s.pending ? 'Chờ xác nhận sau đỉnh (10 s)' : 'Đang theo dõi';
         const badgeCls = offline ? '' : alm ? 'alarm' : frozen ? 'warn' : 'safe';
 
         dom.card.style.setProperty('--tx', tx.color);
@@ -1194,7 +1186,7 @@ function updateUiAndCharts() {
         dom.heroBadge.textContent = badgeText;
         dom.heroBadge.className = 'fm-state-badge ' + badgeCls;
         dom.heroScore.textContent = sc.text;
-        dom.heroMeta.textContent = `Ngưỡng: ${logit ? tau.toFixed(2) : Math.round(tau * 100) + '%'} · ${fmtShadowLine(tx.shadow)}`;
+        dom.heroMeta.textContent = `Ngưỡng: ${logit ? tau.toFixed(2) : Math.round(tau * 100) + '%'} · ${tx.mac.toUpperCase()}`;
         dom.kWin.textContent = String(st.valid_windows ?? 0);
         dom.kInf.textContent = String(st.inferences ?? 0);
         dom.kAlm.textContent = String(st.alarms ?? alarms.length);
@@ -1231,9 +1223,9 @@ function updateUiAndCharts() {
             c.card.classList.toggle('alarm', alm);
             c.card.style.order = alm ? '-1' : String(tx.seq);
             c.title.textContent = names[tx.mac] || ('…' + tx.mac.slice(-8).toUpperCase());
-            c.badge.textContent = `${alm ? 'CẢNH BÁO NGÃ' : offline ? 'Mất kết nối' : 'An toàn'} · ${sc.text}`;
+            c.badge.textContent = `${alm ? 'CẢNH BÁO NGÃ' : offline ? 'Mất kết nối' : !running ? 'Xem lại' : s.pending ? 'Chờ xác nhận (10 s)' : 'Đang theo dõi'} · ${sc.text}`;
             c.badge.className = 'fm-state-badge ' + (alm ? 'alarm' : offline ? '' : 'safe');
-            c.stats.innerHTML = `Hợp lệ <b>${st.valid_windows ?? 0}</b> · Suy luận <b>${st.inferences ?? 0}</b> · Cảnh báo <b>${st.alarms ?? alarms.length}</b><br><span style="color:#94A3B8">${fmtShadowLine(tx.shadow)}</span>`;
+            c.stats.innerHTML = `Hợp lệ <b>${st.valid_windows ?? 0}</b> · Suy luận <b>${st.inferences ?? 0}</b> · Cảnh báo <b>${st.alarms ?? alarms.length}</b>`;
             const lastRms = near(tx.rms, mark);
             c.rmsVal.textContent = lastRms && Number.isFinite(lastRms[1]) ? `${lastRms[1].toFixed(2)} dB` : '—';
             setLagBadge(c.lagChip, tx);
@@ -1273,18 +1265,18 @@ function updateUiAndCharts() {
         }
     }
     dom.card.classList.toggle('alarm', anyAlarm);
-    dom.badge.textContent = anyAlarm ? `CẢNH BÁO NGÃ · ${alarmingList.map(x => names[x.mac] || ('TX ' + (x.seq + 1))).join(', ')}` : (frozen ? 'ĐANG XEM LẠI' : 'AN TOÀN');
+    const pending = running && tracks.some(tx => tx.snap.pending);
+    dom.badge.textContent = anyAlarm ? `CẢNH BÁO NGÃ · ${alarmingList.map(x => names[x.mac] || ('TX ' + (x.seq + 1))).join(', ')}` : (frozen ? 'ĐANG XEM LẠI' : pending ? 'CHỜ XÁC NHẬN' : 'ĐANG THEO DÕI');
     dom.badge.className = 'fm-state-badge ' + (anyAlarm ? 'alarm' : frozen ? 'warn' : 'safe');
     dom.cursorRead.textContent = cursor != null ? `Tại ${clock(cursor)} · Max ${fmtScore(maxVal, logit)}` : '';
 
     dom.hero.classList.toggle('alarm', anyAlarm);
-    dom.heroBadge.textContent = anyAlarm ? 'CẢNH BÁO NGÃ' : 'TOÀN PHÒNG AN TOÀN';
+    dom.heroBadge.textContent = anyAlarm ? 'CẢNH BÁO NGÃ' : pending ? 'CHỜ XÁC NHẬN (10 s)' : 'ĐANG THEO DÕI';
     dom.heroBadge.className = 'fm-state-badge ' + (anyAlarm ? 'alarm' : 'safe');
     dom.heroCount.textContent = `${tracks.length} TX`;
     dom.heroScore.textContent = fmtScore(maxVal, logit);
     const totalAlarms = tracks.reduce((sum, x) => sum + (x.snap.alarms?.length || 0), 0);
-    const maxShadow = maxTx?.shadow?.ready ? ` · ${fmtShadowLine(maxTx.shadow)}` : '';
-    dom.heroMeta.textContent = maxTx ? `Cao nhất: ${names[maxTx.mac] || ('TX ' + (maxTx.seq + 1))} · ${totalAlarms} cảnh báo${maxShadow}` : 'Đang chờ đỉnh SNR…';
+    dom.heroMeta.textContent = maxTx ? `Cao nhất: ${names[maxTx.mac] || ('TX ' + (maxTx.seq + 1))} · ${totalAlarms} cảnh báo` : 'Đang chờ đỉnh SNR…';
 
     const ranked = tracks.map(tx => {
         const sc = scoreTextFor(tx, tx.snap);
@@ -1406,13 +1398,13 @@ document.addEventListener('visibilitychange', () => {
 });
 
 let hiddenTab = false, gateRequest = 0, modelSwitching = false;
-const switches = ['doppler', 'coherence', 'shadow'];
+const switches = ['energy'];
 
 function applyModelState(state) {
     if (!state) return;
     const mid = state.active_model || state.model_id || '';
     if (mid) activeModel = mid;
-    const name = state.model || (mid === 'v121' ? 'Fall 1.2.1' : 'DeFallNet V1.0');
+    const name = state.model || (mid === 'v13_10s' ? 'Fall 1.3 (giảm báo nhầm 10s)' : 'Fall 1.3.1');
     $('modelTitle').textContent = name;
     document.title = 'Phát hiện ngã · ' + name;
     if (typeof state.tau === 'number' && $('threshKey')) {
@@ -1431,15 +1423,14 @@ function applyModelState(state) {
         sel.disabled = modelSwitching;
         if (mid) sel.value = mid;
     }
-    $('footerNote').textContent = mid === 'v121'
-        ? 'Đang chạy Fall 1.2.1 (2.4 GHz BW20 · ngưỡng logit 1.31 · sóng CSI 50 Hz liên tục).'
-        : 'Đang chạy DeFallNet V1.0 (5 GHz / 80 MHz · ngưỡng 40% · đầu vào 2.4 GHz / 20 MHz chỉ thử nghiệm).';
+    $('footerNote').textContent = name + ' · CSI 100 Hz · Xét độ yên từ giây 2 đến giây 10 sau đỉnh' +
+        (mid === 'v131' ? ' · Burst 6 dB / 0,5 s' : '');
 }
 
 async function switchModel(val) {
     modelSwitching = true;
     $('modelSelect').disabled = true;
-    $('gateStatus').textContent = 'Đang chuyển sang ' + (val === 'v121' ? 'Fall 1.2.1' : 'DeFallNet V1.0') + '…';
+    $('gateStatus').textContent = 'Đang chuyển model…';
     try {
         const res = await fetchWithTimeout('/api/fall/model', {
             method: 'POST',
@@ -1483,39 +1474,16 @@ async function syncGates(name) {
         const state = await res.json();
         if (request !== gateRequest) return;
         applyModelState(state);
-        const cohOk = state.coherence_supported !== false;
-        const dopOk = state.doppler_supported !== false;
-        const shOk = state.shadow_supported !== false;
         for (const b of controls) {
-            if (b.id === 'shadow') {
-                const enabled = Boolean(state.shadow_gate);
-                b.setAttribute('aria-checked', String(enabled));
-                b.querySelector('span').textContent = enabled ? 'Bật · Lọc' : 'Chỉ đo';
-                b.disabled = !shOk;
-                continue;
-            }
-            if (b.id === 'coherence' && !cohOk) {
-                b.setAttribute('aria-checked', 'false');
-                b.querySelector('span').textContent = 'Tắt theo 1.2.1';
-                b.disabled = true;
-                continue;
-            }
-            if (b.id === 'doppler' && !dopOk) {
-                b.setAttribute('aria-checked', 'false');
-                b.querySelector('span').textContent = 'SNR nội bộ';
-                b.disabled = true;
-                continue;
-            }
-            const enabled = state[b.id + '_gate'];
-            const db = b.id === 'doppler' ? state.doppler_gate_db : state.gate_coh_db;
+            const enabled = state.energy_gate;
+            const db = state.energy_threshold_db;
             b.setAttribute('aria-checked', String(enabled));
             b.querySelector('span').textContent = enabled ? 'Bật · ' + db.toLocaleString('vi') + ' dB' : 'Tắt';
             b.disabled = false;
         }
-        const shNote = state.shadow_gate ? ' · Phủ bóng: Bật lọc (chặn đứng/ngồi ít lệch tĩnh)' : ' · Phủ bóng: Chỉ đo';
-        $('gateStatus').textContent = (cohOk
-            ? 'Tất cả TX · Áp dụng từ cửa sổ tiếp theo. Khởi động lại dịch vụ sẽ khôi phục mặc định.'
-            : 'Đang dùng Fall 1.2.1 (tự phát hiện đỉnh SNR >= 3.0). Đổi model áp dụng ngay không ngắt thu CSI.') + shNote;
+        $('gateStatus').textContent = state.energy_gate
+            ? 'Tất cả TX · Cần ≥ 10 dB trong ±0,5 s quanh đỉnh của cùng TX. Thiếu năng lượng sẽ chặn cảnh báo.'
+            : 'Energy Gate tắt · Năng lượng chỉ dùng để ghi log. Công tắc áp dụng khi ra quyết định và mặc định tắt khi khởi động lại.';
     } catch {
         if (request !== gateRequest) return;
         controls.forEach(b => b.disabled = true);
@@ -1572,10 +1540,9 @@ async function poll() {
             const trackMap = new Map(tracks.map(a => [a.mac, a]));
             const globalT = Math.max(origin, ...(d.links || []).map(l => Number.isFinite(l.snapshot?.t) ? l.snapshot.t : origin));
             let anyAdvanced = false;
-            for (const { mac, shadow, snapshot: s } of (d.links || [])) {
+            for (const { mac, snapshot: s } of (d.links || [])) {
                 const a = trackMap.get(mac.toLowerCase());
                 if (!a) continue;
-                a.shadow = shadow || null;
                 const pkts = s.stats?.packets ?? 0;
                 if (pkts && a.count !== pkts) { a.updated = Date.now(); anyAdvanced = true; }
                 a.count = pkts;

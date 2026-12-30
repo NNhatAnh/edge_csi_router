@@ -150,7 +150,7 @@
                 for (const l of links) {
                     const mac = (l.mac || '').toUpperCase();
                     const snap = l.snapshot || {};
-                    const logit = snap.score_unit === 'logit' || d.active_model === 'v121';
+                    const logit = snap.score_unit === 'logit';
                     const alarms = Array.isArray(snap.alarms) ? snap.alarms : [];
                     if (d.running && alarms.length && typeof snap.t === 'number') {
                         const lastA = alarms[alarms.length - 1];

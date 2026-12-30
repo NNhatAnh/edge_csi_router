@@ -19,7 +19,7 @@ echo "   KHỞI ĐỘNG VNPT EDGE CSI ($PORT), DEFALLNET ($FALL_PORT) & WAKE ($W
 echo "   Thư mục: $DIR"
 echo "=========================================================="
 
-for f in edge_csi_daemon defall_multi_service wake-score-web wake_native capture_wake.sh score.html models/M5R_logistic.txt models/defallnet_v1.bin models/fall_v121.bin web/index.html web/fall/index.html web/fall-tab.js; do
+for f in edge_csi_daemon defall_multi_service wake-score-web wake_native capture_wake.sh score.html models/M5R_logistic.txt models/fall_v131.bin models/fall_v13_10s.bin web/index.html web/fall/index.html web/fall-tab.js; do
     [ -e "$DIR/$f" ] || { echo "[!] Thiếu $DIR/$f" >&2; exit 1; }
 done
 
@@ -70,15 +70,15 @@ else
     echo "      [!] 8082 chưa nghe sau 5 s. Xem $WAKE_LOG"
 fi
 
-# 3. Khởi động DeFallNet V1.0 (cổng 5245) dưới vòng giám sát nhỏ
-echo "[3/5] Khởi động DeFallNet V1.0 trên cổng $FALL_PORT (log: $FALL_LOG)..."
+# 3. Khởi động Fall 1.3.1 (cổng 5245) dưới vòng giám sát nhỏ
+echo "[3/5] Khởi động Fall 1.3.1 trên cổng $FALL_PORT (log: $FALL_LOG)..."
 (
     trap 'kill "$child" 2>/dev/null; exit 0' TERM INT HUP
     child=
     while :; do
         "$DIR/defall_multi_service" --port "$FALL_PORT" --daemon "127.0.0.1:$PORT" \
-            --model "$DIR/models/defallnet_v1.bin" --model-v121 "$DIR/models/fall_v121.bin" \
-            --default-model v121 --web "$DIR/web/fall" --gate 4.5 >>"$FALL_LOG" 2>&1 &
+            --model-v131 "$DIR/models/fall_v131.bin" --model-v13-10s "$DIR/models/fall_v13_10s.bin" \
+            --default-model v131 --web "$DIR/web/fall" >>"$FALL_LOG" 2>&1 &
         child=$!
         wait "$child" || true
         echo "$(date '+%F %T') defall_multi_service thoát, chạy lại sau 2 s" >>"$FALL_LOG"

@@ -11,14 +11,12 @@
     const TRIAL_WINDOW_MS = 8500;
 
     let state = loadState();
-    const seenShadowEvents = new Set();
+    const seenAlarms = new Set();
     let seededEvents = false;
     let lastTrace = null;
-    let lastShadow = null;
     let lastPollError = false;
     let logVisible = false;
     let lastSampleSec = -1;
-    let prevShadowPass = false;
     const motionByMac = new Map();
     let selectedLogMac = '';
     let forceBackfill = true;
@@ -30,12 +28,12 @@
             return {
                 trials: Array.isArray(p.trials) ? p.trials : [],
                 outside: p.outside && typeof p.outside === 'object'
-                    ? { model: p.outside.model || 0, shadow: p.outside.shadow || 0, final: p.outside.final || 0 }
-                    : { model: 0, shadow: 0, final: 0 },
+                    ? { model: p.outside.model || 0, final: p.outside.final || 0 }
+                    : { model: 0, final: 0 },
                 logs: Array.isArray(p.logs) ? p.logs : []
             };
         } catch {
-            return { trials: [], outside: { model: 0, shadow: 0, final: 0 }, logs: [] };
+            return { trials: [], outside: { model: 0, final: 0 }, logs: [] };
         }
     }
 
@@ -86,6 +84,33 @@
         return new Date(ms || Date.now()).toLocaleTimeString('vi-VN', { hour12: false });
     }
 
+    function fmtEnergy(event) {
+        if (!Number.isFinite(event?.energy_db)) return '—';
+        const db = event.energy_db;
+        // Do not display a rounded-up value as meeting the threshold.
+        if (event.energy_pass === false && Number(db.toFixed(2)) >= event.energy_threshold_db)
+            return '<' + event.energy_threshold_db.toFixed(2);
+        return db.toFixed(2);
+    }
+
+    function energyResult(event) {
+        if (event?.energy_gate === false) return 'Tắt';
+        if (event?.energy_gate && !Number.isFinite(event.energy_db)) return 'Thiếu dữ liệu';
+        return event?.energy_pass === true ? 'Đạt' : event?.energy_pass === false ? 'Dưới ngưỡng' : '—';
+    }
+
+    function reasonLabel(event) {
+        return ({
+            NGA: 'Báo ngã', im_lang: 'Trong 10 s sau báo ngã', luat_nhe_bo: 'Yên dưới 50%',
+            bung_yeu: 'Burst yếu', thieu_tin_hieu: 'Thiếu CSI',
+            energy_missing: 'Thiếu năng lượng', energy_low: 'Dưới 10 dB'
+        })[event.reason] || '—';
+    }
+
+    function profileLabel(id) {
+        return id === 'v131' ? '1.3.1' : id === 'v13_10s' ? '1.3 (10s)' : '—';
+    }
+
     // ------------------------------------------------------------------------
     // 1. Styles
     // ------------------------------------------------------------------------
@@ -133,7 +158,7 @@
 
         .fl-hero-grid {
             display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
+            grid-template-columns: repeat(2, minmax(0, 1fr));
             gap: 10px;
         }
         .fl-hero-card {
@@ -149,14 +174,9 @@
             border-color: rgba(239, 68, 68, 0.8);
             background: linear-gradient(160deg, rgba(239, 68, 68, 0.16), #0C1825 70%);
         }
-        .fl-hero-card.is-pass {
-            border-color: rgba(34, 197, 94, 0.55);
-            background: linear-gradient(160deg, rgba(34, 197, 94, 0.10), #0C1825 70%);
-        }
         .fl-hero-lbl { font-size: 11.5px; font-weight: 700; color: #94A3B8; }
         .fl-hero-val { font-size: 23px; font-weight: 800; color: #F1F5F9; line-height: 1.2; }
         .fl-hero-card.is-fall .fl-hero-val { color: #FCA5A5; }
-        .fl-hero-card.is-pass .fl-hero-val { color: #86EFAC; }
         .fl-hero-sub { font-family: "JetBrains Mono", Consolas, monospace; font-size: 11px; color: #94A3B8; }
 
         .fl-section-card {
@@ -256,7 +276,6 @@
         }
         .fl-table tbody tr:hover { background: rgba(34, 211, 238, 0.04); }
         .fl-txt-fall { color: #FCA5A5; font-weight: 700; }
-        .fl-txt-pass { color: #86EFAC; font-weight: 700; }
         .fl-txt-warn { color: #FCD34D; font-weight: 600; }
         .fl-txt-muted { color: #94A3B8; }
         .fl-recent-scroll { max-height: 360px; overflow-y: auto; }
@@ -284,7 +303,7 @@
     panel.innerHTML = `
         <div class="fl-top-head">
             <div class="fl-top-title">
-                <h2>Đối chiếu Model · Độ phủ bóng · Kết quả cuối</h2>
+                <h2>Đối chiếu Model · Kết quả cuối</h2>
                 <span class="fl-status-txt" id="fl-conn-status">Đang chờ tín hiệu</span>
                 <span class="fl-meta-txt" id="fl-conn-meta">—</span>
             </div>
@@ -300,15 +319,10 @@
                 <div class="fl-hero-val" id="fl-live-model">—</div>
                 <div class="fl-hero-sub" id="fl-live-model-meta">Ngưỡng — · điểm gần nhất —</div>
             </article>
-            <article class="fl-hero-card" id="fl-card-shadow">
-                <div class="fl-hero-lbl">Độ phủ bóng (Shadow)</div>
-                <div class="fl-hero-val" id="fl-live-shadow">—</div>
-                <div class="fl-hero-sub" id="fl-live-shadow-meta">Ngưỡng — · điểm —</div>
-            </article>
             <article class="fl-hero-card" id="fl-card-final">
                 <div class="fl-hero-lbl">Kết quả cuối cùng</div>
                 <div class="fl-hero-val" id="fl-live-final">—</div>
-                <div class="fl-hero-sub" id="fl-live-final-meta">Kết hợp Model + Độ phủ bóng</div>
+                <div class="fl-hero-sub" id="fl-live-final-meta">Theo cảnh báo của bộ phát hiện ngã</div>
             </article>
         </div>
 
@@ -343,7 +357,6 @@
                             <th>Động tác</th>
                             <th>Cần</th>
                             <th>Model báo ngã</th>
-                            <th>Độ phủ bóng báo</th>
                             <th>Kết quả cuối báo ngã</th>
                         </tr>
                     </thead>
@@ -359,10 +372,12 @@
                     <thead>
                         <tr>
                             <th>Lúc</th>
+                            <th>TX</th><th>Phiên bản</th>
                             <th>Model</th>
                             <th>Điểm</th>
-                            <th>Độ phủ bóng</th>
-                            <th>Điểm (dRSSI · dLoS · tone)</th>
+                            <th>Năng lượng (dB)</th>
+                            <th>Lọc năng lượng</th>
+                            <th>Yên (%)</th><th>Burst (s)</th><th>Lý do</th>
                             <th>Kết quả cuối</th>
                             <th>Thực tế</th>
                         </tr>
@@ -377,42 +392,21 @@
     // ------------------------------------------------------------------------
     // 3. Action Press & Export Controls
     // ------------------------------------------------------------------------
-    function fmtShadowDetail(insp) {
-        if (!insp || !insp.ready) return '—';
-        const s = typeof insp.score === 'number' ? insp.score.toFixed(2) : '—';
-        const rd = typeof insp.rssi_drop_db === 'number' ? insp.rssi_drop_db.toFixed(2) : '—';
-        const ld = typeof insp.los_drop === 'number' ? insp.los_drop.toFixed(3) : '—';
-        const ts = typeof insp.tone_shift === 'number' ? Math.round(insp.tone_shift * 100) + '%' : '—';
-        return `${s} (${rd}dB · ${ld} · ${ts})`;
-    }
-
-    function finalizeUnloggedTrials(forceLast = false) {
+    function finalizeUnloggedTrials() {
         const now = Date.now();
         const cur = getCurrentLinkSnapshot();
         let changed = false;
         for (let i = 0; i < state.trials.length; i++) {
             const tr = state.trials[i];
             if (tr.logged) continue;
-            const isLast = i === state.trials.length - 1;
-            const expired = (now - tr.pressWallMs) > TRIAL_WINDOW_MS;
-            if (!isLast || forceLast || expired) {
+            // Allow the full action window plus confirmation time and polling latency.
+            if (now - tr.pressWallMs > TRIAL_WINDOW_MS + 11500) {
                 tr.logged = true;
                 changed = true;
                 state.logs.unshift({
                     wall_ms: now,
                     model_alarm: false,
                     model_score_str: cur ? fmtScore(cur.score, cur.logit) : '—',
-                    shadow_ready: cur ? cur.shadowReady : false,
-                    shadow_pass: cur ? (cur.shadowPass || tr.shadowHit) : tr.shadowHit,
-                    shadow_score_str: cur && cur.shadowScore != null ? cur.shadowScore.toFixed(2) : '—',
-                    shadow_detail: cur ? fmtShadowDetail({
-                        ready: cur.shadowReady,
-                        score: cur.shadowScore,
-                        rssi_drop_db: cur.rssiDrop,
-                        los_drop: cur.toneShift != null ? cur.losDrop : null,
-                        tone_shift: cur.toneShift
-                    }) : '—',
-                    blocked: false,
                     final_alarm: false,
                     actual: tr.type
                 });
@@ -425,16 +419,16 @@
     }
 
     function triggerActionPress(type) {
-        finalizeUnloggedTrials(true);
+        finalizeUnloggedTrials();
         const cur = getCurrentLinkSnapshot();
         const sessionSec = cur ? Math.max(0, (cur.t || 0) - (cur.t0 || 0)) : 0;
         state.trials.push({
             id: Date.now() + '_' + Math.random().toString(36).slice(2, 6),
             type,
             pressWallMs: Date.now(),
+            session: lastTrace?.session_id || '',
             pressSessionSec: sessionSec,
             modelHit: false,
-            shadowHit: false,
             finalHit: false,
             logged: false
         });
@@ -457,7 +451,7 @@
     };
 
     document.getElementById('fl-btn-clear').onclick = () => {
-        state = { trials: [], outside: { model: 0, shadow: 0, final: 0 }, logs: [] };
+        state = { trials: [], outside: { model: 0, final: 0 }, logs: [] };
         saveState();
         updatePressUI();
         renderCountTable();
@@ -465,13 +459,15 @@
     };
 
     document.getElementById('fl-btn-export').onclick = () => {
-        const header = ['Luc', 'Model', 'Diem_Model', 'Do_phu_bong', 'Chi_tiet_Phu_bong', 'Ket_qua_cuoi', 'Thuc_te'];
+        const header = ['Luc','TX','Phien_ban','Model','Diem_Model','Nang_luong_dB','Loc_nang_luong','Yen_pct','Burst_s','Ly_do','Ket_qua_cuoi','Thuc_te'];
         const rows = state.logs.map(item => [
             fmtTime(item.wall_ms),
+            item.mac || '', profileLabel(item.profile),
             item.model_alarm ? 'Nghi nga' : 'Khong phai nga',
             item.model_score_str || '',
-            item.shadow_ready ? (item.shadow_pass ? 'Co phu bong' : 'Khong phu bong') : 'Chua du mau',
-            item.shadow_detail || item.shadow_score_str || '',
+            Number.isFinite(item.energy_db) ? item.energy_db : '',
+            energyResult(item),
+            Number.isFinite(item.still_share) ? item.still_share * 100 : '', item.burst_s ?? '', reasonLabel(item),
             item.final_alarm ? 'Bao nga' : (item.blocked ? 'Khong bao nga (Bi chan)' : 'Khong bao nga'),
             gtLabel(item.actual)
         ]);
@@ -609,10 +605,7 @@
 
     function getCurrentLinkSnapshot() {
         const traceLinks = Array.isArray(lastTrace?.links) ? lastTrace.links : [];
-        const shadowLinks = Array.isArray(lastShadow?.links) ? lastShadow.links : [];
-        const logit = lastTrace?.active_model === 'v121';
-        const shadowGate = Boolean(lastShadow?.shadow_gate);
-        const shadowThresh = typeof lastShadow?.threshold === 'number' ? lastShadow.threshold : 0.45;
+        const logit = true;
 
         const macs = traceLinks.map(tl => (tl.mac || '').toUpperCase()).filter(Boolean);
         if (!selectedLogMac || !macs.includes(selectedLogMac)) {
@@ -638,15 +631,10 @@
         for (const tl of traceLinks) {
             const mac = (tl.mac || '').toUpperCase();
             const snap = tl.snapshot || {};
-            const sl = shadowLinks.find(x => (x.mac || '').toUpperCase() === mac) || {};
-            const insp = sl.inspect || {};
             const last = snap.last || {};
-            const score = typeof last.score === 'number' ? last.score : null;
-            const modelAlarm = Boolean(last.alarm);
-            const shadowReady = Boolean(insp.ready);
-            const shadowPass = Boolean(insp.pass);
-            const blocked = shadowGate && shadowReady && !shadowPass;
-            const finalAlarm = modelAlarm && !blocked;
+            const score = snap.pending_score ?? last.score ?? null;
+            const modelAlarm = Boolean(snap.pending || last.model_hit || last.alarm);
+            const finalAlarm = Boolean(last.alarm);
             const buffered = motionByMac.get(mac)?.rows || (Array.isArray(snap.filtered) ? snap.filtered : []);
 
             const item = {
@@ -659,16 +647,11 @@
                 filtered: buffered,
                 score,
                 modelAlarm,
-                shadowGate,
-                shadowThresh,
-                shadowReady,
-                shadowPass,
-                shadowScore: typeof insp.score === 'number' ? insp.score : null,
-                rssiDrop: typeof insp.rssi_drop_db === 'number' ? insp.rssi_drop_db : null,
-                losDrop: typeof insp.los_drop === 'number' ? insp.los_drop : null,
-                toneShift: typeof insp.tone_shift === 'number' ? insp.tone_shift : null,
-                blocked,
                 finalAlarm,
+                pending: lastTrace.running && snap.pending, gate: snap.energy_gate,
+                energyThreshold: snap.energy_threshold_db,
+                energyRadius: snap.energy_radius_s,
+                lastEvent: snap.energy_events?.at(-1),
                 running: Boolean(lastTrace?.running)
             };
             if (mac === selectedLogMac) {
@@ -784,37 +767,34 @@
         }
 
         const cModel = document.getElementById('fl-card-model');
-        const cShadow = document.getElementById('fl-card-shadow');
         const cFinal = document.getElementById('fl-card-final');
-        if (!cModel || !cShadow || !cFinal) return;
+        if (!cModel || !cFinal) return;
 
         if (!cur || lastPollError) {
             cModel.className = 'fl-hero-card';
-            cShadow.className = 'fl-hero-card';
             cFinal.className = 'fl-hero-card';
             document.getElementById('fl-live-model').textContent = '—';
-            document.getElementById('fl-live-shadow').textContent = '—';
             document.getElementById('fl-live-final').textContent = '—';
+            document.getElementById('fl-live-final-meta').textContent = '—';
             return;
         }
 
         cModel.className = 'fl-hero-card ' + (cur.modelAlarm ? 'is-fall' : '');
-        document.getElementById('fl-live-model').textContent = cur.modelAlarm ? 'Nghi ngã' : 'Không phải ngã';
+        document.getElementById('fl-live-model').textContent = cur.modelAlarm ? 'Nghi ngã' : cur.score == null ? 'Chờ đỉnh' : 'Không phải ngã';
         document.getElementById('fl-live-model-meta').textContent =
             `Ngưỡng ${fmtScore(cur.tau, cur.logit)} · điểm gần nhất ${fmtScore(cur.score, cur.logit)}`;
 
-        cShadow.className = 'fl-hero-card ' + (cur.shadowReady && cur.shadowPass ? 'is-pass' : '');
-        document.getElementById('fl-live-shadow').textContent = !cur.shadowReady
-            ? 'Chưa đủ mẫu'
-            : (cur.shadowPass ? 'Có phủ bóng' : 'Không phủ bóng');
-        document.getElementById('fl-live-shadow-meta').textContent =
-            `Ngưỡng ${cur.shadowThresh.toFixed(2)} · điểm ${cur.shadowScore != null ? cur.shadowScore.toFixed(2) : '—'} · Cổng ${cur.shadowGate ? 'Bật' : 'Tắt'}`;
-
         cFinal.className = 'fl-hero-card ' + (cur.finalAlarm ? 'is-fall' : '');
-        document.getElementById('fl-live-final').textContent = cur.finalAlarm ? 'Báo ngã' : 'Không báo ngã';
-        document.getElementById('fl-live-final-meta').textContent = cur.blocked
-            ? 'Model báo ngã nhưng bị Độ phủ bóng chặn'
-            : (!cur.shadowGate ? 'Cổng Shadow đang Tắt (theo Model)' : 'Kết hợp Model + Độ phủ bóng');
+        document.getElementById('fl-live-final').textContent = cur.finalAlarm ? 'Báo ngã' : cur.pending ? 'Chờ xác nhận (10 s)' : 'Không báo ngã';
+        const meta = document.getElementById('fl-live-final-meta');
+        if (Number.isFinite(cur.energyThreshold)) {
+            const ev = cur.lastEvent;
+            const value = ev ? fmtEnergy({ ...ev, energy_threshold_db: cur.energyThreshold }) : '—';
+            meta.textContent = `Energy Gate ${cur.gate ? 'bật' : 'tắt'} · ≥ ${cur.energyThreshold} dB (±${cur.energyRadius} s)` +
+                (ev ? ` · Lần nghi ngã gần nhất: ${value} dB · ${energyResult(ev)}` : '');
+        } else {
+            meta.textContent = 'Theo cảnh báo của bộ phát hiện ngã';
+        }
     }
 
     function renderCountTable() {
@@ -829,7 +809,6 @@
                     <td><strong>${a.label}</strong></td>
                     <td>${a.expectFall ? 'báo' : 'không báo'}</td>
                     <td class="mono">${sum(list, 'modelHit')}/${list.length}</td>
-                    <td class="mono">${sum(list, 'shadowHit')}/${list.length}</td>
                     <td class="mono">${sum(list, 'finalHit')}/${list.length}</td>
                 </tr>
             `;
@@ -840,7 +819,6 @@
                 <td><strong>Báo ngoài các lần bấm</strong></td>
                 <td>không báo</td>
                 <td class="mono">${state.outside.model}</td>
-                <td class="mono">${state.outside.shadow}</td>
                 <td class="mono">${state.outside.final}</td>
             </tr>
         `;
@@ -850,16 +828,21 @@
         const tbody = document.getElementById('fall-log-tbody');
         if (!tbody) return;
         if (!state.logs.length) {
-            tbody.innerHTML = '<tr><td colspan="7" style="text-align:center;color:#64748B;padding:20px">Chưa có dữ liệu chuyển động.</td></tr>';
+            tbody.innerHTML = '<tr><td colspan="12" style="text-align:center;color:#64748B;padding:20px">Chưa có dữ liệu chuyển động.</td></tr>';
             return;
         }
         tbody.innerHTML = state.logs.map(item => `
             <tr>
                 <td class="mono">${fmtTime(item.wall_ms)}</td>
+                <td class="mono">${/^[0-9A-F:]{17}$/.test(item.mac) ? item.mac : '—'}</td>
+                <td>${profileLabel(item.profile)}</td>
                 <td class="${item.model_alarm ? 'fl-txt-fall' : 'fl-txt-muted'}">${item.model_alarm ? 'Nghi ngã' : 'Không phải ngã'}</td>
                 <td class="mono">${item.model_score_str || '—'}</td>
-                <td class="${item.shadow_ready ? (item.shadow_pass ? 'fl-txt-pass' : 'fl-txt-warn') : 'fl-txt-muted'}">${!item.shadow_ready ? 'Chưa đủ mẫu' : (item.shadow_pass ? 'Có phủ bóng' : 'Không phủ bóng')}</td>
-                <td class="mono">${item.shadow_detail || item.shadow_score_str || '—'}</td>
+                <td class="mono">${fmtEnergy(item)}</td>
+                <td class="${item.energy_gate && item.energy_pass === false ? 'fl-txt-warn' : ''}">${energyResult(item)}</td>
+                <td>${Number.isFinite(item.still_share) ? (100 * item.still_share).toFixed(1) : '—'}</td>
+                <td>${Number.isFinite(item.burst_s) ? item.burst_s.toFixed(1) : '—'}</td>
+                <td>${reasonLabel(item)}</td>
                 <td class="${item.final_alarm ? 'fl-txt-fall' : (item.blocked ? 'fl-txt-warn' : 'fl-txt-muted')}">${item.final_alarm ? 'Báo ngã' : (item.blocked ? 'Không (Bị chặn)' : 'Không báo ngã')}</td>
                 <td class="${item.actual ? (isFallAction(item.actual) ? 'fl-txt-fall' : 'fl-txt-pass') : 'fl-txt-muted'}">${gtLabel(item.actual)}</td>
             </tr>
@@ -875,8 +858,7 @@
         renderLogTable();
     }
 
-    function attributeHit(kind) {
-        const act = activeTrial();
+    function attributeHit(kind, act) {
         if (act) {
             if (!act[kind + 'Hit']) {
                 act[kind + 'Hit'] = true;
@@ -891,62 +873,54 @@
     async function pollEvaluation() {
         try {
             const traceUrl = needsMotionBackfill() ? '/api/fall/trace?trace_s=32' : '/api/fall/trace';
-            const [tr, sh] = await Promise.all([
-                fetchJson(traceUrl),
-                fetchJson('/api/fall/shadow')
-            ]);
+            const tr = await fetchJson(traceUrl);
             lastTrace = tr;
-            lastShadow = sh;
             lastPollError = false;
             forceBackfill = false;
             ingestTraceMotion(tr);
 
-            const sid = sh.session_id || tr.session_id || '';
-            const logit = (sh.active_model || tr.active_model) === 'v121';
-            const links = Array.isArray(sh.links) ? sh.links : [];
-            const cur = getCurrentLinkSnapshot();
-            const act = activeTrial();
+            const sid = tr.session_id || '';
+        const logit = true;
+            const links = Array.isArray(tr.links) ? tr.links : [];
 
-            // 1. Attribute model & final alarm events from /api/fall/shadow
-            for (const l of links) {
-                const mac = (l.mac || '').toUpperCase();
-                for (const ev of (Array.isArray(l.events) ? l.events : [])) {
-                    const key = `${sid}:${mac}:${ev.wall_ms}`;
-                    if (!seenShadowEvents.has(key)) {
-                        seenShadowEvents.add(key);
-                        if (seededEvents && sh.running) {
-                            const insp = ev.inspect || {};
-                            attributeHit('model');
-                            if (!ev.blocked) attributeHit('final');
-                            if (act) act.logged = true;
-                            state.logs.unshift({
-                                wall_ms: ev.wall_ms || Date.now(),
-                                model_alarm: true,
-                                model_score_str: fmtScore(ev.fall_score, logit),
-                                shadow_ready: Boolean(insp.ready),
-                                shadow_pass: Boolean(insp.pass),
-                                shadow_score_str: typeof insp.score === 'number' ? insp.score.toFixed(2) : '—',
-                                shadow_detail: fmtShadowDetail(insp),
-                                blocked: Boolean(ev.blocked),
-                                final_alarm: !ev.blocked,
-                                actual: act ? act.type : ''
-                            });
-                        }
-                    }
+            // Trace snapshots repeat recent alarms. Seed once without logging past events.
+            for (const link of links) {
+                const mac = (link.mac || '').toUpperCase();
+                const alarms = link.snapshot?.energy_events ?? link.snapshot?.alarms;
+                if (!Array.isArray(alarms)) continue;
+                for (const alarm of alarms) {
+                    const key = `${sid}:${mac}:${alarm.wall_ms}:${alarm.peak_t ?? alarm.t}`;
+                    if (seenAlarms.has(key)) continue;
+                    seenAlarms.add(key);
+                    if (!seededEvents || !tr.running) continue;
+
+                    // Convert peak age using this TX's clock, independent of router wall-clock offset.
+                    const peakMs = Date.now() - 1000 * (link.snapshot.t - alarm.peak_t);
+                    const act = [...state.trials].reverse().find(trial => trial.session === sid &&
+                        peakMs >= trial.pressWallMs && peakMs - trial.pressWallMs <= TRIAL_WINDOW_MS);
+                    attributeHit('model', act);
+                    const accepted = alarm.alarm ?? true;
+                    if (accepted) attributeHit('final', act);
+                    if (act) act.logged = true;
+                    state.logs.unshift({
+                        wall_ms: alarm.wall_ms || Date.now(),
+                        model_alarm: true,
+                        mac, profile: tr.active_model, energy_gate: alarm.energy_gate,
+                        still_share: alarm.still_share, burst_s: alarm.burst_s,
+                        model_score_str: fmtScore(alarm.score, logit),
+                        energy_db: alarm.energy_db,
+                        energy_threshold_db: link.snapshot.energy_threshold_db,
+                        energy_pass: alarm.energy_pass,
+                        reason: alarm.reason,
+                        blocked: !accepted,
+                        final_alarm: accepted,
+                        actual: act ? act.type : ''
+                    });
                 }
             }
             seededEvents = true;
 
-            // 2. Attribute shadow rising edge & finalize expired trials that had no model alarm
-            if (cur && cur.running) {
-                if (cur.shadowReady && cur.shadowPass && !prevShadowPass) {
-                    attributeHit('shadow');
-                }
-                prevShadowPass = Boolean(cur.shadowReady && cur.shadowPass);
-            } else {
-                prevShadowPass = false;
-            }
-            finalizeUnloggedTrials(false);
+            finalizeUnloggedTrials();
 
             if (state.logs.length > MAX_LOGS) state.logs.length = MAX_LOGS;
             saveState();

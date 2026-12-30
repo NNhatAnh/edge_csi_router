@@ -2629,6 +2629,7 @@ std::string WebServer::buildShared100HzJson(const std::string &req_mac, double s
 
     bool first_dev = true;
     std::vector<MotionDetector::SharedFrontendFrame> frames;
+    std::vector<std::pair<double, float>> energy_trace;
     char buf[64];
     for (const auto &ctx : list) {
         std::string mac_key;
@@ -2647,8 +2648,11 @@ std::string WebServer::buildShared100HzJson(const std::string &req_mac, double s
             raw_rate_hz = ctx->motion_detector.getRawPacketRateHz();
             active_fs_hz = ctx->motion_detector.getActiveFsHz();
             ctx->motion_detector.getShared100HzWindow(span_s, frames);
+            ctx->motion_detector.getEnergyTrace(since_s, span_s, energy_trace);
         }
 
+        // findDeviceContext can fall back to the primary device on disconnect.
+        if (!req_mac.empty() && !equalsIgnoreCase(mac_key, req_mac)) continue;
         if (!first_dev) out += ',';
         first_dev = false;
         out += '"';
@@ -2658,6 +2662,16 @@ std::string WebServer::buildShared100HzJson(const std::string &req_mac, double s
         std::snprintf(buf, sizeof(buf), ",\"raw_rate_hz\":%.2f,\"active_fs_hz\":%.1f,\"energy_db\":%.2f",
                       raw_rate_hz, active_fs_hz, static_cast<double>(energy_db));
         out += buf;
+        // Keep the 42 inputs unchanged and preserve float precision at the gate.
+        out += ",\"energy_trace\":[";
+        bool first_energy = true;
+        for (const auto &[t, db] : energy_trace) {
+            if (!first_energy) out += ',';
+            first_energy = false;
+            std::snprintf(buf, sizeof(buf), "[%.4f,%.9g]", t, static_cast<double>(db));
+            out += buf;
+        }
+        out += ']';
         out += ",\"frames\":[";
         bool first_fr = true;
         for (const auto &sf : frames) {

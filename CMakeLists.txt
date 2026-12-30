@@ -43,14 +43,9 @@ target_link_libraries(wake-score-web PRIVATE pthread m)
 target_link_options(wake-score-web PRIVATE -static)
 
 set(FALL_SRC
-  src/fall/stream_frontend.cpp
-  src/fall/window_preprocess.cpp
-  src/fall/defall_features.cpp
-  src/fall/defall_model.cpp
-  src/fall/fall121_engine.cpp
+  src/fall/fall13_engine.cpp
   src/fall/fall_detector.cpp
   src/fall/alarm_merge.cpp
-  src/fall/shadow_filter.cpp
 )
 add_executable(defall_multi_service
   tools/defall_multi_service.cpp
@@ -67,9 +62,14 @@ add_custom_command(TARGET wake-score-web POST_BUILD
     COMMAND chmod +x "${CMAKE_SOURCE_DIR}/wake-score-web" 2>/dev/null || true
 )
 
-add_custom_command(TARGET edge_csi_daemon POST_BUILD
+add_custom_target(runtime_assets ALL
     COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/web" "${CMAKE_BINARY_DIR}/web"
-    COMMAND ${CMAKE_COMMAND} -E copy_directory "${CMAKE_SOURCE_DIR}/models" "${CMAKE_BINARY_DIR}/models"
+    COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_BINARY_DIR}/models"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_SOURCE_DIR}/models/M5R_logistic.txt"
+        "${CMAKE_SOURCE_DIR}/models/fall_v131.bin"
+        "${CMAKE_SOURCE_DIR}/models/fall_v13_10s.bin"
+        "${CMAKE_BINARY_DIR}/models/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/start_all.sh" "${CMAKE_BINARY_DIR}/start_all.sh"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/stop_all.sh" "${CMAKE_BINARY_DIR}/stop_all.sh"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/capture_wake.sh" "${CMAKE_BINARY_DIR}/capture_wake.sh"
@@ -80,6 +80,9 @@ add_custom_command(TARGET edge_csi_daemon POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/web/wifi.jpg" "${CMAKE_BINARY_DIR}/wifi.jpg"
     COMMENT ">>> Da dong bo cac script .sh, edge_csi, models va web vao: ${CMAKE_BINARY_DIR}"
 )
+
+add_dependencies(defall_multi_service runtime_assets)
+add_dependencies(edge_csi_daemon runtime_assets)
 
 if(EXISTS "${CMAKE_SOURCE_DIR}/wake_native")
     add_custom_command(TARGET edge_csi_daemon POST_BUILD
