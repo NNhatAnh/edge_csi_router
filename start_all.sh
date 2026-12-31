@@ -77,7 +77,9 @@ echo "[3/5] Khởi động Fall 1.3.1 trên cổng $FALL_PORT (log: $FALL_LOG)..
     child=
     while :; do
         "$DIR/defall_multi_service" --port "$FALL_PORT" --daemon "127.0.0.1:$PORT" \
+            --blynk-env "$DIR/.env" \
             --model-v131 "$DIR/models/fall_v131.bin" --model-v13-10s "$DIR/models/fall_v13_10s.bin" \
+            --model-v131t "$DIR/models/fall_v131t.bin" \
             --default-model v131 --web "$DIR/web/fall" >>"$FALL_LOG" 2>&1 &
         child=$!
         wait "$child" || true

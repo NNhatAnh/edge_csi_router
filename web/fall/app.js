@@ -33,7 +33,8 @@ let rmsYBoundsCache = new Map();   // mac -> { lo, hi }
 
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 const clock = t => Math.max(0, t - origin).toFixed(1) + ' s';
-const isLogitModel = s => s?.score_unit === 'logit' || ['v131', 'v13_10s'].includes(activeModel);
+const isLogitModel = s => s?.score_unit === 'logit' || ['v131', 'v131t', 'v13_10s'].includes(activeModel);
+const fallbackTau = () => activeModel === 'v131t' ? -0.940247 : -0.945554;
 const fmtScore = (v, logit) => v == null || !Number.isFinite(v) ? '—' : (logit ? v.toFixed(2) : (v * 100).toFixed(1) + '%');
 const rawEnd = () => Math.max(origin, ...tracks.map(a => Number.isFinite(a.snap?.t) ? a.snap.t : origin));
 const displayEndNow = () => (frozen || !running || offline || !tracks.length) ? rawEnd() : Math.max(origin, smoothEnd);
@@ -1012,7 +1013,7 @@ function renderChartsOnly() {
     const endT = start + span;
     const refSnap = tracks[0]?.snap;
     const logit = isLogitModel(refSnap);
-    const tau = typeof refSnap?.tau === 'number' ? refSnap.tau : (logit ? -0.945554 : 0.4);
+    const tau = typeof refSnap?.tau === 'number' ? refSnap.tau : (logit ? fallbackTau() : 0.4);
     const isAlarmAt = getIsAlarmAt(mark);
 
     $('right').textContent = clock(t);
@@ -1085,7 +1086,7 @@ function updateUiAndCharts() {
     const isAlarmAt = getIsAlarmAt(mark);
     const refSnap = tracks[0]?.snap;
     const logit = isLogitModel(refSnap);
-    const tau = typeof refSnap?.tau === 'number' ? refSnap.tau : (logit ? -0.945554 : 0.4);
+    const tau = typeof refSnap?.tau === 'number' ? refSnap.tau : (logit ? fallbackTau() : 0.4);
 
     // TX Quick Strip
     const strip = $('tx-strip');
@@ -1404,11 +1405,14 @@ function applyModelState(state) {
     if (!state) return;
     const mid = state.active_model || state.model_id || '';
     if (mid) activeModel = mid;
-    const name = state.model || (mid === 'v13_10s' ? 'Fall 1.3 (giảm báo nhầm 10s)' : 'Fall 1.3.1');
+    const profile = state.available_models?.find(m => m.id === mid);
+    const name = profile?.label || state.model || (mid === 'v131t' ? 'Fall 1.3.1 (bản thử C1)' :
+        mid === 'v13_10s' ? 'Fall 1.3 (giảm báo nhầm 10s)' : 'Fall 1.3.1');
     $('modelTitle').textContent = name;
     document.title = 'Phát hiện ngã · ' + name;
-    if (typeof state.tau === 'number' && $('threshKey')) {
-        $('threshKey').textContent = isLogitModel(state) ? ('┄ Ngưỡng ' + state.tau.toFixed(2)) : ('┄ Ngưỡng ' + Math.round(state.tau * 100) + '%');
+    const tau = state.tau ?? profile?.tau;
+    if (Number.isFinite(tau) && $('threshKey')) {
+        $('threshKey').textContent = '┄ Ngưỡng ' + (isLogitModel(state) ? tau.toFixed(6) : Math.round(tau * 100) + '%');
     }
     const sel = $('modelSelect');
     if (Array.isArray(state.available_models) && state.available_models.length) {
@@ -1424,7 +1428,7 @@ function applyModelState(state) {
         if (mid) sel.value = mid;
     }
     $('footerNote').textContent = name + ' · CSI 100 Hz · Xét độ yên từ giây 2 đến giây 10 sau đỉnh' +
-        (mid === 'v131' ? ' · Burst 6 dB / 0,5 s' : '');
+        (mid === 'v131' || mid === 'v131t' ? ' · Burst 6 dB / 0,5 s' : '');
 }
 
 async function switchModel(val) {
@@ -1495,6 +1499,70 @@ async function syncGates(name) {
 
 for (const name of switches) $(name).onclick = () => syncGates(name);
 syncGates();
+
+// Test events never enter the detector or its alarm history.
+const blynkMessages = {
+    missing: 'Chưa có AuthToken trên router',
+    config: 'Kiểm tra cấu hình Blynk trong .env',
+    transport: 'Thiếu công cụ gửi HTTPS trên router',
+    network: 'Không kết nối được Blynk qua HTTPS',
+    timeout: 'Blynk phản hồi quá hạn',
+    limited: 'Blynk giới hạn lượt gửi',
+    token: 'AuthToken không hợp lệ',
+    event: 'Không tìm thấy mã sự kiện trên Blynk',
+    region: 'Kiểm tra máy chủ Blynk của thiết bị',
+    rejected: 'Blynk từ chối yêu cầu',
+    overflow: 'Hàng đợi thông báo đầy',
+    accepted: 'Blynk đã tiếp nhận'
+};
+let blynkTimer, blynkVersion = 0;
+async function refreshBlynk(action = 'status') {
+    const revision = ++blynkVersion;
+    clearTimeout(blynkTimer);
+    const toggle = $('blynkSwitch'), test = $('blynkTest'), state = $('blynkState');
+    let interval = 5000;
+    try {
+        const options = {cache: 'no-store'};
+        if (action !== 'status') {
+            test.disabled = toggle.disabled = true;
+            state.textContent = action === 'test' ? 'Đang gửi thử…' : 'Đang cập nhật…';
+            options.method = 'POST';
+            options.headers = {'X-Fall-Control': '1'};
+            options.body = action === 'test'
+                ? new URLSearchParams({mac: focusMac || ''})
+                : 'enabled=' + (toggle.getAttribute('aria-checked') === 'true' ? '0' : '1');
+        }
+        const res = await fetchWithTimeout('/api/blynk/' + action, options, 3500);
+        if (!res.ok && res.status !== 409) throw Error();
+        const data = await res.json();
+        if (revision !== blynkVersion) return;
+        toggle.setAttribute('aria-checked', String(data.enabled));
+        toggle.querySelector('span').textContent = data.enabled ? 'Bật' : 'Tắt';
+        toggle.disabled = Boolean(data.error);
+        test.disabled = Boolean(data.error || data.busy || data.wait_ms > 0);
+        test.textContent = data.wait_ms > 0 ? 'Gửi lại sau ' + Math.ceil(data.wait_ms / 1000) + ' s' : 'Gửi thông báo thử';
+        state.textContent = data.error ? blynkMessages[data.error] : data.busy ? 'Đang gửi…' :
+            data.enabled ? 'Đã cấu hình' : 'Đã tắt gửi tự động';
+        state.classList.toggle('warn', Boolean(data.error));
+        const last = $('blynkLast');
+        last.textContent = data.last
+            ? (data.kind === 'test' ? 'Gửi thử' : 'Cảnh báo') + ' · ' +
+              new Date(data.last * 1000).toLocaleString('vi-VN') + ' · ' + (blynkMessages[data.result] || 'Lỗi gửi')
+            : 'Chưa gửi thông báo';
+        last.style.color = data.last && data.result !== 'accepted' ? 'var(--status-motion)' : '';
+        if (data.wait_ms || data.busy) interval = 600;
+    } catch {
+        if (revision !== blynkVersion) return;
+        test.disabled = toggle.disabled = true;
+        state.classList.add('warn');
+        state.textContent = 'Không đọc được trạng thái Blynk từ router';
+    } finally {
+        if (revision === blynkVersion) blynkTimer = setTimeout(() => refreshBlynk(), interval);
+    }
+}
+$('blynkSwitch').onclick = () => refreshBlynk('config');
+$('blynkTest').onclick = () => refreshBlynk('test');
+refreshBlynk();
 
 function schedulePoll(delayMs) {
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = 0; }

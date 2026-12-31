@@ -448,6 +448,7 @@ function setDeviceAlias(mac, alias) {
     try {
         localStorage.setItem(DEVICE_ALIAS_STORAGE_KEY, JSON.stringify(deviceAliases));
     } catch (_) {}
+    window.dispatchEvent(new CustomEvent('csi-alias-change', {detail: {mac: key, name: clean}}));
 }
 
 function getDeviceDisplayName(mac, fallbackName = '') {
@@ -3372,7 +3373,7 @@ function renderCfrUI() {
 }
 
 function getDisconnectedMultiTargetMacs(targets, captureMode) {
-    if (captureMode !== 'multi' || !Array.isArray(targets)) return new Set();
+    if (!cfrState.running || captureMode !== 'multi' || !Array.isArray(targets)) return new Set();
     return new Set(
         targets
             .filter(target => target.connected === false && target.mac)
@@ -3381,10 +3382,7 @@ function getDisconnectedMultiTargetMacs(targets, captureMode) {
 }
 
 function getVisibleProberClients(clients) {
-    const disconnectedMacs = getDisconnectedMultiTargetMacs(cfrState.targets, cfrState.capture_mode);
-    return Array.isArray(clients)
-        ? clients.filter(client => !disconnectedMacs.has((client.mac || '').toLowerCase()))
-        : [];
+    return Array.isArray(clients) ? clients : [];
 }
 
 function pruneDisconnectedMultiTargets(disconnectedMacs) {
@@ -4306,7 +4304,7 @@ let lastRenderedClientsSig = '';
 
 function computeClientsSignature(cards, clients) {
     if (!Array.isArray(clients) && !Array.isArray(cards)) return '';
-    const cSig = (clients || []).map(c => `${c.mac}|${c.ip}|${c.iface}|${c.signal_dbm}|${c.inactive_ms}`).join(';');
+    const cSig = (clients || []).map(c => `${c.mac}|${c.ip}|${c.hostname || ''}|${c.iface}|${c.signal_dbm}|${c.inactive_ms}`).join(';');
     const cardSig = (cards || []).map(card => `${card.iface}|${card.station_count}|${card.max_bandwidth}`).join(';');
     return `${cardSig}##${cSig}`;
 }

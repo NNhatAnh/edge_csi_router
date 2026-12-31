@@ -648,8 +648,12 @@ void CFRController::checkTargetConnectionLocked() {
     size_t active_remaining = 0;
     std::string last_lost_desc;
     for (auto &t : targets_) {
-        if (!t.cfr_enabled) continue;
-        if (!isStationConnectedLocked(t.mac, t.iface)) {
+        const bool online = isStationConnectedLocked(t.mac, t.iface);
+        if (!t.cfr_enabled) {
+            t.connected = online;
+            continue;
+        }
+        if (!online) {
             ++t.disconnect_count;
             std::cerr << "[CFR] Target station " << t.mac
                       << " connection check failed (" << t.disconnect_count << "/2)\n";
@@ -1603,6 +1607,7 @@ bool CFRController::stopCaptureLocked() {
 
     pid_ = -1;
     running_ = false;
+    targets_.clear();
     releaseSpoolLockLocked();
     DriverAuditLogger::instance().log("CFR", "STOP_COMPLETE", target_mac_,
         "last_file=" + last_captured_file_ + " size=" + std::to_string(last_captured_size_) +

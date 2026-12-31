@@ -465,7 +465,7 @@ ProberStatus ActiveProber::getStatus(bool scan_network) {
         {
             std::lock_guard<std::mutex> lock(scan_cache_mutex_);
             if (!cached_cards_.empty() &&
-                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_scan_time_).count() < 6000) {
+                std::chrono::duration_cast<std::chrono::milliseconds>(now - last_scan_time_).count() < 3500) {
                 c_cards = cached_cards_;
                 c_clients = cached_clients_;
                 hit_cache = true;

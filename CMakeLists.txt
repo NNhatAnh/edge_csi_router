@@ -43,6 +43,7 @@ target_link_libraries(wake-score-web PRIVATE pthread m)
 target_link_options(wake-score-web PRIVATE -static)
 
 set(FALL_SRC
+  src/blynk_notifier.cpp
   src/fall/fall13_engine.cpp
   src/fall/fall_detector.cpp
   src/fall/alarm_merge.cpp
@@ -68,6 +69,7 @@ add_custom_target(runtime_assets ALL
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_SOURCE_DIR}/models/M5R_logistic.txt"
         "${CMAKE_SOURCE_DIR}/models/fall_v131.bin"
+        "${CMAKE_SOURCE_DIR}/models/fall_v131t.bin"
         "${CMAKE_SOURCE_DIR}/models/fall_v13_10s.bin"
         "${CMAKE_BINARY_DIR}/models/"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${CMAKE_SOURCE_DIR}/start_all.sh" "${CMAKE_BINARY_DIR}/start_all.sh"

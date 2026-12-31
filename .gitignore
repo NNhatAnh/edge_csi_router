@@ -128,6 +128,12 @@ scratch/
 tests/
 tools/monitor_router_perf.py
 
+# Router credentials and local device names
+.env
+.env.*
+!.env.example
+.blynk_aliases*
+
 # Draw.io lock / backup temp files
 *.bkp
 .~*

@@ -2,6 +2,7 @@
 #include "csi_parser.hpp" // escapeJsonString
 #include "fall/alarm_merge.hpp"
 #include "fall/fall_detector.hpp"
+#include "blynk_notifier.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -36,10 +37,12 @@ constexpr size_t kMaxLinks = 10;
 constexpr size_t kMaxEvents = 50;
 
 struct Options {
+    std::string blynk_env = ".env";
     int port = 5245;
     std::string daemon_host = "127.0.0.1";
     int daemon_port = 5243;
     std::string model="/root/defall_multi/models/fall_v131.bin";
+    std::string trial="/root/defall_multi/models/fall_v131t.bin";
     std::string alternate="/root/defall_multi/models/fall_v13_10s.bin";
     std::string default_model="v131";
     std::string web_dir = "/root/defall_multi/web";
@@ -270,32 +273,60 @@ struct Ingest {
 };
 
 std::atomic<bool> g_energy{false};
-fall::Fall13Model g_primary, g_alternate;
-fall::FallDetector g_idle_primary, g_idle_alternate;
+fall::Fall13Model g_primary, g_trial, g_alternate;
+fall::FallDetector g_idle_primary, g_idle_trial, g_idle_alternate;
+bool g_trial_ready = false;
 Capture g_cap;
 Ingest g_in;
+BlynkNotifier::Names clientNames(const Options &o) {
+    BlynkNotifier::Names names;
+    std::string body, type;
+    if (httpCall(o,"GET","/api/prober","",body,type)!=200) return names;
+    size_t pos=0;
+    while ((pos=body.find("\"mac\"",pos))!=std::string::npos) {
+        auto end=body.find('}',pos);
+        if (end==std::string::npos) break;
+        auto record=body.substr(pos,end-pos);
+        auto mac=jsonString(record,"mac"), name=jsonString(record,"hostname");
+        if (name.empty() || name=="*") name=jsonString(record,"ip");
+        if (normalizeMac(mac) && !name.empty() && name.size()<=128) names[mac]=name;
+        pos=end+1;
+    }
+    return names;
+}
+
 class Events {
   public:
+    BlynkNotifier blynk;
     explicit Events(double merge_s) : merge_s_(merge_s), active_(merge_s) {}
 
-    void add(const std::string &mac, double t) {
+    void resetSession() {
+        std::lock_guard<std::mutex> lk(m_);
+        recent_.clear();
+    }
+
+    void add(const std::string &mac, double t, const std::string &model, double db) {
         std::lock_guard<std::mutex> lk(m_);
         // A late callback can belong to a recently closed event. Use the same chip-time
         // comparison as AlarmMerger and prefer the closest matching event.
         fall::AlarmMerger *match = nullptr;
+        uint64_t matchId = 0;
         double nearest = merge_s_;
         for (auto it = recent_.rbegin(); it != recent_.rend(); ++it) {
             const double distance = std::abs(t - it->events().back().t_last);
             if (distance <= merge_s_ && (!match || distance < nearest)) {
                 nearest = distance;
                 match = &*it;
+                matchId = sequence_ - static_cast<uint64_t>(it-recent_.rbegin());
             }
         }
         if (match) {
             match->add(mac, t);
+            blynk.alarm(matchId,false,mac,model,db);
             return;
         }
         active_.add(mac, t);
+        blynk.alarm(++sequence_,true,mac,model,db);
         recent_.push_back(std::move(active_));
         active_ = fall::AlarmMerger(merge_s_);
         if (recent_.size() > kMaxEvents)
@@ -312,22 +343,34 @@ class Events {
 
   private:
     const double merge_s_;
+    uint64_t sequence_ = 0;
     std::mutex m_;
     fall::AlarmMerger active_;
     std::deque<fall::AlarmMerger> recent_;
 };
 
 const fall::FallDetector &idleFor(const std::string &id) {
+    if (id=="v131t") return g_idle_trial;
     return id=="v131" ? g_idle_primary : g_idle_alternate;
+}
+
+const fall::Fall13Model &modelFor(const std::string &id) {
+    if (id=="v131t") return g_trial;
+    return id=="v131" ? g_primary : g_alternate;
 }
 
 std::string availableModelsJsonLocked() {
     std::ostringstream oss;
     oss << ",\"active_model\":\"" << g_cap.active_model << "\",\"available_models\":[";
-    for (auto m:{&g_primary,&g_alternate}) {
+    for (auto m:{&g_primary,&g_trial,&g_alternate}) {
         if (m!=&g_primary) oss << ',';
+        if (m==&g_trial && !g_trial_ready) {
+            oss << u8"{\"id\":\"v131t\",\"name\":\"Fall 1.3.1 (bản thử C1 · không khả dụng)\",\"ready\":false}";
+            continue;
+        }
         oss << "{\"id\":\"" << m->id << "\",\"name\":\"" << m->name
-            << "\",\"label\":\"" << m->name << "\",\"ready\":true,\"tau\":" << m->tau
+            << "\",\"label\":\"" << (m==&g_trial ? u8"Fall 1.3.1 (bản thử C1)" : m->name)
+            << "\",\"ready\":true,\"tau\":" << m->tau
             << ",\"score_unit\":\"logit\",\"carrier_mhz\":2412,\"burst\":" << (m->hold?"true":"false") << '}';
     }
     return oss.str()+"]";
@@ -365,12 +408,13 @@ void updateLinks(Events &events) {
         if (next[i])
             continue;
         auto link = std::make_unique<Link>(keys[i]);
-        link->detector.init(g_cap.active_model=="v131" ? g_primary : g_alternate,g_energy);
-        link->detector.setWindowCallback([ptr = link.get(), &events](const fall::WindowResult &r) {
+        link->detector.init(modelFor(g_cap.active_model),g_energy);
+        const auto modelName=modelFor(g_cap.active_model).name;
+        link->detector.setWindowCallback([ptr = link.get(), &events, modelName](const fall::WindowResult &r) {
             ++ptr->windows;
             if (r.alarm) {
                 ++ptr->alarms;
-                events.add(ptr->mac, r.end);
+                events.add(ptr->mac, r.end, modelName, r.energy_peak_db);
                 std::printf("[defall_multi] ALARM mac=%s t=%.2f score=%.3f energy=%.2f\n",
                             ptr->mac.c_str(), r.end, r.score, r.energy_peak_db);
                 std::fflush(stdout);
@@ -426,6 +470,7 @@ void statusLoop(const Options &o, Events &events) {
                 if (running && sid != g_cap.session_id) {
                     g_cap.stopped_trace.clear();
                     g_cap.links.clear();
+                    events.resetSession();
                 }
                 g_cap.running = running;
                 g_cap.multi = multi;
@@ -752,12 +797,59 @@ void handleClient(int fd, const Options &o, Events &events) {
     };
     std::string out;
 
-    if (path == "/api/fall/model") {
+    if (path.compare(0,11,"/api/blynk/")==0) {
+        auto &notifier=events.blynk;
+        const std::string headers=head+"\r\n";
+        auto header=[&](const std::string &name) {
+            auto pos=headers.find("\r\n"+name+": ");
+            if (pos==std::string::npos) return std::string();
+            pos+=name.size()+4;
+            return headers.substr(pos,headers.find("\r\n",pos)-pos);
+        };
+        const auto host=header("host"), origin=header("origin");
+        const bool alias=path=="/api/blynk/alias";
+        const auto dashboard=host.substr(0,host.rfind(':'))+":"+std::to_string(o.daemon_port);
+        const bool parent=alias && !host.empty() && (origin=="http://"+dashboard || origin=="https://"+dashboard);
+        if (parent && method=="OPTIONS") {
+            out="HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: "+origin+
+                "\r\nAccess-Control-Allow-Methods: POST\r\nAccess-Control-Allow-Headers: X-Fall-Control, Content-Type\r\nConnection: close\r\n\r\n";
+        } else if (path=="/api/blynk/status" && method=="GET") {
+            out=response("200 OK","application/json",notifier.status());
+        } else if (method!="POST" || header("x-fall-control")!="1" ||
+                   (!origin.empty() && !parent && origin!="http://"+host && origin!="https://"+host)) {
+            out=response("403 Forbidden","text/plain","control denied");
+        } else if (alias) {
+            auto mac=formValue(body,"mac");
+            if (!normalizeMac(mac) || body.find("name=")==body.npos ||
+                !notifier.setAlias(mac,formValue(body,"name"),formValue(body,"initial")=="1"))
+                out=response("400 Bad Request","text/plain","alias not saved");
+            else out=response("200 OK","application/json","{}");
+        } else if (path=="/api/blynk/config" && (body=="enabled=1" || body=="enabled=0")) {
+            notifier.enable(body=="enabled=1");
+            out=response("200 OK","application/json",notifier.status());
+        } else if (path=="/api/blynk/test") {
+            auto mac=formValue(body,"mac");
+            std::string model;
+            {
+                std::lock_guard<std::mutex> lk(g_cap.m);
+                model=modelFor(g_cap.active_model).name;
+                if (mac.empty() && !g_cap.links.empty()) mac=g_cap.links.front()->mac;
+                if (mac.empty()) mac=g_cap.target_mac;
+            }
+            if (!mac.empty() && !normalizeMac(mac)) out=response("400 Bad Request","text/plain","invalid device");
+            else {
+                bool queued=notifier.test(mac,model);
+                out=response(queued?"202 Accepted":"409 Conflict","application/json",notifier.status());
+            }
+        } else out=response("400 Bad Request","text/plain","invalid operation");
+    } else if (path == "/api/fall/model") {
         std::lock_guard<std::mutex> lk(g_cap.m);
         if (method == "POST") {
             if (head.find("\r\nx-fall-control: 1") == std::string::npos) {
                 out = response("403 Forbidden", "text/plain", "missing control header");
-            } else if (body == "model=v131" || body == "model=v13_10s") {
+            } else if (body == "model=v131t" && !g_trial_ready) {
+                out = response("409 Conflict", "text/plain", "C1 model unavailable");
+            } else if (body == "model=v131" || body == "model=v131t" || body == "model=v13_10s") {
                 const std::string want = body.substr(6);
                 if (want != g_cap.active_model) {
                     ++g_cap.policy_gen;
@@ -865,11 +957,13 @@ bool parseArgs(int argc, char **argv, Options &o) {
             if (c != std::string::npos)
                 o.daemon_port = std::atoi(v.c_str() + c + 1);
         } else if (a == "--model-v131") o.model=next();
+        else if (a == "--blynk-env") o.blynk_env=next();
+        else if (a == "--model-v131t") o.trial=next();
         else if (a == "--model-v13-10s") o.alternate=next();
         else if (a == "--default-model") {
             const std::string dm = lower(next());
-            if (dm != "v13_10s" && dm != "v131") {
-                std::fprintf(stderr, "--default-model requires v13_10s or v131\n");
+            if (dm != "v13_10s" && dm != "v131" && dm != "v131t") {
+                std::fprintf(stderr, "--default-model requires v13_10s, v131 or v131t\n");
                 return false;
             }
             o.default_model = dm;
@@ -885,8 +979,8 @@ bool parseArgs(int argc, char **argv, Options &o) {
             }
         } else {
             std::fprintf(stderr,
-                         "usage: %s [--port 5245] [--daemon 127.0.0.1:5243] [--model-v131 PATH] "
-                         "[--model-v13-10s PATH] [--default-model v131|v13_10s] [--web DIR] [--merge-s S]\n",
+                         "usage: %s [--port 5245] [--daemon 127.0.0.1:5243] [--blynk-env PATH] [--model-v131 PATH] "
+                         "[--model-v131t PATH] [--model-v13-10s PATH] [--default-model v131|v131t|v13_10s] [--web DIR] [--merge-s S]\n",
                          argv[0]);
             return false;
         }
@@ -911,8 +1005,16 @@ int main(int argc, char **argv) {
     }
     g_idle_primary.init(g_primary,g_energy);
     g_idle_alternate.init(g_alternate,g_energy);
+    g_trial_ready=g_trial.load(o.trial,"v131t",error);
+    if (g_trial_ready) {
+        g_idle_trial.init(g_trial,g_energy);
+    } else {
+        std::fprintf(stderr,"[defall_multi] C1 disabled: %s\n",error.c_str());
+        if (o.default_model=="v131t") o.default_model="v131";
+    }
     g_cap.active_model=o.default_model;
     Events events(o.merge_s);
+    events.blynk.start(o.blynk_env,[&o]{return clientNames(o);});
 
     const int srv = ::socket(AF_INET, SOCK_STREAM, 0);
     const int one = 1;

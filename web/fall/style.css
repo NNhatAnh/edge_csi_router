@@ -242,6 +242,32 @@ button, input, select { font: inherit; color: inherit; }
     color: #fff;
 }
 
+.fm-blynk {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 12px;
+    padding: 7px 12px;
+    background: var(--bg-panel);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius);
+}
+#blynkTest {
+    background: #153544;
+    border: 1px solid #27748a;
+    border-radius: 7px;
+    padding: 6px 12px;
+    color: #b8eff8;
+    font-weight: 600;
+    cursor: pointer;
+}
+#blynkTest:enabled:hover { background: #205369; }
+#blynkTest:disabled { opacity: .55; cursor: default; }
+.fm-blynk-status { display: flex; align-items: baseline; flex-wrap: wrap; gap: 2px 12px; }
+#blynkState { color: var(--status-still); }
+#blynkState.warn { color: var(--status-motion); }
+#blynkLast { color: var(--text-secondary); font-size: 12px; }
+
 .fm-gate-note {
     padding: 0 4px;
     font-size: 11px;

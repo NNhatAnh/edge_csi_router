@@ -90,9 +90,10 @@ bool Fall13Model::load(const std::string &path, const std::string &profile, std:
     name.assign(b.data()+12,std::find(b.data()+12,b.data()+76,'\0'));
     double cfg[9];
     std::memcpy(cfg,&b[76],sizeof cfg);
-    const bool burst = profile=="v131";
-    if (name!=(burst ? "Fall 1.3.1" : u8"Fall 1.3 (giảm báo nhầm 10s)") ||
-        (!burst && profile!="v13_10s") || !std::isfinite(cfg[0]) ||
+    const bool burst = profile=="v131" || profile=="v131t";
+    const char *expected = profile=="v131t" ? u8"Fall 1.3.1 (bản thử)" :
+                           profile=="v131" ? "Fall 1.3.1" : u8"Fall 1.3 (giảm báo nhầm 10s)";
+    if (name!=expected || (!burst && profile!="v13_10s") || !std::isfinite(cfg[0]) ||
         cfg[1]!=10 || cfg[2]!=10 || cfg[3]!=2 || cfg[4]!=.5 || cfg[5]!=3 ||
         cfg[6]!=(burst?6:0) || cfg[7]!=(burst?.5:0) || cfg[8]!=(burst?6:0)) return false;
     id=profile;

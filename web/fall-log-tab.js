@@ -108,6 +108,7 @@
     }
 
     function profileLabel(id) {
+        if (id === 'v131t') return '1.3.1 (bản thử C1)';
         return id === 'v131' ? '1.3.1' : id === 'v13_10s' ? '1.3 (10s)' : '—';
     }
 

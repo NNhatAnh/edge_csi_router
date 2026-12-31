@@ -19,6 +19,23 @@
     main.insertBefore(panel, main.querySelector('footer'));
     const service = new URL('/', location.href);
     service.port = '5245';
+    // Existing browser names seed missing entries only. An explicit rename can replace one.
+    let aliasSync = Promise.resolve();
+    function syncAlias(mac, name, initial) {
+        if (!/^([a-f0-9]{2}:){5}[a-f0-9]{2}$/i.test(mac) || typeof name !== 'string') return;
+        aliasSync = aliasSync.then(async () => {
+            const res = await fetchWithTimeout(service.origin + '/api/blynk/alias', {
+                method: 'POST', headers: {'X-Fall-Control': '1'},
+                body: new URLSearchParams({mac, name, initial: initial ? '1' : '0'})
+            }, 3500);
+            if (!res.ok) throw new Error();
+        }).catch(() => console.warn('Chưa đồng bộ được tên thiết bị với dịch vụ cảnh báo.'));
+    }
+    window.addEventListener('csi-alias-change', e => syncAlias(e.detail.mac, e.detail.name, false));
+    // Keep the fall tab usable even if dashboard assets were cached separately.
+    if (typeof deviceAliases !== 'undefined' && deviceAliases) {
+        for (const [mac, name] of Object.entries(deviceAliases)) syncAlias(mac, name, true);
+    }
     async function fetchWithTimeout(input, options, timeoutMs) {
         if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function')
             return fetch(input, { ...options, signal: AbortSignal.timeout(timeoutMs) });
