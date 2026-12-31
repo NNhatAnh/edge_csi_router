@@ -27,12 +27,12 @@
             </nav>
             <div class="sidebar-bottom">
                 <div class="sidebar-qr-switcher-card">
-                    <div class="sidebar-qr-tabs" role="tablist" aria-label="Chọn mã QR">
+                    <div class="sidebar-qr-tabs" role="tablist" aria-label="Chọn mã QR" data-en-aria-label="Choose QR code">
                         <button type="button" class="sidebar-qr-tab-btn active" id="tab-qr-wifi" role="tab" aria-selected="true" aria-controls="panel-qr-wifi">
                             <span>QR Dashboard</span>
                         </button>
                         <button type="button" class="sidebar-qr-tab-btn" id="tab-qr-doc" role="tab" aria-selected="false" aria-controls="panel-qr-doc">
-                            <span>Tài liệu mô tả</span>
+                            <span data-en="Guide">Tài liệu mô tả</span>
                         </button>
                     </div>
 
@@ -43,8 +43,8 @@
                         </div>
                         <div class="sidebar-qr-meta">
                             <span class="sidebar-qr-kicker">WI-FI GATEWAY</span>
-                            <strong class="sidebar-qr-title">MỞ DASHBOARD</strong>
-                            <span class="sidebar-qr-sub">Quét khi đã kết nối mạng LAN</span>
+                            <strong class="sidebar-qr-title" data-en="OPEN DASHBOARD">MỞ DASHBOARD</strong>
+                            <span class="sidebar-qr-sub" data-en="Scan while connected to the LAN">Quét khi đã kết nối mạng LAN</span>
                         </div>
                     </div>
 
@@ -53,8 +53,8 @@
                         <div id="sidebarQrBox" class="sidebar-qr-box"></div>
                         <div class="sidebar-qr-meta">
                             <span class="sidebar-qr-kicker">VQEC · MOBILE WEB</span>
-                            <strong class="sidebar-qr-title">TÀI LIỆU MÔ TẢ</strong>
-                            <a href="/gioithieu" target="_blank" class="sidebar-qr-link">Mở trên điện thoại</a>
+                            <strong class="sidebar-qr-title" data-en="USER GUIDE">TÀI LIỆU MÔ TẢ</strong>
+                            <a href="/gioithieu" target="_blank" class="sidebar-qr-link" data-en="Open on phone">Mở trên điện thoại</a>
                         </div>
                     </div>
                 </div>
@@ -65,7 +65,7 @@
         <main class="main-content">
             <header class="topbar">
                 <div class="topbar-left-group">
-                    <button type="button" class="sidebar-toggle-btn" id="sidebar-toggle" title="Thu gọn / mở thanh bên" aria-label="Thu gọn thanh bên" onclick="document.getElementById('app-shell').classList.toggle('sidebar-collapsed')">☰</button>
+                    <button type="button" class="sidebar-toggle-btn" id="sidebar-toggle" title="Thu gọn / mở thanh bên" data-en-title="Toggle sidebar" aria-label="Thu gọn thanh bên" data-en-aria-label="Collapse sidebar" onclick="document.getElementById('app-shell').classList.toggle('sidebar-collapsed')">☰</button>
                     <div>
                         <div class="eyebrow" data-i18n="topbar_eyebrow">ROUTER TELEMETRY <span>/</span> RADAR &amp; DOPPLER MONITOR</div>
                         <h1 id="page-title">Wi-Fi Sensing</h1>
@@ -77,11 +77,11 @@
                         <button type="button" class="lang-btn" data-lang="en">EN</button>
                     </div>
                     <button class="calibrate-btn" id="calibrate-button" type="button" data-i18n="btn_calibrate">Hiệu chuẩn lại</button>
-                    <div class="connection-live-pill" id="connection-pill" title="Trạng thái kết nối">
+                    <div class="connection-live-pill" id="connection-pill" title="Trạng thái kết nối" data-en-title="Connection status">
                         <span id="status-dot" class="live-status-dot"></span>
                         <div class="connection-text">
                             <strong id="status" class="live-status-text" data-i18n="status_connecting">ĐANG KẾT NỐI</strong>
-                            <small id="last-update" class="last-update-text">Chưa nhận frame</small>
+                            <small id="last-update" class="last-update-text" data-en="No frames received yet">Chưa nhận frame</small>
                         </div>
                     </div>
                 </div>
@@ -105,16 +105,16 @@
 
                     <div class="cfr-toolbar-clusters">
                         <div class="cfr-unified-group">
-                            <span class="cfr-bw-title">Chế độ:</span>
-                            <div class="cfr-bw-chips" id="cfr-capture-mode-chips" role="radiogroup" aria-label="Chế độ số lượng thiết bị">
-                                <button type="button" class="cfr-bw-chip" data-capture-mode="single" title="Thu &amp; xử lý 1 thiết bị (hỗ trợ 5 GHz &amp; 2.4 GHz)">1 thiết bị</button>
-                                <button type="button" class="cfr-bw-chip active" data-capture-mode="multi" title="Thu &amp; XLTH đồng thời tối đa 10 thiết bị đa băng tần (2.4 GHz + 5 GHz)">Đa thiết bị (max 10)</button>
+                            <span class="cfr-bw-title" data-en="Mode">Chế độ:</span>
+                            <div class="cfr-bw-chips" id="cfr-capture-mode-chips" role="radiogroup" aria-label="Chế độ số lượng thiết bị" data-en-aria-label="Device selection mode">
+                                <button type="button" class="cfr-bw-chip" data-capture-mode="single" title="Thu &amp; xử lý 1 thiết bị (hỗ trợ 5 GHz &amp; 2.4 GHz)" data-en-title="Capture and process one device on 5 GHz or 2.4 GHz" data-en="Single device">1 thiết bị</button>
+                                <button type="button" class="cfr-bw-chip active" data-capture-mode="multi" title="Thu &amp; XLTH đồng thời tối đa 10 thiết bị đa băng tần (2.4 GHz + 5 GHz)" data-en-title="Capture and process up to 10 devices across 2.4 GHz and 5 GHz" data-en="Multiple devices (up to 10)">Đa thiết bị (max 10)</button>
                             </div>
                         </div>
 
                         <div class="cfr-unified-group">
                             <span class="cfr-bw-title">BW:</span>
-                            <div class="cfr-bw-chips" id="cfr-bw-chips" role="radiogroup" aria-label="Băng thông CFR">
+                            <div class="cfr-bw-chips" id="cfr-bw-chips" role="radiogroup" aria-label="Băng thông CFR" data-en-aria-label="CFR bandwidth">
                                 <button type="button" class="cfr-bw-chip active" data-bw="0">20M</button>
                                 <button type="button" class="cfr-bw-chip" data-bw="1">40M</button>
                                 <button type="button" class="cfr-bw-chip" data-bw="2">80M</button>
@@ -131,20 +131,20 @@
                         </div>
 
                         <div class="cfr-unified-group">
-                            <span class="cfr-bw-title">Chu kỳ:</span>
-                            <div class="cfr-bw-chips" id="cfr-rate-chips" role="radiogroup" aria-label="Chu kỳ kích gói">
+                            <span class="cfr-bw-title" data-en="Interval">Chu kỳ:</span>
+                            <div class="cfr-bw-chips" id="cfr-rate-chips" role="radiogroup" aria-label="Chu kỳ kích gói" data-en-aria-label="Probe interval">
                                 <button type="button" class="cfr-bw-chip" data-ms="1">1ms</button>
                                 <button type="button" class="cfr-bw-chip" data-ms="2">2ms</button>
-                                <button type="button" class="cfr-bw-chip" data-ms="3" title="~276-333 Hz · Chuẩn thu tập trung dùng chung Phát hiện Người + Ngã">3ms</button>
+                                <button type="button" class="cfr-bw-chip" data-ms="3" title="~276-333 Hz · Chuẩn thu tập trung dùng chung Phát hiện Người + Ngã" data-en-title="~276–333 Hz · Shared capture for presence and fall detection">3ms</button>
                                 <button type="button" class="cfr-bw-chip" data-ms="5">5ms</button>
                                 <button type="button" class="cfr-bw-chip" data-ms="10">10ms</button>
-                                <button type="button" class="cfr-bw-chip active" data-ms="20" title="50 Hz/máy · Khuyến nghị cho thu đồng thời nhiều thiết bị">20ms</button>
+                                <button type="button" class="cfr-bw-chip active" data-ms="20" title="50 Hz/máy · Khuyến nghị cho thu đồng thời nhiều thiết bị" data-en-title="50 Hz per device · Recommended for multiple devices">20ms</button>
                                 <button type="button" class="cfr-bw-chip" data-ms="50">50ms</button>
                             </div>
                         </div>
 
                         <button type="button" class="cfr-drawer-toggle-btn details-toggle-btn" id="cfr-drawer-toggle-btn" aria-expanded="false">
-                            <span>Chi tiết &amp; Danh sách ▾</span>
+                            <span data-en="Details &amp; devices ▾">Chi tiết &amp; Danh sách ▾</span>
                         </button>
                     </div>
                 </div>
@@ -153,10 +153,10 @@
                 <div class="cfr-advanced-drawer device-list-drawer" id="cfr-advanced-drawer" hidden>
                     <div class="drawer-head">
                         <div>
-                            <strong>Danh sách thiết bị TX đang giám sát</strong>
-                            <span class="drawer-sub">Chọn thiết bị mục tiêu theo Card Wi-Fi hoặc theo dõi thông số thu thời gian thực</span>
+                            <strong data-en="Monitored transmitters">Danh sách thiết bị TX đang giám sát</strong>
+                            <span class="drawer-sub" data-en="Choose devices by Wi-Fi adapter or monitor live capture metrics">Chọn thiết bị mục tiêu theo Card Wi-Fi hoặc theo dõi thông số thu thời gian thực</span>
                         </div>
-                        <button type="button" class="drawer-close-btn" id="cfr-drawer-close" aria-label="Đóng danh sách" onclick="document.getElementById('cfr-advanced-drawer').hidden=true;const b=document.getElementById('cfr-drawer-toggle-btn');if(b){b.setAttribute('aria-expanded','false');b.querySelector('span').textContent='Chi tiết & Danh sách ▾';}">×</button>
+                        <button type="button" class="drawer-close-btn" id="cfr-drawer-close" aria-label="Đóng danh sách" data-en-aria-label="Close device list" onclick="document.getElementById('cfr-advanced-drawer').hidden=true;const b=document.getElementById('cfr-drawer-toggle-btn');if(b){b.setAttribute('aria-expanded','false');b.querySelector('span').textContent='Chi tiết & Danh sách ▾';}">×</button>
                     </div>
                     <div class="drawer-body-scroll">
                         <div class="drawer-table-wrap">
@@ -164,23 +164,23 @@
                                 <thead>
                                     <tr>
                                         <th>TX</th>
-                                        <th>ID thiết bị</th>
-                                        <th>Băng tần</th>
+                                        <th data-en="Device ID">ID thiết bị</th>
+                                        <th data-en="Band">Băng tần</th>
                                         <th>MAC / IP</th>
                                         <th>RSSI</th>
-                                        <th>Năng lượng</th>
+                                        <th data-en="Energy">Năng lượng</th>
                                         <th>Doppler f<sub>90</sub></th>
-                                        <th>Trạng thái</th>
-                                        <th>Thao tác</th>
+                                        <th data-en="Status">Trạng thái</th>
+                                        <th data-en="Actions">Thao tác</th>
                                     </tr>
                                 </thead>
                                 <tbody id="device-table-body"></tbody>
                             </table>
                         </div>
                         <details class="drawer-advanced-details">
-                            <summary>Thông số thu CSI &amp; Card Wi-Fi chi tiết</summary>
+                            <summary data-en="CSI capture and Wi-Fi adapter details">Thông số thu CSI &amp; Card Wi-Fi chi tiết</summary>
                             <div class="cfr-drawer-top-row">
-                        <div id="cfr-bw-hint" class="cfr-bw-hint" title="Băng thông khả dụng của kênh và thiết bị">
+                        <div id="cfr-bw-hint" class="cfr-bw-hint" title="Băng thông khả dụng của kênh và thiết bị" data-en-title="Available channel and device bandwidth">
                             <span class="bw-hint-dot"></span>
                             <span class="bw-hint-text">—</span>
                         </div>
@@ -212,7 +212,7 @@
                             <div class="cfr-telemetry-value mono" id="cfr-uptime-display">00:00</div>
                         </div>
                         <div class="cfr-telemetry-item">
-                            <span class="cfr-telemetry-label">Kích gói (Sent / Reply / Miss)</span>
+                            <span class="cfr-telemetry-label" data-en="Probes (sent / replies / missed)">Kích gói (Sent / Reply / Miss)</span>
                             <div class="cfr-telemetry-value mono" id="cfr-stimulus-display">0 / 0 / 0 · 0 Hz</div>
                         </div>
                     </div>
@@ -222,14 +222,14 @@
                         <div class="prober-stations-section">
                             <div class="stations-section-header">
                                 <div class="section-title-wrap">
-                                    <span class="prober-badge">THIẾT BỊ KẾT NỐI</span>
+                                    <span class="prober-badge" data-en="CONNECTED DEVICES">THIẾT BỊ KẾT NỐI</span>
                                     <h3 data-i18n="cards_section_title">Danh Sách Thiết Bị Kết Nối Theo Card Wi-Fi</h3>
                                     <span class="selection-summary-badge" id="prober-selection-badge" data-i18n="unselected_device">Chưa chọn thiết bị</span>
                                 </div>
                             </div>
                             <div class="prober-cards-container" id="prober-cards-container">
                                 <div class="empty-client-notice" data-i18n="searching_wifi_clients">
-                                    Đang tải thông tin Card Wi-Fi và thiết bị kết nối...
+                                    <span data-en="Loading Wi-Fi adapters and connected devices…">Đang tải thông tin Card Wi-Fi và thiết bị kết nối...</span>
                                 </div>
                             </div>
                         </div>
@@ -244,27 +244,27 @@
             <!-- Không gian Radar + Panel Chi tiết thiết bị (100% Radar mặc định; nhấp thiết bị mở 60/40) -->
             <section class="sensing-split" id="radar-doppler-split" data-panel-open="false">
                 <!-- Khu vực Radar SVG toàn diện -->
-                <article class="radar-pane" id="radar-panel" aria-label="Bản đồ Wi-Fi Sensing Radar">
+                <article class="radar-pane" id="radar-panel" aria-label="Bản đồ Wi-Fi Sensing Radar" data-en-aria-label="Wi-Fi sensing radar">
                     <div class="radar-overlay-top">
                         <div class="radar-title-group">
-                            <span class="radar-kicker">RADAR THIẾT BỊ XUNG QUANH</span>
-                            <div class="radar-legend" aria-label="Quy ước màu trạng thái">
-                                <span class="legend-item"><i class="dot dot-still"></i>Không chuyển động</span>
-                                <span class="legend-item"><i class="dot dot-motion"></i>Có chuyển động</span>
-                                <span class="legend-item"><i class="dot dot-fall"></i>Phát hiện ngã</span>
+                            <span class="radar-kicker" data-en="NEARBY DEVICES">RADAR THIẾT BỊ XUNG QUANH</span>
+                            <div class="radar-legend" aria-label="Quy ước màu trạng thái" data-en-aria-label="Status color key">
+                                <span class="legend-item"><i class="dot dot-still"></i><span data-en="No motion">Không chuyển động</span></span>
+                                <span class="legend-item"><i class="dot dot-motion"></i><span data-en="Motion">Có chuyển động</span></span>
+                                <span class="legend-item"><i class="dot dot-fall"></i><span data-en="Fall detected">Phát hiện ngã</span></span>
                                 <span class="legend-item"><i class="dot dot-offline"></i>Xung quanh</span>
                             </div>
                         </div>
                         <div class="radar-overlay-actions">
-                            <button type="button" class="radar-autofocus-btn active" id="radar-autofocus-btn" aria-pressed="true" title="Tự động chuyển khung soi sang thiết bị đang phát hiện chuyển động mạnh nhất">
-                                ✓ Tự động lấy nét
+                            <button type="button" class="radar-autofocus-btn active" id="radar-autofocus-btn" aria-pressed="true" title="Tự động chuyển khung soi sang thiết bị đang phát hiện chuyển động mạnh nhất" data-en-title="Focus on the device detecting the strongest motion">
+                                <span data-en="✓ Auto focus">✓ Tự động lấy nét</span>
                             </button>
-                            <button type="button" class="scan-refresh-btn" id="prober-refresh-btn" title="Quét lại thiết bị Wi-Fi">
+                            <button type="button" class="scan-refresh-btn" id="prober-refresh-btn" title="Quét lại thiết bị Wi-Fi" data-en-title="Rescan Wi-Fi devices">
                                 <span class="scan-refresh-icon" aria-hidden="true">↻</span>
                                 <span class="scan-refresh-label" data-i18n="refresh_btn">Quét lại</span>
                             </button>
                             <div class="radar-hint-pill" id="radar-hint-pill">
-                                Nhấp vào một TX để phân tích phổ Doppler
+                                <span data-en="Select a TX to inspect its Doppler spectrum">Nhấp vào một TX để phân tích phổ Doppler</span>
                             </div>
                         </div>
                     </div>
@@ -273,7 +273,7 @@
 
                     <!-- Sân khấu SVG Radar toàn diện -->
                     <div class="radar-stage" id="radar-stage">
-                        <svg id="radar-svg" class="radar-svg" role="img" aria-label="Giao diện Wi-Fi Sensing Radar với Router RX ở trung tâm và các thiết bị TX xung quanh">
+                        <svg id="radar-svg" class="radar-svg" role="img" aria-label="Giao diện Wi-Fi Sensing Radar với Router RX ở trung tâm và các thiết bị TX xung quanh" data-en-aria-label="Wi-Fi radar with the receiver at the center and transmitters around it">
                             <defs>
                                 <pattern id="radar-grid-pattern" width="40" height="40" patternUnits="userSpaceOnUse">
                                     <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#123044" stroke-width="0.8" opacity="0.55"/>
@@ -343,25 +343,25 @@
 
                     <!-- Thanh tổng quan hệ thống phía dưới radar -->
                     <div class="radar-summary-bar" id="radar-summary-bar" role="status" aria-live="polite">
-                        <span class="summary-item"><strong id="rs-total">0</strong> thiết bị</span>
+                        <span class="summary-item"><strong id="rs-total">0</strong> <span data-en="devices">thiết bị</span></span>
                         <span class="summary-sep"></span>
-                        <span class="summary-item summary-count-still"><i class="dot dot-still"></i><strong id="rs-static">0</strong> tĩnh</span>
+                        <span class="summary-item summary-count-still"><i class="dot dot-still"></i><strong id="rs-static">0</strong> <span data-en="still">tĩnh</span></span>
                         <span class="summary-sep"></span>
-                        <span class="summary-item summary-count-motion"><i class="dot dot-motion"></i><strong id="rs-moving">0</strong> chuyển động</span>
+                        <span class="summary-item summary-count-motion"><i class="dot dot-motion"></i><strong id="rs-moving">0</strong> <span data-en="moving">chuyển động</span></span>
                         <span class="summary-sep"></span>
-                        <span class="summary-item summary-count-fall"><i class="dot dot-fall"></i><strong id="rs-fall">0</strong> ngã</span>
+                        <span class="summary-item summary-count-fall"><i class="dot dot-fall"></i><strong id="rs-fall">0</strong> <span data-en="falls">ngã</span></span>
                         <span class="summary-sep"></span>
                         <span class="summary-item summary-count-offline"><i class="dot dot-offline"></i><strong id="rs-new">0</strong> xung quanh</span>
                     </div>
                 </article>
 
                 <!-- Panel Chi tiết thiết bị bên phải (ẩn khi chưa chọn TX, mở rộng 40% khi nhấp thiết bị) -->
-                <aside class="doppler-panel" id="inspector-panel" aria-label="Chi tiết thiết bị đang chọn" aria-hidden="true">
+                <aside class="doppler-panel" id="inspector-panel" aria-label="Chi tiết thiết bị đang chọn" data-en-aria-label="Selected device details" aria-hidden="true">
                     <div class="doppler-panel-inner">
                         <header class="dp-header">
                             <div class="dp-header-top">
-                                <span class="eyebrow">CHI TIẾT THIẾT BỊ</span>
-                                <button type="button" class="dp-close-btn" id="inspector-close-btn" title="Đóng panel chi tiết (Esc)" aria-label="Đóng panel chi tiết">
+                                <span class="eyebrow" data-en="DEVICE DETAILS">CHI TIẾT THIẾT BỊ</span>
+                                <button type="button" class="dp-close-btn" id="inspector-close-btn" title="Đóng panel chi tiết (Esc)" data-en-title="Close details (Esc)" aria-label="Đóng panel chi tiết" data-en-aria-label="Close details">
                                     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                                         <line x1="18" y1="6" x2="6" y2="18"/>
                                         <line x1="6" y1="6" x2="18" y2="18"/>
@@ -373,52 +373,52 @@
                                 <div id="inspector-hero-icon" hidden aria-hidden="true"></div>
                                 <div class="dp-device-meta">
                                     <div class="dp-device-title-row">
-                                        <h2 id="inspector-device-title">Chưa chọn thiết bị</h2>
+                                        <h2 id="inspector-device-title" data-en="No device selected">Chưa chọn thiết bị</h2>
                                         <span class="dp-band-badge" id="dp-tx-band">—</span>
-                                        <span class="dp-state-pill" id="inspector-status-pill">CHỜ DỮ LIỆU</span>
+                                        <span class="dp-state-pill" id="inspector-status-pill" data-en="WAITING FOR DATA">CHỜ DỮ LIỆU</span>
                                     </div>
-                                    <div class="dp-device-sub" id="inspector-device-sub">Chọn một thiết bị trên Radar</div>
+                                    <div class="dp-device-sub" id="inspector-device-sub" data-en="Select a device on the radar">Chọn một thiết bị trên Radar</div>
                                 </div>
                             </div>
 
                             <!-- Hành động thiết bị thực tế: Đặt tên, Thêm/Xóa khỏi luồng CSI, chuyển nhanh giữa các TX -->
                             <div class="dp-action-row">
-                                <button type="button" class="rename-inline-btn" id="inspector-rename-btn" title="Đặt tên gợi nhớ cho thiết bị (ví dụ: Phòng ngủ)" hidden>✎ Đặt tên</button>
-                                <button type="button" class="dp-queue-btn" id="inspector-queue-btn" hidden>+ Thêm vào luồng</button>
+                                <button type="button" class="rename-inline-btn" id="inspector-rename-btn" title="Đặt tên gợi nhớ cho thiết bị (ví dụ: Phòng ngủ)" data-en-title="Give the device a name, such as Bedroom" hidden data-en="✎ Rename">✎ Đặt tên</button>
+                                <button type="button" class="dp-queue-btn" id="inspector-queue-btn" hidden data-en="+ Add to capture">+ Thêm vào luồng</button>
                             </div>
                             <div class="rename-inline-form" id="inspector-rename-form" hidden>
-                                <input type="text" id="inspector-rename-input" class="rename-inline-input" maxlength="32" placeholder="Nhập tên vị trí (vd: Phòng ngủ)...">
-                                <button type="button" class="rename-save-btn" id="inspector-rename-save">Lưu</button>
-                                <button type="button" class="rename-reset-btn" id="inspector-rename-reset" title="Khôi phục tên mặc định">Mặc định</button>
-                                <button type="button" class="rename-cancel-btn" id="inspector-rename-cancel">Hủy</button>
+                                <input type="text" id="inspector-rename-input" class="rename-inline-input" maxlength="32" placeholder="Nhập tên vị trí (vd: Phòng ngủ)..." data-en-placeholder="Enter a location, e.g. Bedroom…">
+                                <button type="button" class="rename-save-btn" id="inspector-rename-save" data-en="Save">Lưu</button>
+                                <button type="button" class="rename-reset-btn" id="inspector-rename-reset" title="Khôi phục tên mặc định" data-en-title="Restore default name" data-en="Default">Mặc định</button>
+                                <button type="button" class="rename-cancel-btn" id="inspector-rename-cancel" data-en="Cancel">Hủy</button>
                             </div>
                             <div class="inspector-device-pills" id="inspector-device-pills"></div>
                         </header>
 
                         <!-- Lưới 2 x 2 thẻ thông số -->
-                        <section class="dp-kpi-grid" id="doppler-kpi-bar" aria-label="Thông số CSI thời gian thực">
+                        <section class="dp-kpi-grid" id="doppler-kpi-bar" aria-label="Thông số CSI thời gian thực" data-en-aria-label="Live CSI metrics">
                             <article class="dp-card" id="dkpi-energy-card">
                                 <div class="dp-card-head">
                                     <span data-i18n="dkpi_energy">NĂNG LƯỢNG</span>
                                     <span class="dp-unit-tag">dB</span>
                                 </div>
                                 <div class="dp-card-val" id="dkpi-energy">0.0 dB</div>
-                                <div class="dp-card-sub" id="dkpi-energy-pk">Đỉnh 10s: 0.0 dB</div>
+                                <div class="dp-card-sub" id="dkpi-energy-pk" data-en="10 s peak: 0.0 dB">Đỉnh 10s: 0.0 dB</div>
                             </article>
 
                             <article class="dp-card">
                                 <div class="dp-card-head">
-                                    <span>DOPPLER f<sub>90</sub> · VẬN TỐC</span>
+                                    <span>DOPPLER f<sub>90</sub> <span data-en="· SPEED">· VẬN TỐC</span></span>
                                     <span class="dp-unit-tag">Hz · m/s</span>
                                 </div>
                                 <div class="dp-card-val" id="dkpi-f90">0.0 Hz</div>
-                                <div class="dp-card-sub"><span id="dkpi-vel">0.00 m/s</span> · <span id="dkpi-vel-pk">Đỉnh: 0.00</span></div>
+                                <div class="dp-card-sub"><span id="dkpi-vel">0.00 m/s</span> · <span id="dkpi-vel-pk" data-en="Peak: 0.00">Đỉnh: 0.00</span></div>
                             </article>
 
                             <article class="dp-card dp-card-gauge" id="metric-card-stability">
                                 <div class="dp-card-head">
-                                    <span>CHẤT LƯỢNG MẠNG <span class="stability-live-dot" id="stability-live-dot" title="Tín hiệu phân tích kết nối realtime"></span></span>
-                                    <span class="dp-quality-chip" id="stability-status-chip">CHỜ</span>
+                                    <span><span data-en="NETWORK QUALITY">CHẤT LƯỢNG MẠNG</span> <span class="stability-live-dot" id="stability-live-dot" title="Tín hiệu phân tích kết nối realtime" data-en-title="Live connection analysis"></span></span>
+                                    <span class="dp-quality-chip" id="stability-status-chip" data-en="WAITING">CHỜ</span>
                                 </div>
                                 <div class="dp-gauge-wrap">
                                     <svg class="dp-gauge-svg" viewBox="0 0 180 96" aria-hidden="true">
@@ -442,32 +442,32 @@
                                     </svg>
                                     <div class="dp-gauge-readout">
                                         <strong id="stability-score-val">—</strong><small>/100</small>
-                                        <span class="stability-rating-badge rating-none dp-gauge-rating-mini" id="stability-rating-label">Chờ</span>
+                                        <span class="stability-rating-badge rating-none dp-gauge-rating-mini" id="stability-rating-label" data-en="Waiting">Chờ</span>
                                     </div>
                                 </div>
                             </article>
 
                             <article class="dp-card dp-card-status" id="inspector-presence-card">
                                 <div class="dp-card-head">
-                                    <span>TRẠNG THÁI</span>
+                                    <span data-en="STATUS">TRẠNG THÁI</span>
                                     <span class="dp-rate-tag" id="dp-rate-tag">0 Hz</span>
                                 </div>
                                 <div class="dp-status-main" id="presence-value">—</div>
-                                <div class="dp-card-sub" id="presence-caption">Chờ tín hiệu Doppler</div>
+                                <div class="dp-card-sub" id="presence-caption" data-en="Waiting for Doppler data">Chờ tín hiệu Doppler</div>
                             </article>
                         </section>
 
                         <!-- Phổ Doppler thời gian thực STFT -->
-                        <section class="dp-stft-card" id="chart-panel" aria-label="Phổ Doppler thời gian thực">
+                        <section class="dp-stft-card" id="chart-panel" aria-label="Phổ Doppler thời gian thực" data-en-aria-label="Live Doppler spectrum">
                             <div class="dp-stft-head">
                                 <div>
-                                    <h3 id="chart-title">Phổ Doppler thời gian thực</h3>
-                                    <span class="dp-stft-band">STFT · 2,5 – 45 Hz · Cửa sổ 10 giây</span>
+                                    <h3 id="chart-title" data-en="Live Doppler spectrum">Phổ Doppler thời gian thực</h3>
+                                    <span class="dp-stft-band" data-en="STFT · 2.5–45 Hz · 10-second window">STFT · 2,5 – 45 Hz · Cửa sổ 10 giây</span>
                                 </div>
                                 <div class="dp-stft-head-right">
                                     <label class="chain-control" id="chain-control" hidden>
                                         <span data-i18n="label_chain">CHAIN</span>
-                                        <select id="chain-select" aria-label="Chọn antenna chain"></select>
+                                        <select id="chain-select" aria-label="Chọn antenna chain" data-en-aria-label="Select antenna chain"></select>
                                     </label>
                                     <div class="dp-colorbar" aria-hidden="true">
                                         <span>0 dB</span>
@@ -477,7 +477,7 @@
                                 </div>
                             </div>
                             <div class="dp-stft-wrap" id="dp-stft-wrap">
-                                <canvas id="signal-chart" aria-label="Phổ Doppler Heatmap"></canvas>
+                                <canvas id="signal-chart" aria-label="Phổ Doppler Heatmap" data-en-aria-label="Doppler heatmap"></canvas>
                                 <div class="chart-empty dp-stft-empty" id="chart-empty">
                                     <span class="empty-pulse"></span>
                                     <strong data-i18n="chart_empty_title">Đang chờ dữ liệu CSI</strong>
@@ -485,8 +485,8 @@
                                 </div>
                             </div>
                             <div class="dp-stft-foot">
-                                <span><i class="f90-legend-line"></i>Đường nét đứt: Tần số Doppler f<sub>90</sub> (Hz)</span>
-                                <span>Trục ngang: Thời gian · Trục dọc: Tần số (Hz)</span>
+                                <span><i class="f90-legend-line"></i><span data-en="Dashed line: Doppler frequency f">Đường nét đứt: Tần số Doppler f</span><sub>90</sub> (Hz)</span>
+                                <span data-en="Horizontal axis: time · Vertical axis: frequency (Hz)">Trục ngang: Thời gian · Trục dọc: Tần số (Hz)</span>
                             </div>
                             <div class="chart-legend" id="chart-legend"></div>
                         </section>
@@ -498,9 +498,9 @@
         </main>
     </div>
     <script src="/qrcode.min.js"></script>
-    <script src="/script.js?v=4.3.2"></script>
-    <script src="/fall-tab.js?v=5"></script>
-    <script src="/fall-log-tab.js?v=9"></script>
+    <script src="/script.js?v=4.4.0"></script>
+    <script src="/fall-tab.js?v=7"></script>
+    <script src="/fall-log-tab.js?v=10"></script>
     <script>if(window.QRCode)new QRCode(document.getElementById('dashboardQR'),{text:location.origin+'/',width:104,height:104});</script>
 </body>
 

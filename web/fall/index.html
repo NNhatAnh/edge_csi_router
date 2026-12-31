@@ -3,59 +3,60 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Phát hiện ngã · Fall 1.3.1</title>
+<title data-en="Fall detection · Fall 1.3.1">Phát hiện ngã · Fall 1.3.1</title>
 <link rel="stylesheet" href="/style.css?v=blynk1">
-<script defer src="/app.js?v=blynk1"></script>
+<script defer src="/app.js?v=lang2"></script>
 </head>
 <body>
 <div class="fm-shell">
 <header class="fm-topbar">
 <div class="fm-topbar-left">
 <strong id="modelTitle">Fall 1.3.1</strong>
-<span id="status" class="fm-status-pill" role="status">Đang kết nối…</span>
-<div id="modeSwitch" class="fm-segmented" role="tablist" aria-label="Chế độ quan sát đa thiết bị">
-<button type="button" data-mode="overlay" role="tab" aria-selected="true" title="Vẽ tất cả TX trên cùng 1 biểu đồ">Tổng hợp</button>
-<button type="button" data-mode="compare" role="tab" aria-selected="false" title="So sánh lưới 2 cột">So sánh</button>
-<button type="button" data-mode="single" role="tab" aria-selected="false" title="Soi chi tiết 1 TX + lịch sử cảnh báo">1 TX</button>
+<span id="status" class="fm-status-pill" role="status" data-en="Connecting…">Đang kết nối…</span>
+<div id="modeSwitch" class="fm-segmented" role="tablist" aria-label="Chế độ quan sát đa thiết bị" data-en-aria-label="Multi-device view">
+<button type="button" data-mode="overlay" role="tab" aria-selected="true" title="Vẽ tất cả TX trên cùng 1 biểu đồ" data-en-title="Plot all transmitters on one chart" data-en="Overlay">Tổng hợp</button>
+<button type="button" data-mode="compare" role="tab" aria-selected="false" title="So sánh lưới 2 cột" data-en-title="Compare in two columns" data-en="Compare">So sánh</button>
+<button type="button" data-mode="single" role="tab" aria-selected="false" title="Soi chi tiết 1 TX + lịch sử cảnh báo" data-en-title="Inspect a single TX and its alert history">1 TX</button>
 </div>
 </div>
 <div class="fm-topbar-right">
-<label class="fm-model-picker"><span>Model</span><select id="modelSelect" aria-label="Chọn model phát hiện ngã" disabled>
-<option value="v131">Fall 1.3.1 (Mặc định · 2.4 GHz BW20)</option>
-<option value="v131t">Fall 1.3.1 (bản thử C1)</option>
-<option value="v13_10s">Fall 1.3 (giảm báo nhầm 10s)</option>
+<label class="fm-model-picker"><span>Model</span><select id="modelSelect" aria-label="Chọn model phát hiện ngã" data-en-aria-label="Choose a fall detection model" disabled>
+<option value="v131" data-en="Fall 1.3.1 (default · 2.4 GHz BW20)">Fall 1.3.1 (Mặc định · 2.4 GHz BW20)</option>
+<option value="v131t" data-en="Fall 1.3.1 (C1 trial)">Fall 1.3.1 (bản thử C1)</option>
+<option value="v13_10s" data-en="Fall 1.3 (10 s false alarm filter)">Fall 1.3 (giảm báo nhầm 10s)</option>
 </select></label>
-<button type="button" class="fm-gate-btn" role="switch" id="energy" aria-checked="false" disabled title="Yêu cầu năng lượng Doppler ≥ 10 dB trong ±0,5 s quanh đỉnh"><i class="fm-sw-dot"></i>Energy Gate <span>Tắt</span></button>
-<a id="config" class="fm-config-link" target="_top">Chọn TX và điều khiển thu ↗</a>
+<button type="button" class="fm-gate-btn" role="switch" id="energy" aria-checked="false" disabled title="Yêu cầu năng lượng Doppler ≥ 10 dB trong ±0,5 s quanh đỉnh" data-en-title="Require at least 10 dB of Doppler energy within 0.5 s either side of the peak"><i class="fm-sw-dot"></i>Energy Gate <span data-en="Off">Tắt</span></button>
+<a id="config" class="fm-config-link" target="_top" data-en="Select TX and manage capture ↗">Chọn TX và điều khiển thu ↗</a>
 </div>
 </header>
-<section class="fm-blynk" aria-label="Thông báo Blynk">
-<button type="button" class="fm-gate-btn" id="blynkSwitch" role="switch" aria-checked="false" disabled title="Tự động gửi khi xác nhận ngã. Cấu hình mặc định được nạp lại khi khởi động."><i class="fm-sw-dot"></i>Blynk tự động <span>—</span></button>
-<button type="button" id="blynkTest" disabled>Gửi thông báo thử</button>
-<div class="fm-blynk-status" role="status"><span id="blynkState">Đang kiểm tra cấu hình…</span>
+<section class="fm-blynk" aria-label="Thông báo Blynk" data-en-aria-label="Blynk notifications">
+<button type="button" class="fm-gate-btn" id="blynkSwitch" role="switch" aria-checked="false" disabled title="Tự động gửi khi xác nhận ngã. Cấu hình mặc định được nạp lại khi khởi động." data-en-title="Send alerts for confirmed falls. Restarting restores the default setting."><i class="fm-sw-dot"></i>
+    <strong data-en="Blynk auto alerts">Blynk tự động</strong> <span>—</span></button>
+<button type="button" id="blynkTest" disabled data-en="Send test notification">Gửi thông báo thử</button>
+<div class="fm-blynk-status" role="status"><span id="blynkState" data-en="Checking settings…">Đang kiểm tra cấu hình…</span>
 <small id="blynkLast"></small></div>
 </section>
-<div class="fm-gate-note"><small id="gateStatus" role="status">Đang đọc cấu hình…</small></div>
-<div class="fm-tx-strip" id="tx-strip" aria-label="Chọn nhanh TX"></div>
-<div class="fm-timeline-card" id="timeline" aria-label="Thanh tua thời gian 60 giây">
+<div class="fm-gate-note"><small id="gateStatus" role="status" data-en="Loading settings…">Đang đọc cấu hình…</small></div>
+<div class="fm-tx-strip" id="tx-strip" aria-label="Chọn nhanh TX" data-en-aria-label="Quick TX selection"></div>
+<div class="fm-timeline-card" id="timeline" aria-label="Thanh tua thời gian 60 giây" data-en-aria-label="60-second timeline">
 <div class="fm-track-wrap">
-<canvas id="fm-sparkline" aria-label="Đồ thị thu nhỏ điểm ngã 60 giây"></canvas>
-<input type="range" id="seek" min="0" max="60" step="0.05" value="60" aria-label="Xem cùng thời điểm trên các TX">
+<canvas id="fm-sparkline" aria-label="Đồ thị thu nhỏ điểm ngã 60 giây" data-en-aria-label="60-second fall score overview"></canvas>
+<input type="range" id="seek" min="0" max="60" step="0.05" value="60" aria-label="Xem cùng thời điểm trên các TX" data-en-aria-label="Compare transmitters at the same time">
 <div class="fm-ticks">
 <span id="left">0.0 s</span>
-<span id="tl-hint" class="fm-tl-hint">● Trực tiếp</span>
+<span id="tl-hint" class="fm-tl-hint" data-en="● Live">● Trực tiếp</span>
 <span id="right">0.0 s</span>
 </div>
 </div>
 <div class="fm-tl-controls">
 <div class="fm-tl-row">
-<button type="button" id="pause" class="fm-tl-btn primary">Tạm dừng</button>
-<button type="button" id="step-back" class="fm-tl-btn mono" title="Lùi 1 giây">−1s</button>
-<button type="button" id="step-fwd" class="fm-tl-btn mono" title="Tiến 1 giây">+1s</button>
-<button type="button" id="latest" class="fm-tl-btn" disabled>Về cuối</button>
+<button type="button" id="pause" class="fm-tl-btn primary" data-en="Pause">Tạm dừng</button>
+<button type="button" id="step-back" class="fm-tl-btn mono" title="Lùi 1 giây" data-en-title="Back one second">−1s</button>
+<button type="button" id="step-fwd" class="fm-tl-btn mono" title="Tiến 1 giây" data-en-title="Forward one second">+1s</button>
+<button type="button" id="latest" class="fm-tl-btn" disabled data-en="Jump to end">Về cuối</button>
 </div>
 <div class="fm-tl-row">
-<div class="fm-segmented compact" id="span-btns" role="radiogroup" aria-label="Cửa sổ thời gian">
+<div class="fm-segmented compact" id="span-btns" role="radiogroup" aria-label="Cửa sổ thời gian" data-en-aria-label="Time window">
 <button type="button" data-span="5">5s</button>
 <button type="button" data-span="10" aria-pressed="true">10s</button>
 <button type="button" data-span="30">30s</button>
@@ -66,8 +67,8 @@
 </div>
 <main class="fm-stage" id="fm-stage"></main>
 <footer class="fm-foot">
-<span><span id="session"></span> · <span id="footerNote">Đang sử dụng Fall 1.3.1 (tối ưu 2.4 GHz BW20).</span></span>
-<span class="fm-foot-key"><span id="threshKey">┄ Ngưỡng -0.95</span> · ● Điểm suy luận · <em>▲ Cảnh báo</em> · Nhấp/kéo biểu đồ hoặc chốt đỏ để tua</span>
+<span><span id="session"></span> · <span id="footerNote" data-en="Using Fall 1.3.1 (optimized for 2.4 GHz BW20).">Đang sử dụng Fall 1.3.1 (tối ưu 2.4 GHz BW20).</span></span>
+<span class="fm-foot-key"><span id="threshKey" data-en="┄ Threshold -0.95">┄ Ngưỡng -0.95</span> <span data-en="· ● Inference score ·">· ● Điểm suy luận ·</span> <em data-en="▲ Alert">▲ Cảnh báo</em> <span data-en="· Click or drag the chart or red handle to seek">· Nhấp/kéo biểu đồ hoặc chốt đỏ để tua</span></span>
 </footer>
 </div>
 </body></html>

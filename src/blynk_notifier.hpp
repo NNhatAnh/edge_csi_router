@@ -18,8 +18,9 @@ class BlynkNotifier {
     using Lookup = std::function<Names()>;
     void start(const std::string &path, Lookup lookup);
     ~BlynkNotifier();
-    void alarm(uint64_t id, bool first, const std::string &mac, const std::string &model, double db);
-    bool test(const std::string &mac, const std::string &model);
+    void alarm(uint64_t id, bool first, const std::string &mac, std::time_t occurred);
+    bool test(const std::string &mac, const std::string &language);
+    bool setLanguage(const std::string &language);
     bool setAlias(const std::string &mac, const std::string &name, bool initial);
     void enable(bool value);
     std::string status();
@@ -29,8 +30,7 @@ class BlynkNotifier {
         uint64_t id;
         Clock::time_point due;
         std::vector<std::string> devices;
-        std::string model;
-        double db;
+        bool english;
         std::time_t timestamp;
     };
     void run();
@@ -42,6 +42,7 @@ class BlynkNotifier {
     Names aliases_;
     Lookup lookup_;
     std::string token_, host_="blynk.cloud", path_, error_;
+    std::string language_path_, language_="vi";
     std::string alarm_code_="fall_detected", test_code_="notification_test";
     std::string result_="none", kind_;
     bool enabled_=true, stopping_=false, busy_=false;

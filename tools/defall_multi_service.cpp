@@ -305,7 +305,7 @@ class Events {
         recent_.clear();
     }
 
-    void add(const std::string &mac, double t, const std::string &model, double db) {
+    void add(const std::string &mac, double t, std::time_t occurred) {
         std::lock_guard<std::mutex> lk(m_);
         // A late callback can belong to a recently closed event. Use the same chip-time
         // comparison as AlarmMerger and prefer the closest matching event.
@@ -322,11 +322,11 @@ class Events {
         }
         if (match) {
             match->add(mac, t);
-            blynk.alarm(matchId,false,mac,model,db);
+            blynk.alarm(matchId,false,mac,occurred);
             return;
         }
         active_.add(mac, t);
-        blynk.alarm(++sequence_,true,mac,model,db);
+        blynk.alarm(++sequence_,true,mac,occurred);
         recent_.push_back(std::move(active_));
         active_ = fall::AlarmMerger(merge_s_);
         if (recent_.size() > kMaxEvents)
@@ -409,12 +409,13 @@ void updateLinks(Events &events) {
             continue;
         auto link = std::make_unique<Link>(keys[i]);
         link->detector.init(modelFor(g_cap.active_model),g_energy);
-        const auto modelName=modelFor(g_cap.active_model).name;
-        link->detector.setWindowCallback([ptr = link.get(), &events, modelName](const fall::WindowResult &r) {
+        link->detector.setWindowCallback([ptr = link.get(), &events](const fall::WindowResult &r) {
             ++ptr->windows;
             if (r.alarm) {
                 ++ptr->alarms;
-                events.add(ptr->mac, r.end, modelName, r.energy_peak_db);
+                // CSI timestamps are relative. Subtract the confirmation interval to estimate the peak time.
+                const auto delay=std::llround(std::max(0.0,r.end-r.peak_t));
+                events.add(ptr->mac, r.end, std::time(nullptr)-delay);
                 std::printf("[defall_multi] ALARM mac=%s t=%.2f score=%.3f energy=%.2f\n",
                             ptr->mac.c_str(), r.end, r.score, r.energy_peak_db);
                 std::fflush(stdout);
@@ -808,8 +809,9 @@ void handleClient(int fd, const Options &o, Events &events) {
         };
         const auto host=header("host"), origin=header("origin");
         const bool alias=path=="/api/blynk/alias";
+        const bool language=path=="/api/blynk/language";
         const auto dashboard=host.substr(0,host.rfind(':'))+":"+std::to_string(o.daemon_port);
-        const bool parent=alias && !host.empty() && (origin=="http://"+dashboard || origin=="https://"+dashboard);
+        const bool parent=(alias || language) && !host.empty() && (origin=="http://"+dashboard || origin=="https://"+dashboard);
         if (parent && method=="OPTIONS") {
             out="HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: "+origin+
                 "\r\nAccess-Control-Allow-Methods: POST\r\nAccess-Control-Allow-Headers: X-Fall-Control, Content-Type\r\nConnection: close\r\n\r\n";
@@ -818,6 +820,12 @@ void handleClient(int fd, const Options &o, Events &events) {
         } else if (method!="POST" || header("x-fall-control")!="1" ||
                    (!origin.empty() && !parent && origin!="http://"+host && origin!="https://"+host)) {
             out=response("403 Forbidden","text/plain","control denied");
+        } else if (language) {
+            if (body!="lang=vi" && body!="lang=en")
+                out=response("400 Bad Request","text/plain","invalid language");
+            else if (!notifier.setLanguage(body.substr(5)))
+                out=response("500 Internal Server Error","text/plain","language not saved");
+            else out=response("200 OK","application/json",notifier.status());
         } else if (alias) {
             auto mac=formValue(body,"mac");
             if (!normalizeMac(mac) || body.find("name=")==body.npos ||
@@ -829,16 +837,16 @@ void handleClient(int fd, const Options &o, Events &events) {
             out=response("200 OK","application/json",notifier.status());
         } else if (path=="/api/blynk/test") {
             auto mac=formValue(body,"mac");
-            std::string model;
+            const auto lang=formValue(body,"lang");
             {
                 std::lock_guard<std::mutex> lk(g_cap.m);
-                model=modelFor(g_cap.active_model).name;
                 if (mac.empty() && !g_cap.links.empty()) mac=g_cap.links.front()->mac;
                 if (mac.empty()) mac=g_cap.target_mac;
             }
             if (!mac.empty() && !normalizeMac(mac)) out=response("400 Bad Request","text/plain","invalid device");
+            else if (!lang.empty() && lang!="vi" && lang!="en") out=response("400 Bad Request","text/plain","invalid language");
             else {
-                bool queued=notifier.test(mac,model);
+                bool queued=notifier.test(mac,lang);
                 out=response(queued?"202 Accepted":"409 Conflict","application/json",notifier.status());
             }
         } else out=response("400 Bad Request","text/plain","invalid operation");

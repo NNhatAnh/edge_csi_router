@@ -148,7 +148,12 @@ std::string sendEvent(const std::string &host, const std::string &path, int time
 
 void BlynkNotifier::start(const std::string &path, Lookup lookup) {
     lookup_=std::move(lookup);
-    path_=path.substr(0,path.find_last_of('/')+1)+".blynk_aliases";
+    const auto directory=path.substr(0,path.find_last_of('/')+1);
+    path_=directory+".blynk_aliases";
+    language_path_=directory+".blynk_language";
+    std::ifstream saved(language_path_);
+    std::string preference;
+    if (saved>>preference && preference=="en") language_="en";
     std::ifstream in(path);
     std::string line;
     while (std::getline(in,line)) {
@@ -214,6 +219,24 @@ bool BlynkNotifier::setAlias(const std::string &mac, const std::string &raw, boo
     return true;
 }
 
+bool BlynkNotifier::setLanguage(const std::string &language) {
+    if (language!="vi" && language!="en") return false;
+    std::lock_guard<std::mutex> serial(file_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (language_==language) return true;
+    }
+    // Keep flash writes outside the lock used by detector callbacks.
+    const auto tmp=language_path_+".tmp";
+    std::ofstream file(tmp);
+    file<<language<<'\n';
+    file.close();
+    if (!file || std::rename(tmp.c_str(),language_path_.c_str())) return false;
+    std::lock_guard<std::mutex> lock(mutex_);
+    language_=language;
+    return true;
+}
+
 void BlynkNotifier::enable(bool value) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_=value;
@@ -222,28 +245,28 @@ void BlynkNotifier::enable(bool value) {
     cv_.notify_one();
 }
 
-bool BlynkNotifier::test(const std::string &mac, const std::string &model) {
+bool BlynkNotifier::test(const std::string &mac, const std::string &language) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto now=Clock::now();
     if (!error_.empty() || now<next_test_ || busy_ || !queue_.empty()) return false;
     next_test_=now+seconds(5);
-    queue_.push_back({0,now,{mac},model,-1,std::time(nullptr)});
+    queue_.push_back({0,now,{mac},(language.empty()?language_:language)=="en",std::time(nullptr)});
     cv_.notify_one();
     return true;
 }
 
-void BlynkNotifier::alarm(uint64_t id, bool first, const std::string &mac, const std::string &model, double db) {
+void BlynkNotifier::alarm(uint64_t id, bool first, const std::string &mac, std::time_t occurred) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!enabled_ || !error_.empty()) return;
     if (!first) {
         for (auto &j:queue_) if (j.id==id) {
             if (std::find(j.devices.begin(),j.devices.end(),mac)==j.devices.end()) j.devices.push_back(mac);
-            j.db=std::max(j.db,db);
+            j.timestamp=std::min(j.timestamp,occurred);
         }
         return;
     }
     if (queue_.size()>=16) { result_="overflow"; return; }
-    queue_.push_back({id,Clock::now()+seconds(1),{mac},model,db,std::time(nullptr)});
+    queue_.push_back({id,Clock::now()+seconds(1),{mac},language_=="en",occurred});
     cv_.notify_one();
 }
 
@@ -252,7 +275,7 @@ std::string BlynkNotifier::status() {
     auto ms=duration_cast<milliseconds>(next_test_-Clock::now()).count();
     std::ostringstream out;
     out<<std::boolalpha<<"{\"enabled\":"<<enabled_<<",\"error\":\""<<error_
-       <<"\",\"busy\":"<<(busy_ || !queue_.empty())<<",\"wait_ms\":"<<std::max<int64_t>(0,ms)
+       <<"\",\"language\":\""<<language_<<"\",\"busy\":"<<(busy_ || !queue_.empty())<<",\"wait_ms\":"<<std::max<int64_t>(0,ms)
        <<",\"last\":"<<sent_<<",\"kind\":\""<<kind_<<"\",\"result\":\""<<result_<<"\"}";
     return out.str();
 }
@@ -284,21 +307,25 @@ std::string BlynkNotifier::deliver(const Job &job, Names names) {
         break;
     }
     std::ostringstream msg;
-    if (!job.id) msg<<u8"Đây là thông báo thử nghiệm. ";
-    msg<<u8"Thiết bị: ";
+    const bool en=job.english;
+    if (job.id) msg<<(en ? "FALL DETECTED" : u8"CẢNH BÁO PHÁT HIỆN NGÃ");
+    else msg<<(en ? "TEST NOTIFICATION" : u8"THÔNG BÁO THỬ NGHIỆM");
+    msg<<'\n'<<(en ? (job.devices.size()>1 ? "Devices: " : "Device: ") : u8"Thiết bị: ");
     bool first=true;
     for (auto &mac:job.devices) {
         if (!first) msg<<", ";
         first=false;
         if (names.count(mac)) msg<<names.at(mac);
         else if (mac.size()==17) msg<<"TX-"<<mac.substr(9);
-        else msg<<"Router CSI";
+        else msg<<(en ? "CSI router" : "Router CSI");
     }
     std::tm local{};
-    localtime_r(&job.timestamp,&local);
-    msg<<"\n"<<std::put_time(&local,"%H:%M:%S %d/%m/%Y %Z")<<"\nModel: "<<job.model;
-    if (job.db>=0) msg<<u8"\nNăng lượng: "<<std::fixed<<std::setprecision(2)<<job.db<<" dB";
-    if (job.id) msg<<u8"\nVui lòng kiểm tra ngay!";
+    // Asia/Ho_Chi_Minh is UTC+7. Do not change the process timezone or depend on router tzdata.
+    const std::time_t vietnamTime=job.timestamp+7*60*60;
+    if (!gmtime_r(&vietnamTime,&local)) return "config";
+    msg<<'\n'<<(en ? "Time: " : u8"Thời gian: ")
+       <<std::put_time(&local,"%H:%M:%S")<<u8" – "<<std::put_time(&local,"%d/%m/%Y");
+    if (job.id) msg<<(en ? "\nPlease check immediately!" : u8"\nVui lòng kiểm tra ngay!");
     auto path="/external/api/logEvent?token="+token_+"&code="+(job.id?alarm_code_:test_code_)+
               "&description="+encode(msg.str());
     for (int attempt=0; ; ++attempt) {

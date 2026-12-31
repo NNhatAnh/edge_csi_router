@@ -4,6 +4,28 @@ const stage = $('fm-stage');
 const host = new URL('/', location.href);
 host.port = '5243';
 
+let currentLang = (new URLSearchParams(location.search).get('lang') ||
+    localStorage.getItem('edge_csi_lang')) === 'en' ? 'en' : 'vi';
+function ui(vi, en) {
+    return currentLang === 'en' ? en : vi;
+}
+
+function translateLabels(root) {
+    root.querySelectorAll('[data-en]').forEach(el => {
+        el.dataset.vi ??= el.textContent;
+        el.textContent = ui(el.dataset.vi, el.dataset.en);
+    });
+    for (const attr of ['title', 'aria-label', 'placeholder', 'alt']) {
+        root.querySelectorAll('[data-en-' + attr + ']').forEach(el => {
+            const original = 'data-vi-' + attr;
+            if (!el.hasAttribute(original)) el.setAttribute(original, el.getAttribute(attr));
+            el.setAttribute(attr, ui(el.getAttribute(original), el.getAttribute('data-en-' + attr)));
+        });
+    }
+}
+document.documentElement.lang = currentLang;
+translateLabels(document);
+
 async function fetchWithTimeout(input, options, timeoutMs) {
     if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function')
         return fetch(input, { ...options, signal: AbortSignal.timeout(timeoutMs) });
@@ -467,7 +489,7 @@ function drawRmsCanvas(canvas, tx, start, span) {
         ctx.font = '10.5px "Segoe UI", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText('Đang chờ luồng CSI 50 Hz…', padL + plotW / 2, padT + plotH / 2);
+        ctx.fillText(ui('Đang chờ luồng CSI 50 Hz…', 'Waiting for the 50 Hz CSI stream…'), padL + plotW / 2, padT + plotH / 2);
     }
 
     if (cursor != null) {
@@ -568,7 +590,7 @@ function drawScoreCanvas(canvas, list, start, span, yBounds, opts) {
     ctx.stroke();
     ctx.restore();
 
-    const tauLbl = 'Ngưỡng ' + (opts.logit ? opts.tau.toFixed(2) : Math.round(opts.tau * 100) + '%');
+    const tauLbl = ui('Ngưỡng ', 'Threshold ') + (opts.logit ? opts.tau.toFixed(2) : Math.round(opts.tau * 100) + '%');
     ctx.font = '600 9.5px "JetBrains Mono", Consolas, monospace';
     const tw = ctx.measureText(tauLbl).width + 10;
     ctx.fillStyle = 'rgba(7, 17, 28, 0.86)';
@@ -711,7 +733,7 @@ function drawScoreCanvas(canvas, list, start, span, yBounds, opts) {
         ctx.font = '11px "Segoe UI", sans-serif';
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(opts.logit ? 'Đang chờ đỉnh SNR ≥ 3.0 để model Fall 1.3 đánh giá…' : 'Đang chờ đủ cửa sổ dữ liệu…', padL + plotW / 2, padT + plotH / 2);
+        ctx.fillText(opts.logit ? ui('Đang chờ đỉnh SNR ≥ 3.0 để model Fall 1.3 đánh giá…', 'Waiting for a peak with SNR ≥ 3.0 for Fall 1.3 to assess…') : ui('Đang chờ đủ cửa sổ dữ liệu…', 'Waiting for a full data window…'), padL + plotW / 2, padT + plotH / 2);
     }
 
     tips.sort((a, b) => a.pt.y - b.pt.y);
@@ -787,7 +809,7 @@ function buildStageDom() {
     stage.replaceChildren();
     dom = null;
     if (!tracks.length) {
-        stage.innerHTML = '<div class="fm-empty-state">Chọn TX và bắt đầu thu CSI ở tab Wi-Fi Sensing.</div>';
+        stage.innerHTML = ui('<div class="fm-empty-state">Chọn TX và bắt đầu thu CSI ở tab Wi-Fi Sensing.</div>', '<div class="fm-empty-state">Select a TX and start CSI capture in Wi-Fi Sensing.</div>');
         return;
     }
 
@@ -804,39 +826,39 @@ function buildStageDom() {
                     </div>
                     <div style="display:inline-flex;align-items:center;gap:6px">
                         <span class="fm-chip-note" data-lag hidden></span>
-                        <span class="fm-state-badge" data-badge>An toàn</span>
+                        <span class="fm-state-badge" data-badge>${ui('An toàn', 'Safe')}</span>
                     </div>
                 </div>
                 <div class="fm-subchart-head">
-                    <strong>Biên độ CSI đã lọc (50 Hz · liên tục)</strong>
+                    <strong>${ui('Biên độ CSI đã lọc (50 Hz · liên tục)', 'Filtered CSI amplitude (continuous, 50 Hz)')}</strong>
                     <span class="mono" data-rms-val>—</span>
                 </div>
                 <div class="fm-rms-wrap"><canvas class="fm-rms-canvas"></canvas></div>
                 <div class="fm-subchart-head">
-                    <strong>Điểm ngã (theo sự kiện suy luận)</strong>
+                    <strong>${ui('Điểm ngã (theo sự kiện suy luận)', 'Fall score by inference event')}</strong>
                     <span class="mono" data-cur></span>
                 </div>
                 <div class="fm-canvas-wrap"><canvas class="fm-score-canvas"></canvas></div>
                 <div class="fm-card-foot">
-                    <span>Đường nét đứt nối từ lần đánh giá gần nhất tới hiện tại · Nhấp hoặc kéo để soi từng giây</span>
+                    <span>${ui('Đường nét đứt nối từ lần đánh giá gần nhất tới hiện tại · Nhấp hoặc kéo để soi từng giây', 'The dashed line extends the latest score to the present. Click or drag to inspect a time.')}</span>
                 </div>
             </article>
             <aside class="fm-inspector">
                 <div class="fm-hero-card" data-hero>
                     <div class="fm-card-head">
-                        <span class="fm-state-badge" data-hbadge>An toàn</span>
-                        <span class="fm-card-sub">Điểm ngã</span>
+                        <span class="fm-state-badge" data-hbadge>${ui('An toàn', 'Safe')}</span>
+                        <span class="fm-card-sub">${ui('Điểm ngã', 'Fall score')}</span>
                     </div>
                     <div class="fm-hero-score" data-hscore>—</div>
                     <div class="fm-hero-meta" data-hmeta></div>
                 </div>
                 <div class="fm-kpi-trio">
-                    <div class="fm-kpi-tile"><span>Cửa sổ hợp lệ</span><strong data-kw>0</strong></div>
-                    <div class="fm-kpi-tile"><span>Suy luận</span><strong data-ki>0</strong></div>
-                    <div class="fm-kpi-tile danger"><span>Cảnh báo</span><strong data-ka>0</strong></div>
+                    <div class="fm-kpi-tile"><span>${ui('Cửa sổ hợp lệ', 'Valid windows')}</span><strong data-kw>0</strong></div>
+                    <div class="fm-kpi-tile"><span>${ui('Suy luận', 'Inferences')}</span><strong data-ki>0</strong></div>
+                    <div class="fm-kpi-tile danger"><span>${ui('Cảnh báo', 'Alerts')}</span><strong data-ka>0</strong></div>
                 </div>
                 <div class="fm-list-card">
-                    <div class="fm-list-head"><span>Lịch sử cảnh báo</span><small>Nhấp để tua tới</small></div>
+                    <div class="fm-list-head"><span>${ui('Lịch sử cảnh báo', 'Alert history')}</span><small>${ui('Nhấp để tua tới', 'Click to seek')}</small></div>
                     <div class="fm-event-list" data-ev></div>
                 </div>
             </aside>
@@ -880,18 +902,18 @@ function buildStageDom() {
             card.style.setProperty('--tx', tx.color);
             card.innerHTML = `
                 <div class="fm-card-head">
-                    <div class="fm-card-title-wrap" style="cursor:pointer" title="Bấm để soi riêng TX này">
+                    <div class="fm-card-title-wrap" style="cursor:pointer" title="${ui('Bấm để soi riêng TX này', 'Inspect this transmitter')}">
                         <span class="fm-tx-tag">TX ${tx.seq + 1}</span>
                         <h2 class="fm-card-title" data-title></h2>
                         <span class="fm-card-sub">${tx.mac.toUpperCase()}</span>
                     </div>
                     <div style="display:inline-flex;align-items:center;gap:5px">
                         <span class="fm-chip-note" data-lag hidden></span>
-                        <span class="fm-state-badge" data-badge>An toàn</span>
+                        <span class="fm-state-badge" data-badge>${ui('An toàn', 'Safe')}</span>
                     </div>
                 </div>
                 <div class="fm-subchart-head">
-                    <strong>CSI đã lọc (50 Hz)</strong>
+                    <strong>${ui('CSI đã lọc (50 Hz)', 'Filtered CSI (50 Hz)')}</strong>
                     <span class="mono" data-rms-val>—</span>
                 </div>
                 <div class="fm-rms-wrap"><canvas class="fm-rms-canvas"></canvas></div>
@@ -940,31 +962,31 @@ function buildStageDom() {
             <div class="fm-card-head">
                 <div class="fm-card-title-wrap">
                     <span class="fm-tx-tag">${tracks.length} TX</span>
-                    <h2 class="fm-card-title">Điểm ngã tổng hợp đa thiết bị</h2>
+                    <h2 class="fm-card-title">${ui('Điểm ngã tổng hợp đa thiết bị', 'Fall scores across devices')}</h2>
                 </div>
-                <span class="fm-state-badge" data-badge>AN TOÀN</span>
+                <span class="fm-state-badge" data-badge>${ui('AN TOÀN', 'SAFE')}</span>
             </div>
             <div class="fm-canvas-wrap"><canvas class="fm-score-canvas"></canvas></div>
             <div class="fm-card-foot">
-                <span>Đường vượt ngưỡng tự sáng đỏ nổi lên trên · Di chuột hoặc bấm TX bên phải để soi cả sóng CSI 50 Hz</span>
+                <span>${ui('Đường vượt ngưỡng tự sáng đỏ nổi lên trên · Di chuột hoặc bấm TX bên phải để soi cả sóng CSI 50 Hz', 'Scores above the threshold appear in red. Hover over or select a TX to inspect its 50 Hz CSI signal.')}</span>
                 <span class="mono" data-cur></span>
             </div>
         </article>
         <aside class="fm-inspector">
             <div class="fm-hero-card" data-hero>
                 <div class="fm-card-head">
-                    <span class="fm-state-badge" data-hbadge>AN TOÀN</span>
+                    <span class="fm-state-badge" data-hbadge>${ui('AN TOÀN', 'SAFE')}</span>
                     <span class="fm-card-sub" data-hcnt></span>
                 </div>
                 <div class="fm-hero-score" data-hscore>—</div>
                 <div class="fm-hero-meta" data-hmeta></div>
             </div>
             <div class="fm-list-card" style="flex:1.15">
-                <div class="fm-list-head"><span>Điểm ngã từng TX</span><small>Bấm để soi 1 TX</small></div>
+                <div class="fm-list-head"><span>${ui('Điểm ngã từng TX', 'Fall score by TX')}</span><small>${ui('Bấm để soi 1 TX', 'Select a TX')}</small></div>
                 <div class="fm-event-list" data-rank></div>
             </div>
             <div class="fm-list-card" style="flex:0.85">
-                <div class="fm-list-head"><span>Cảnh báo gần đây</span><small>Nhấp để tua tới</small></div>
+                <div class="fm-list-head"><span>${ui('Cảnh báo gần đây', 'Recent alerts')}</span><small>${ui('Nhấp để tua tới', 'Click to seek')}</small></div>
                 <div class="fm-event-list" data-ev></div>
             </div>
         </aside>
@@ -1018,8 +1040,8 @@ function renderChartsOnly() {
 
     $('right').textContent = clock(t);
     $('tl-hint').textContent = frozen
-        ? `⏸ Đang xem tại ${clock(mark)} (cửa sổ ${span}s)`
-        : `● Trực tiếp · ${clock(t)}`;
+        ? `⏸ ${ui('Đang xem tại', 'Replay at')} ${clock(mark)} (${ui('cửa sổ', 'window')} ${span}s)`
+        : `● ${ui('Trực tiếp', 'Live')} · ${clock(t)}`;
 
     if (sparkDirty) {
         sparkDirty = false;
@@ -1065,11 +1087,11 @@ function updateUiAndCharts() {
     const tRaw = rawEnd();
     const { t, span, mark } = getWindowState();
 
-    $('status').textContent = offline ? 'Mất kết nối · dữ liệu cũ' : running ? (frozen ? '⏸ Xem lại · vẫn thu CSI' : '● Đang thu') : 'Đã dừng · phiên gần nhất';
+    $('status').textContent = offline ? ui('Mất kết nối · dữ liệu cũ', 'Disconnected · last known data') : running ? (frozen ? ui('⏸ Xem lại · vẫn thu CSI', '⏸ Replay · CSI capture continues') : ui('● Đang thu', '● Capturing')) : ui('Đã dừng · phiên gần nhất', 'Stopped · last session');
     $('status').className = 'fm-status-pill ' + (running && !offline ? (frozen ? 'review' : 'live') : '');
 
     $('pause').hidden = !running;
-    $('pause').textContent = frozen ? 'Xem trực tiếp' : 'Tạm dừng';
+    $('pause').textContent = frozen ? ui('Xem trực tiếp', 'Go live') : ui('Tạm dừng', 'Pause');
     $('pause').classList.toggle('paused', frozen);
     $('latest').disabled = !frozen;
 
@@ -1139,11 +1161,11 @@ function updateUiAndCharts() {
         const hasScore = Boolean(p && Math.abs(p[0] - mark) < maxGap && Number.isFinite(p[2]));
         if (hasScore) return { text: fmtScore(p[2], txLogit), val: p[2], hasScore: true };
         if (p && Math.abs(p[0] - mark) < maxGap) {
-            if (p[3] & 2) return { text: 'Bỏ qua', val: null, hasScore: false };
-            if (s.last?.reason === 'min_packets' && Math.abs(s.last.t_end - p[0]) < 0.01) return { text: 'Thiếu gói', val: null, hasScore: false };
-            return { text: 'Chưa đủ dữ liệu', val: null, hasScore: false };
+            if (p[3] & 2) return { text: ui('Bỏ qua', 'Skipped'), val: null, hasScore: false };
+            if (s.last?.reason === 'min_packets' && Math.abs(s.last.t_end - p[0]) < 0.01) return { text: ui('Thiếu gói', 'Too few packets'), val: null, hasScore: false };
+            return { text: ui('Chưa đủ dữ liệu', 'Insufficient data'), val: null, hasScore: false };
         }
-        return { text: txLogit ? 'Chờ đỉnh' : '—', val: null, hasScore: false };
+        return { text: txLogit ? ui('Chờ đỉnh', 'Waiting for peak') : '—', val: null, hasScore: false };
     };
 
     const setLagBadge = (el, tx) => {
@@ -1152,11 +1174,11 @@ function updateUiAndCharts() {
         if (running && lagS > 2.5) {
             el.hidden = false;
             el.className = 'fm-chip-note warn';
-            el.textContent = `Trễ ${lagS.toFixed(1)}s`;
+            el.textContent = `${ui('Trễ', 'Lag')} ${lagS.toFixed(1)}s`;
         } else if (!tx.snap.pending && isLogitModel(tx.snap) && !tx.pred.length && tx.rms.length > 0) {
             el.hidden = false;
             el.className = 'fm-chip-note';
-            el.textContent = 'Chờ đỉnh SNR';
+            el.textContent = ui('Chờ đỉnh SNR', 'Waiting for SNR peak');
         } else {
             el.hidden = true;
         }
@@ -1168,7 +1190,7 @@ function updateUiAndCharts() {
         const stale = running && Date.now() - tx.updated > 3000;
         const alm = isAlarmAt(tx);
         const sc = scoreTextFor(tx, s);
-        const badgeText = offline ? 'Mất kết nối' : alm ? 'CẢNH BÁO NGÃ' : frozen ? 'Đang xem lại' : stale ? 'Chờ CSI' : !running ? 'Xem lại' : s.pending ? 'Chờ xác nhận sau đỉnh (10 s)' : 'Đang theo dõi';
+        const badgeText = offline ? ui('Mất kết nối', 'Disconnected') : alm ? ui('CẢNH BÁO NGÃ', 'FALL ALERT') : frozen ? ui('Đang xem lại', 'Replay') : stale ? ui('Chờ CSI', 'Waiting for CSI') : !running ? ui('Xem lại', 'Replay') : s.pending ? ui('Chờ xác nhận sau đỉnh (10 s)', 'Awaiting confirmation (10 s after peak)') : ui('Đang theo dõi', 'Monitoring');
         const badgeCls = offline ? '' : alm ? 'alarm' : frozen ? 'warn' : 'safe';
 
         dom.card.style.setProperty('--tx', tx.color);
@@ -1178,7 +1200,7 @@ function updateUiAndCharts() {
         dom.sub.textContent = tx.mac.toUpperCase() + (s.rate_hz ? ` · ${s.rate_hz.toFixed(0)} Hz` : '');
         dom.badge.textContent = badgeText;
         dom.badge.className = 'fm-state-badge ' + badgeCls;
-        dom.cursorRead.textContent = cursor != null ? `Tại ${clock(cursor)}: ${sc.text}` : '';
+        dom.cursorRead.textContent = cursor != null ? `${ui('Tại', 'At')} ${clock(cursor)}: ${sc.text}` : '';
         const lastRms = near(tx.rms, mark);
         dom.rmsVal.textContent = lastRms && Number.isFinite(lastRms[1]) ? `${lastRms[1].toFixed(2)} dB` : '—';
         setLagBadge(dom.lagChip, tx);
@@ -1187,7 +1209,7 @@ function updateUiAndCharts() {
         dom.heroBadge.textContent = badgeText;
         dom.heroBadge.className = 'fm-state-badge ' + badgeCls;
         dom.heroScore.textContent = sc.text;
-        dom.heroMeta.textContent = `Ngưỡng: ${logit ? tau.toFixed(2) : Math.round(tau * 100) + '%'} · ${tx.mac.toUpperCase()}`;
+        dom.heroMeta.textContent = `${ui('Ngưỡng', 'Threshold')}: ${logit ? tau.toFixed(2) : Math.round(tau * 100) + '%'} · ${tx.mac.toUpperCase()}`;
         dom.kWin.textContent = String(st.valid_windows ?? 0);
         dom.kInf.textContent = String(st.inferences ?? 0);
         dom.kAlm.textContent = String(st.alarms ?? alarms.length);
@@ -1198,13 +1220,13 @@ function updateUiAndCharts() {
             dom.lastSig = esig;
             dom.events.replaceChildren();
             if (!revAlarms.length) {
-                dom.events.innerHTML = '<div style="color:#64748B;font-size:11.5px;text-align:center;padding:10px">Chưa ghi nhận cảnh báo ngã</div>';
+                dom.events.innerHTML = ui('<div style="color:#64748B;font-size:11.5px;text-align:center;padding:10px">Chưa ghi nhận cảnh báo ngã</div>', '<div style="color:#64748B;font-size:11.5px;text-align:center;padding:10px">No fall alerts recorded</div>');
             } else {
                 for (const al of revAlarms) {
                     const row = document.createElement('button');
                     row.type = 'button';
                     row.className = 'fm-event-row' + (cursor != null && Math.abs(cursor - al.t) <= 1.2 ? ' active-event' : '');
-                    row.innerHTML = `<span class="fm-ev-left"><i class="fm-ev-dot"></i>${clock(al.t)} · Điểm <b>${fmtScore(al.score, logit)}</b></span><span class="mono" style="color:#94A3B8">↗</span>`;
+                    row.innerHTML = `<span class="fm-ev-left"><i class="fm-ev-dot"></i>${clock(al.t)} · ${ui('Điểm', 'Score')} <b>${fmtScore(al.score, logit)}</b></span><span class="mono" style="color:#94A3B8">↗</span>`;
                     row.onclick = () => inspect(al.t);
                     dom.events.append(row);
                 }
@@ -1224,9 +1246,9 @@ function updateUiAndCharts() {
             c.card.classList.toggle('alarm', alm);
             c.card.style.order = alm ? '-1' : String(tx.seq);
             c.title.textContent = names[tx.mac] || ('…' + tx.mac.slice(-8).toUpperCase());
-            c.badge.textContent = `${alm ? 'CẢNH BÁO NGÃ' : offline ? 'Mất kết nối' : !running ? 'Xem lại' : s.pending ? 'Chờ xác nhận (10 s)' : 'Đang theo dõi'} · ${sc.text}`;
+            c.badge.textContent = `${alm ? ui('CẢNH BÁO NGÃ', 'FALL ALERT') : offline ? ui('Mất kết nối', 'Disconnected') : !running ? ui('Xem lại', 'Replay') : s.pending ? ui('Chờ xác nhận (10 s)', 'Awaiting confirmation (10 s)') : ui('Đang theo dõi', 'Monitoring')} · ${sc.text}`;
             c.badge.className = 'fm-state-badge ' + (alm ? 'alarm' : offline ? '' : 'safe');
-            c.stats.innerHTML = `Hợp lệ <b>${st.valid_windows ?? 0}</b> · Suy luận <b>${st.inferences ?? 0}</b> · Cảnh báo <b>${st.alarms ?? alarms.length}</b>`;
+            c.stats.innerHTML = `${ui('Hợp lệ', 'Valid')} <b>${st.valid_windows ?? 0}</b> · ${ui('Suy luận', 'Inferences')} <b>${st.inferences ?? 0}</b> · ${ui('Cảnh báo', 'Alerts')} <b>${st.alarms ?? alarms.length}</b>`;
             const lastRms = near(tx.rms, mark);
             c.rmsVal.textContent = lastRms && Number.isFinite(lastRms[1]) ? `${lastRms[1].toFixed(2)} dB` : '—';
             setLagBadge(c.lagChip, tx);
@@ -1237,7 +1259,7 @@ function updateUiAndCharts() {
                 c.lastSig = csig;
                 c.chips.replaceChildren();
                 if (!alms.length) {
-                    c.chips.innerHTML = '<span style="color:#64748B;font-size:10.5px">Chưa có cảnh báo</span>';
+                    c.chips.innerHTML = ui('<span style="color:#64748B;font-size:10.5px">Chưa có cảnh báo</span>', '<span style="color:#64748B;font-size:10.5px">No alerts yet</span>');
                 } else {
                     for (const al of alms) {
                         const chip = document.createElement('button');
@@ -1267,17 +1289,17 @@ function updateUiAndCharts() {
     }
     dom.card.classList.toggle('alarm', anyAlarm);
     const pending = running && tracks.some(tx => tx.snap.pending);
-    dom.badge.textContent = anyAlarm ? `CẢNH BÁO NGÃ · ${alarmingList.map(x => names[x.mac] || ('TX ' + (x.seq + 1))).join(', ')}` : (frozen ? 'ĐANG XEM LẠI' : pending ? 'CHỜ XÁC NHẬN' : 'ĐANG THEO DÕI');
+    dom.badge.textContent = anyAlarm ? `${ui('CẢNH BÁO NGÃ', 'FALL ALERT')} · ${alarmingList.map(x => names[x.mac] || ('TX ' + (x.seq + 1))).join(', ')}` : (frozen ? ui('ĐANG XEM LẠI', 'REPLAY') : pending ? ui('CHỜ XÁC NHẬN', 'AWAITING CONFIRMATION') : ui('ĐANG THEO DÕI', 'MONITORING'));
     dom.badge.className = 'fm-state-badge ' + (anyAlarm ? 'alarm' : frozen ? 'warn' : 'safe');
-    dom.cursorRead.textContent = cursor != null ? `Tại ${clock(cursor)} · Max ${fmtScore(maxVal, logit)}` : '';
+    dom.cursorRead.textContent = cursor != null ? `${ui('Tại', 'At')} ${clock(cursor)} · Max ${fmtScore(maxVal, logit)}` : '';
 
     dom.hero.classList.toggle('alarm', anyAlarm);
-    dom.heroBadge.textContent = anyAlarm ? 'CẢNH BÁO NGÃ' : pending ? 'CHỜ XÁC NHẬN (10 s)' : 'ĐANG THEO DÕI';
+    dom.heroBadge.textContent = anyAlarm ? ui('CẢNH BÁO NGÃ', 'FALL ALERT') : pending ? ui('CHỜ XÁC NHẬN (10 s)', 'AWAITING CONFIRMATION (10 s)') : ui('ĐANG THEO DÕI', 'MONITORING');
     dom.heroBadge.className = 'fm-state-badge ' + (anyAlarm ? 'alarm' : 'safe');
     dom.heroCount.textContent = `${tracks.length} TX`;
     dom.heroScore.textContent = fmtScore(maxVal, logit);
     const totalAlarms = tracks.reduce((sum, x) => sum + (x.snap.alarms?.length || 0), 0);
-    dom.heroMeta.textContent = maxTx ? `Cao nhất: ${names[maxTx.mac] || ('TX ' + (maxTx.seq + 1))} · ${totalAlarms} cảnh báo` : 'Đang chờ đỉnh SNR…';
+    dom.heroMeta.textContent = maxTx ? `${ui('Cao nhất', 'Highest')}: ${names[maxTx.mac] || ('TX ' + (maxTx.seq + 1))} · ${totalAlarms} ${ui('cảnh báo', 'alerts')}` : ui('Đang chờ đỉnh SNR…', 'Waiting for SNR peak…');
 
     const ranked = tracks.map(tx => {
         const sc = scoreTextFor(tx, tx.snap);
@@ -1319,7 +1341,7 @@ function updateUiAndCharts() {
         dom.lastSig = esig;
         dom.events.replaceChildren();
         if (!allAlarms.length) {
-            dom.events.innerHTML = '<div style="color:#64748B;font-size:11.5px;text-align:center;padding:10px">Chưa có cảnh báo ngã</div>';
+            dom.events.innerHTML = ui('<div style="color:#64748B;font-size:11.5px;text-align:center;padding:10px">Chưa có cảnh báo ngã</div>', '<div style="color:#64748B;font-size:11.5px;text-align:center;padding:10px">No fall alerts yet</div>');
         } else {
             for (const al of allAlarms.slice(0, 10)) {
                 const row = document.createElement('button');
@@ -1369,6 +1391,19 @@ function stopRafLoop() {
 
 window.onmessage = e => {
     if (e.origin !== host.origin || e.source !== parent) return;
+    if (e.data?.lang === 'en' || e.data?.lang === 'vi') {
+        if (currentLang === e.data.lang) return;
+        currentLang = e.data.lang;
+        document.documentElement.lang = currentLang;
+        translateLabels(document);
+        structureKey = '';
+        sparkDirty = true;
+        $('session').textContent = ui('Phiên ', 'Session ') + (key || '—');
+        updateUiAndCharts();
+        syncGates();
+        refreshBlynk();
+        return;
+    }
     if (e.data === 'fall-hide') { hiddenTab = true; stopRafLoop(); return; }
     if (e.data === 'fall-show') {
         hiddenTab = false;
@@ -1401,18 +1436,24 @@ document.addEventListener('visibilitychange', () => {
 let hiddenTab = false, gateRequest = 0, modelSwitching = false;
 const switches = ['energy'];
 
+function modelLabel(id, fallback) {
+    if (id === 'v131t') return ui('Fall 1.3.1 (bản thử C1)', 'Fall 1.3.1 (C1 trial)');
+    if (id === 'v13_10s') return ui('Fall 1.3 (giảm báo nhầm 10s)', 'Fall 1.3 (10 s false alarm filter)');
+    return fallback || 'Fall 1.3.1';
+}
+
 function applyModelState(state) {
     if (!state) return;
     const mid = state.active_model || state.model_id || '';
     if (mid) activeModel = mid;
     const profile = state.available_models?.find(m => m.id === mid);
-    const name = profile?.label || state.model || (mid === 'v131t' ? 'Fall 1.3.1 (bản thử C1)' :
-        mid === 'v13_10s' ? 'Fall 1.3 (giảm báo nhầm 10s)' : 'Fall 1.3.1');
+    const name = modelLabel(mid, profile?.label || state.model);
+
     $('modelTitle').textContent = name;
-    document.title = 'Phát hiện ngã · ' + name;
+    document.title = ui('Phát hiện ngã · ', 'Fall detection · ') + name;
     const tau = state.tau ?? profile?.tau;
     if (Number.isFinite(tau) && $('threshKey')) {
-        $('threshKey').textContent = '┄ Ngưỡng ' + (isLogitModel(state) ? tau.toFixed(6) : Math.round(tau * 100) + '%');
+        $('threshKey').textContent = ui('┄ Ngưỡng ', '┄ Threshold ') + (isLogitModel(state) ? tau.toFixed(6) : Math.round(tau * 100) + '%');
     }
     const sel = $('modelSelect');
     if (Array.isArray(state.available_models) && state.available_models.length) {
@@ -1420,21 +1461,21 @@ function applyModelState(state) {
         for (const m of state.available_models) {
             const opt = document.createElement('option');
             opt.value = m.id;
-            opt.textContent = m.label || m.name;
+            opt.textContent = modelLabel(m.id, m.label || m.name) + (m.ready ? '' : ui(' · không khả dụng', ' · unavailable'));
             opt.disabled = !m.ready;
             sel.append(opt);
         }
         sel.disabled = modelSwitching;
         if (mid) sel.value = mid;
     }
-    $('footerNote').textContent = name + ' · CSI 100 Hz · Xét độ yên từ giây 2 đến giây 10 sau đỉnh' +
-        (mid === 'v131' || mid === 'v131t' ? ' · Burst 6 dB / 0,5 s' : '');
+    $('footerNote').textContent = name + ui(' · CSI 100 Hz · Xét độ yên từ giây 2 đến giây 10 sau đỉnh', ' · 100 Hz CSI · Stillness assessed 2–10 seconds after the peak') +
+        (mid === 'v131' || mid === 'v131t' ? ui(' · Burst 6 dB / 0,5 s', ' · Burst 6 dB / 0.5 s') : '');
 }
 
 async function switchModel(val) {
     modelSwitching = true;
     $('modelSelect').disabled = true;
-    $('gateStatus').textContent = 'Đang chuyển model…';
+    $('gateStatus').textContent = ui('Đang chuyển model…', 'Switching models…');
     try {
         const res = await fetchWithTimeout('/api/fall/model', {
             method: 'POST',
@@ -1450,7 +1491,7 @@ async function switchModel(val) {
         await syncGates();
         schedulePoll(0);
     } catch {
-        $('gateStatus').textContent = 'Chưa chuyển được model. Đang thử lại…';
+        $('gateStatus').textContent = ui('Chưa chuyển được model. Đang thử lại…', 'Could not switch models. Retrying…');
     } finally {
         modelSwitching = false;
         $('modelSelect').disabled = false;
@@ -1464,7 +1505,7 @@ async function syncGates(name) {
     const controls = switches.map($);
     if (name) {
         controls.forEach(b => b.disabled = true);
-        $('gateStatus').textContent = 'Đang cập nhật…';
+        $('gateStatus').textContent = ui('Đang cập nhật…', 'Updating…');
     }
     try {
         const options = { cache: 'no-store' };
@@ -1482,16 +1523,16 @@ async function syncGates(name) {
             const enabled = state.energy_gate;
             const db = state.energy_threshold_db;
             b.setAttribute('aria-checked', String(enabled));
-            b.querySelector('span').textContent = enabled ? 'Bật · ' + db.toLocaleString('vi') + ' dB' : 'Tắt';
+            b.querySelector('span').textContent = enabled ? ui('Bật · ', 'On · ') + db.toLocaleString(currentLang) + ' dB' : ui('Tắt', 'Off');
             b.disabled = false;
         }
         $('gateStatus').textContent = state.energy_gate
-            ? 'Tất cả TX · Cần ≥ 10 dB trong ±0,5 s quanh đỉnh của cùng TX. Thiếu năng lượng sẽ chặn cảnh báo.'
-            : 'Energy Gate tắt · Năng lượng chỉ dùng để ghi log. Công tắc áp dụng khi ra quyết định và mặc định tắt khi khởi động lại.';
+            ? ui('Tất cả TX · Cần ≥ 10 dB trong ±0,5 s quanh đỉnh của cùng TX. Thiếu năng lượng sẽ chặn cảnh báo.', 'All transmitters · Requires ≥ 10 dB within 0.5 s of the peak on the same TX. Missing energy data blocks alerts.')
+            : ui('Energy Gate tắt · Năng lượng chỉ dùng để ghi log. Công tắc áp dụng khi ra quyết định và mặc định tắt khi khởi động lại.', 'Energy gate off · Energy is logged only. The setting applies at decision time and resets to off on restart.');
     } catch {
         if (request !== gateRequest) return;
         controls.forEach(b => b.disabled = true);
-        $('gateStatus').textContent = 'Chưa xác nhận được cấu hình. Đang thử lại…';
+        $('gateStatus').textContent = ui('Chưa xác nhận được cấu hình. Đang thử lại…', 'Could not confirm settings. Retrying…');
     } finally {
         if (request === gateRequest) setTimeout(() => { if (request === gateRequest) syncGates(); }, 4000);
     }
@@ -1502,18 +1543,18 @@ syncGates();
 
 // Test events never enter the detector or its alarm history.
 const blynkMessages = {
-    missing: 'Chưa có AuthToken trên router',
-    config: 'Kiểm tra cấu hình Blynk trong .env',
-    transport: 'Thiếu công cụ gửi HTTPS trên router',
-    network: 'Không kết nối được Blynk qua HTTPS',
-    timeout: 'Blynk phản hồi quá hạn',
-    limited: 'Blynk giới hạn lượt gửi',
-    token: 'AuthToken không hợp lệ',
-    event: 'Không tìm thấy mã sự kiện trên Blynk',
-    region: 'Kiểm tra máy chủ Blynk của thiết bị',
-    rejected: 'Blynk từ chối yêu cầu',
-    overflow: 'Hàng đợi thông báo đầy',
-    accepted: 'Blynk đã tiếp nhận'
+    get missing() { return ui('Chưa có AuthToken trên router', 'No AuthToken on the router'); },
+    get config() { return ui('Kiểm tra cấu hình Blynk trong .env', 'Check Blynk settings in .env'); },
+    get transport() { return ui('Thiếu công cụ gửi HTTPS trên router', 'HTTPS client unavailable on the router'); },
+    get network() { return ui('Không kết nối được Blynk qua HTTPS', 'Cannot connect to Blynk over HTTPS'); },
+    get timeout() { return ui('Blynk phản hồi quá hạn', 'Blynk request timed out'); },
+    get limited() { return ui('Blynk giới hạn lượt gửi', 'Blynk rate limit reached'); },
+    get token() { return ui('AuthToken không hợp lệ', 'Invalid AuthToken'); },
+    get event() { return ui('Không tìm thấy mã sự kiện trên Blynk', 'Event code not found in Blynk'); },
+    get region() { return ui('Kiểm tra máy chủ Blynk của thiết bị', 'Check the Blynk server for this device'); },
+    get rejected() { return ui('Blynk từ chối yêu cầu', 'Blynk rejected the request'); },
+    get overflow() { return ui('Hàng đợi thông báo đầy', 'Notification queue full'); },
+    get accepted() { return ui('Blynk đã tiếp nhận', 'Accepted by Blynk'); }
 };
 let blynkTimer, blynkVersion = 0;
 async function refreshBlynk(action = 'status') {
@@ -1525,11 +1566,11 @@ async function refreshBlynk(action = 'status') {
         const options = {cache: 'no-store'};
         if (action !== 'status') {
             test.disabled = toggle.disabled = true;
-            state.textContent = action === 'test' ? 'Đang gửi thử…' : 'Đang cập nhật…';
+            state.textContent = action === 'test' ? ui('Đang gửi thử…', 'Sending test…') : ui('Đang cập nhật…', 'Updating…');
             options.method = 'POST';
             options.headers = {'X-Fall-Control': '1'};
             options.body = action === 'test'
-                ? new URLSearchParams({mac: focusMac || ''})
+                ? new URLSearchParams({mac: focusMac || '', lang: currentLang})
                 : 'enabled=' + (toggle.getAttribute('aria-checked') === 'true' ? '0' : '1');
         }
         const res = await fetchWithTimeout('/api/blynk/' + action, options, 3500);
@@ -1537,25 +1578,29 @@ async function refreshBlynk(action = 'status') {
         const data = await res.json();
         if (revision !== blynkVersion) return;
         toggle.setAttribute('aria-checked', String(data.enabled));
-        toggle.querySelector('span').textContent = data.enabled ? 'Bật' : 'Tắt';
+        toggle.querySelector('span').textContent = data.enabled ? ui('Bật', 'On') : ui('Tắt', 'Off');
         toggle.disabled = Boolean(data.error);
         test.disabled = Boolean(data.error || data.busy || data.wait_ms > 0);
-        test.textContent = data.wait_ms > 0 ? 'Gửi lại sau ' + Math.ceil(data.wait_ms / 1000) + ' s' : 'Gửi thông báo thử';
-        state.textContent = data.error ? blynkMessages[data.error] : data.busy ? 'Đang gửi…' :
-            data.enabled ? 'Đã cấu hình' : 'Đã tắt gửi tự động';
-        state.classList.toggle('warn', Boolean(data.error));
+        test.textContent = data.wait_ms > 0 ? ui('Gửi lại sau ', 'Retry in ') + Math.ceil(data.wait_ms / 1000) + ' s' : ui('Gửi thông báo thử', 'Send test notification');
+        state.textContent = data.error ? blynkMessages[data.error] : data.busy ? ui('Đang gửi…', 'Sending…') :
+            data.enabled ? ui('Đã cấu hình', 'Configured') : ui('Đã tắt gửi tự động', 'Automatic alerts off');
+        const differentLanguage = data.language && data.language !== currentLang;
+        if (differentLanguage && !data.error && !data.busy) {
+            state.textContent += ui(' · Ngôn ngữ cảnh báo: ', ' · Alert language: ') + data.language.toUpperCase();
+        }
+        state.classList.toggle('warn', Boolean(data.error || differentLanguage));
         const last = $('blynkLast');
         last.textContent = data.last
-            ? (data.kind === 'test' ? 'Gửi thử' : 'Cảnh báo') + ' · ' +
-              new Date(data.last * 1000).toLocaleString('vi-VN') + ' · ' + (blynkMessages[data.result] || 'Lỗi gửi')
-            : 'Chưa gửi thông báo';
+            ? (data.kind === 'test' ? ui('Gửi thử', 'Test') : ui('Cảnh báo', 'Alert')) + ' · ' +
+              new Date(data.last * 1000).toLocaleString(ui('vi-VN', 'en-GB')) + ' · ' + (blynkMessages[data.result] || ui('Lỗi gửi', 'Send failed'))
+            : ui('Chưa gửi thông báo', 'No notifications sent yet');
         last.style.color = data.last && data.result !== 'accepted' ? 'var(--status-motion)' : '';
         if (data.wait_ms || data.busy) interval = 600;
     } catch {
         if (revision !== blynkVersion) return;
         test.disabled = toggle.disabled = true;
         state.classList.add('warn');
-        state.textContent = 'Không đọc được trạng thái Blynk từ router';
+        state.textContent = ui('Không đọc được trạng thái Blynk từ router', 'Cannot read Blynk status from the router');
     } finally {
         if (revision === blynkVersion) blynkTimer = setTimeout(() => refreshBlynk(), interval);
     }
@@ -1587,7 +1632,7 @@ async function poll() {
         if (modelChanged || key !== d.session_id || tracks.map(a => a.mac).join() !== incomingMacs) {
             key = d.session_id;
             create(d.links || []);
-            $('session').textContent = 'Phiên ' + (key || '—');
+            $('session').textContent = ui('Phiên ', 'Session ') + (key || '—');
             fetchWithTimeout('/api/prober', { cache: 'no-store' }, 2500).then(r => r.json()).then(pd => {
                 names = Object.fromEntries((pd.clients || []).map(c => [c.mac.toLowerCase(), c.hostname || c.ip]));
                 updateUiAndCharts();

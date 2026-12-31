@@ -371,7 +371,24 @@ const i18n = {
     }
 };
 
-let currentLang = localStorage.getItem('edge_csi_lang') || 'vi';
+let currentLang = localStorage.getItem('edge_csi_lang') === 'en' ? 'en' : 'vi';
+function ui(vi, en) {
+    return currentLang === 'en' ? en : vi;
+}
+
+function translateLabels(root) {
+    root.querySelectorAll('[data-en]').forEach(el => {
+        el.dataset.vi ??= el.textContent;
+        el.textContent = ui(el.dataset.vi, el.dataset.en);
+    });
+    for (const attr of ['title', 'aria-label', 'placeholder', 'alt']) {
+        root.querySelectorAll('[data-en-' + attr + ']').forEach(el => {
+            const original = 'data-vi-' + attr;
+            if (!el.hasAttribute(original)) el.setAttribute(original, el.getAttribute(attr));
+            el.setAttribute(attr, ui(el.getAttribute(original), el.getAttribute('data-en-' + attr)));
+        });
+    }
+}
 function t(key) {
     return i18n[currentLang]?.[key] || i18n.vi[key] || key;
 }
@@ -380,6 +397,12 @@ function applyLanguage(lang) {
     if (!i18n[lang]) return;
     currentLang = lang;
     localStorage.setItem('edge_csi_lang', lang);
+    document.documentElement.lang = lang;
+    translateLabels(document);
+    const guide = document.querySelector('.sidebar-qr-link');
+    if (guide) guide.href = '/gioithieu?lang=' + lang;
+    if (document.querySelector('#sidebarQrBox canvas')) initSidebarQr();
+    window.dispatchEvent(new CustomEvent('csi-language', {detail: lang}));
 
     document.querySelectorAll('.lang-btn').forEach(b => {
         b.classList.toggle('active', b.dataset.lang === lang);
@@ -397,13 +420,26 @@ function applyLanguage(lang) {
         }
     });
 
-    setView(activeView);
+    if (activeView !== 'fall_detection' && activeView !== 'fall_log') setView(activeView);
     if (latestFrame) {
         updateDomMetrics(latestFrame, false, performance.now());
     }
     renderProberUI(currentProberConfig);
     renderCfrUI();
     updateAvailableBandwidths();
+    lastRenderedMultiSig = '';
+    lastDopplerSig = '';
+    if (document.readyState !== 'loading') {
+        setRadarAutoFocus(radarAutoFocusEnabled);
+        const drawerButton = document.getElementById('cfr-drawer-toggle-btn');
+        if (drawerButton?.getAttribute('aria-expanded') === 'true') {
+            drawerButton.querySelector('span').textContent = ui('Chi tiết & Danh sách ▴', 'Details & devices ▴');
+        }
+        updateDopplerKpiUI(getInspectedDopplerBundle().mon);
+        renderRadarTopology();
+        updateInspectorHeaderUI();
+        scheduleRender();
+    }
 }
 
 const colors = ['#00e5ff', '#ff2a85', '#8b5cf6', '#0072ce', '#38bdf8'];
@@ -459,7 +495,7 @@ function getDeviceDisplayName(mac, fallbackName = '') {
         const hit = currentProberConfig.clients.find(c => c.mac && c.mac.toLowerCase() === String(mac).toLowerCase());
         if (hit && hit.hostname && hit.hostname !== '*') return hit.hostname;
     }
-    return mac || 'Thiết bị';
+    return mac || ui('Thiết bị', 'Device');
 }
 
 function getDeviceShortTag(mac, fallbackTag = 'TX') {
@@ -674,10 +710,10 @@ function svgEl(tag, attrs = {}) {
 }
 
 const RADAR_STATE_META = {
-    still: { label: 'Không chuyển động', color: '#22D3EE', halo: 'url(#halo-still)' },
-    motion: { label: 'Có chuyển động', color: '#F59E0B', halo: 'url(#halo-motion)' },
-    fall: { label: 'Phát hiện ngã', color: '#EF4444', halo: 'url(#halo-fall)' },
-    offline: { label: 'Xung quanh', color: '#64748B', halo: 'url(#halo-offline)' }
+    still: { get label() { return ui('Không chuyển động', 'No motion'); }, color: '#22D3EE', halo: 'url(#halo-still)' },
+    motion: { get label() { return ui('Có chuyển động', 'Motion'); }, color: '#F59E0B', halo: 'url(#halo-motion)' },
+    fall: { get label() { return ui('Phát hiện ngã', 'Fall detected'); }, color: '#EF4444', halo: 'url(#halo-fall)' },
+    offline: { get label() { return ui('Xung quanh', 'Nearby'); }, color: '#64748B', halo: 'url(#halo-offline)' }
 };
 
 function computeRadarLayoutMetrics() {
@@ -928,7 +964,7 @@ function updateStabilityUI(frame, isNewFrame) {
         // 1. Rating Label & Top Chip
         let ratingText = '';
         let ratingClass = 'stability-rating-badge rating-none';
-        let chipText = 'KHỞI TẠO';
+        let chipText = ui('KHỞI TẠO', 'INITIALIZING');
         let chipCls = 'motion-chip';
         let captionText = '';
 
@@ -1352,28 +1388,28 @@ function updateGestureVUI(frame) {
 }
 
 const v6Reasons = {
-    draw_timeout: 'Bạn vẽ quá thời gian (tối đa 5,0 giây).',
-    down_short: 'Nét xuống quá ngắn (< 0,15 giây).',
-    down_long: 'Nét xuống quá dài (> 1,50 giây).',
-    pause_short: 'Khoảng khựng ở đáy quá ngắn (< 0,15 giây).',
-    pause_long: 'Khoảng khựng ở đáy quá dài (> 2,00 giây).',
-    up_short: 'Nét lên quá ngắn (< 0,15 giây).',
-    up_long: 'Nét lên quá dài (> 2,00 giây).',
-    finish_moved: 'Điện thoại còn chuyển động trong lúc xác nhận.'
+    get draw_timeout() { return ui('Bạn vẽ quá thời gian (tối đa 5,0 giây).', 'Gesture timed out (5.0 s maximum).'); },
+    get down_short() { return ui('Nét xuống quá ngắn (< 0,15 giây).', 'Downstroke too short (< 0.15 s).'); },
+    get down_long() { return ui('Nét xuống quá dài (> 1,50 giây).', 'Downstroke too long (> 1.50 s).'); },
+    get pause_short() { return ui('Khoảng khựng ở đáy quá ngắn (< 0,15 giây).', 'Pause too short (< 0.15 s).'); },
+    get pause_long() { return ui('Khoảng khựng ở đáy quá dài (> 2,00 giây).', 'Pause too long (> 2.00 s).'); },
+    get up_short() { return ui('Nét lên quá ngắn (< 0,15 giây).', 'Upstroke too short (< 0.15 s).'); },
+    get up_long() { return ui('Nét lên quá dài (> 2,00 giây).', 'Upstroke too long (> 2.00 s).'); },
+    get finish_moved() { return ui('Điện thoại còn chuyển động trong lúc xác nhận.', 'Phone still moving during confirmation.'); }
 };
 
 const v6Instructions = {
-    WAIT_READY: 'Đang ổn định tín hiệu...',
-    READY: 'Sẵn sàng',
-    DOWN: 'Vẽ nét chéo xuống',
-    DOWN_HOLD: 'Vẽ nét chéo xuống',
-    BOTTOM: 'Khựng nhẹ ở đáy',
-    UP_CUE: 'Khựng nhẹ ở đáy',
-    UP: 'Vẽ nét chéo lên',
-    UP_HOLD: 'Vẽ nét chéo lên',
-    FINISH: 'Giữ yên để xác nhận',
-    PASS: 'Đã nhận diện thành công!',
-    FAIL: 'Không nhận diện'
+    get WAIT_READY() { return ui('Đang ổn định tín hiệu...', 'Stabilizing signal…'); },
+    get READY() { return ui('Sẵn sàng', 'Ready'); },
+    get DOWN() { return ui('Vẽ nét chéo xuống', 'Draw diagonally down'); },
+    get DOWN_HOLD() { return ui('Vẽ nét chéo xuống', 'Draw diagonally down'); },
+    get BOTTOM() { return ui('Khựng nhẹ ở đáy', 'Pause briefly at the bottom'); },
+    get UP_CUE() { return ui('Khựng nhẹ ở đáy', 'Pause briefly at the bottom'); },
+    get UP() { return ui('Vẽ nét chéo lên', 'Draw diagonally up'); },
+    get UP_HOLD() { return ui('Vẽ nét chéo lên', 'Draw diagonally up'); },
+    get FINISH() { return ui('Giữ yên để xác nhận', 'Hold still to confirm'); },
+    get PASS() { return ui('Đã nhận diện thành công!', 'Gesture recognized!'); },
+    get FAIL() { return ui('Không nhận diện', 'Gesture not recognized'); }
 };
 
 function renderV(s) {
@@ -1528,7 +1564,7 @@ function populateGestureDeviceSelect(clients, currentTargetIp) {
     const candidates = list5g.length > 0 ? list5g : list.filter(c => c.mac && !(c.freq && c.freq < 3000));
 
     if (!candidates.length) {
-        select.innerHTML = '<option value="">Chưa có thiết bị 5 GHz</option>';
+        select.innerHTML = ui('<option value="">Chưa có thiết bị 5 GHz</option>', '<option value="">No 5 GHz devices</option>');
         return;
     }
 
@@ -1544,7 +1580,7 @@ function populateGestureDeviceSelect(clients, currentTargetIp) {
         const opt = document.createElement('option');
         opt.value = macLower;
         opt.textContent = deviceName;
-        opt.title = `${deviceName} · ${c.ip || 'chưa có IP'} · ${c.mac}`;
+        opt.title = `${deviceName} · ${c.ip || ui('chưa có IP', 'No IP address yet')} · ${c.mac}`;
         opt.dataset.ip = c.ip || '';
         opt.dataset.hostname = c.hostname || '';
 
@@ -1567,19 +1603,19 @@ function updateGestureToolbar() {
 
     if (statusText && statusDot) {
         if (gestureFrame.running) {
-            statusText.textContent = 'AI đang phân tích sóng Wi-Fi...';
+            statusText.textContent = ui('AI đang phân tích sóng Wi-Fi...', 'AI is analyzing the Wi-Fi signal…');
             statusDot.style.background = '#00d2ff';
             statusDot.style.boxShadow = '0 0 10px #00d2ff';
         } else if (target && target.ip) {
-            statusText.textContent = `Đã kết nối (${target.ip}) · Sẵn sàng`;
+            statusText.textContent = `${ui('Đã kết nối', 'Connected')} (${target.ip}) · ${ui('Sẵn sàng', 'Ready')}`;
             statusDot.style.background = '#5ce3bd';
             statusDot.style.boxShadow = '0 0 8px #5ce3bd';
         } else if (target && target.mac) {
-            statusText.textContent = `Đang chờ cấp IP cho ${target.mac}...`;
+            statusText.textContent = `${ui('Đang chờ cấp IP cho', 'Waiting for an IP address for')} ${target.mac}...`;
             statusDot.style.background = '#f59e0b';
             statusDot.style.boxShadow = '0 0 8px #f59e0b';
         } else {
-            statusText.textContent = 'Đang chờ chọn thiết bị 5 GHz...';
+            statusText.textContent = ui('Đang chờ chọn thiết bị 5 GHz...', 'Select a 5 GHz device…');
             statusDot.style.background = '#95acc0';
             statusDot.style.boxShadow = 'none';
         }
@@ -1646,8 +1682,8 @@ async function enterGestureView() {
             empty.hidden = false;
             const detail = document.getElementById('v8082-empty-detail');
             if (detail) detail.textContent = target
-                ? `Thiết bị ${target.mac} chưa có địa chỉ IPv4. Chọn một thiết bị 5 GHz khác từ danh sách ở trên.`
-                : 'Chọn một điện thoại 5 GHz trong danh sách thiết bị ở trên để bắt đầu trải nghiệm.';
+                ? `${ui('Thiết bị', 'Device')} ${target.mac} ${ui('chưa có địa chỉ IPv4. Chọn một thiết bị 5 GHz khác từ danh sách ở trên.', 'has no IPv4 address. Choose another 5 GHz device above.')}`
+                : ui('Chọn một điện thoại 5 GHz trong danh sách thiết bị ở trên để bắt đầu trải nghiệm.', 'Select a 5 GHz phone above to get started.');
         }
         return;
     }
@@ -1709,7 +1745,7 @@ async function fetchV6Devices(forceRefresh = false) {
             if (v6State.devices.length === 0) {
                 const emptyOpt = document.createElement('option');
                 emptyOpt.value = '';
-                emptyOpt.textContent = 'Chưa phát hiện thiết bị (Bấm Tìm thiết bị)';
+                emptyOpt.textContent = ui('Chưa phát hiện thiết bị (Bấm Tìm thiết bị)', 'No devices found. Select Find devices.');
                 domElements.v6DeviceSelect.appendChild(emptyOpt);
             } else {
                 for (const d of v6State.devices) {
@@ -1731,7 +1767,7 @@ async function fetchV6Devices(forceRefresh = false) {
             }
         }
     } catch (e) {
-        console.warn('Lỗi tải danh sách thiết bị V6:', e);
+        console.warn(ui('Lỗi tải danh sách thiết bị V6:', 'Failed to load devices for V6'), e);
     }
 }
 
@@ -1746,7 +1782,7 @@ async function startV6Capture() {
     let ip = (domElements.v6IpInput ? domElements.v6IpInput.value.trim() : '') || v6State.ip || cfrState.target_ip || cfrState.targetIp || '';
 
     if (!mac) {
-        showV6Notice('Vui lòng chọn thiết bị trước khi bắt đầu', true);
+        showV6Notice(ui('Vui lòng chọn thiết bị trước khi bắt đầu', 'Select a device before starting'), true);
         return;
     }
 
@@ -2096,11 +2132,11 @@ if (domElements.distCalBtn) {
                     : `Calibrated successfully at ${distM} m!\nDevice: ${data.mac || targetMac}\nA1m = ${data.applied_a_1m} dBm · n = ${data.applied_n || customN} (${data.band})`);
             } else {
                 const err = await res.json();
-                alert(`Lỗi: ${err.error || 'Calibration failed'}`);
+                alert(`${ui('Lỗi:', 'Error:')} ${err.error || 'Calibration failed'}`);
             }
         } catch (e) {
             console.error(e);
-            alert(`Lỗi kết nối API: ${e.message}`);
+            alert(`${ui('Lỗi kết nối API:', 'API connection error:')} ${e.message}`);
         }
     });
 }
@@ -2443,7 +2479,7 @@ function updateDopplerKpiUI(mon) {
     if (domElements.dkpiF90) domElements.dkpiF90.textContent = `${Number(m.doppler_f90_hz || 0).toFixed(1)} Hz`;
     if (domElements.dkpiF90Pk) {
         const hasRaw = Number.isFinite(Number(m.doppler_f90_raw_hz));
-        const rawSuffix = hasRaw ? ` · Thô: ${Number(m.doppler_f90_raw_hz).toFixed(1)} Hz` : '';
+        const rawSuffix = hasRaw ? ` · ${ui('Thô:', 'Raw:')} ${Number(m.doppler_f90_raw_hz).toFixed(1)} Hz` : '';
         domElements.dkpiF90Pk.textContent = `${pkLbl}: ${Number(m.doppler_f90_peak_hz || 0).toFixed(1)} Hz${rawSuffix}`;
     }
     if (domElements.dkpiEnergy) domElements.dkpiEnergy.textContent = `${Number(m.energy_db || 0).toFixed(1)} dB`;
@@ -2598,7 +2634,7 @@ function drawDopplerHeatmapOn(targetCtx, mon, width, height, calFramesOverride =
         const rejWin = Number(mon.rejected_windows ?? mon.metrics?.rejected_windows ?? 0);
         const floorDb = Number(mon.quiet_floor_db ?? -38);
         const curGate = Number(mon.metrics?.doppler_gate ?? (Number(mon.metrics?.energy_db || 0) > 2 ? 1 : 0));
-        const diagTxt = `Floor ${floorDb.toFixed(1)} dB · Win ${winPkts} pkt · Rej ${rejWin} · Gate ${curGate > 0.01 ? 'MỞ' : 'ĐÓNG'}`;
+        const diagTxt = `Floor ${floorDb.toFixed(1)} dB · Win ${winPkts} pkt · Rej ${rejWin} · Gate ${curGate > 0.01 ? ui('MỞ', 'OPEN') : ui('ĐÓNG', 'CLOSED')}`;
         targetCtx.font = `${10 * ratio}px "DM Mono", monospace`;
         targetCtx.textAlign = 'left';
         targetCtx.textBaseline = 'top';
@@ -2733,7 +2769,7 @@ function drawEnergyThresholdChartOn(targetCtx, values, width, height, thresholdD
     targetCtx.font = `bold ${9.5 * ratio}px "DM Mono", monospace`;
     targetCtx.textAlign = 'right';
     targetCtx.textBaseline = 'bottom';
-    targetCtx.fillText(`Ngưỡng: ${thresholdDb.toFixed(1)} dB`, left + plotW, thy - 3 * ratio);
+    targetCtx.fillText(`${ui('Ngưỡng:', 'Threshold:')} ${thresholdDb.toFixed(1)} dB`, left + plotW, thy - 3 * ratio);
     targetCtx.restore();
 
     // Draw curve colored cyan below threshold and red above threshold
@@ -2858,8 +2894,8 @@ function drawCurrent() {
         const emptyTitle = emptyOverlay.querySelector('strong');
         const emptyDesc = emptyOverlay.querySelector('small');
         if (isPreviewOnly) {
-            if (emptyTitle) emptyTitle.textContent = 'Thiết bị này chưa bật luồng thu CSI';
-            if (emptyDesc) emptyDesc.textContent = 'Các thiết bị đang thu vẫn chạy bình thường. Bấm vào thiết bị đang thu trên Radar để xem lại tín hiệu.';
+            if (emptyTitle) emptyTitle.textContent = ui('Thiết bị này chưa bật luồng thu CSI', 'CSI capture is off for this device');
+            if (emptyDesc) emptyDesc.textContent = ui('Các thiết bị đang thu vẫn chạy bình thường. Bấm vào thiết bị đang thu trên Radar để xem lại tín hiệu.', 'Other devices are still capturing. Select an active device on the radar to view its signal.');
         } else {
             if (emptyTitle) emptyTitle.textContent = t('chart_empty_title');
             if (emptyDesc) emptyDesc.textContent = t('chart_empty_desc');
@@ -2889,7 +2925,7 @@ function drawCurrent() {
         const velShown = Number(m.velocity_mps ?? dev?.doppler_velocity_mps ?? 0);
         setLegend([
             { name: `STFT ${fftSz}-pt @ ${fsHz}Hz (2.5–${fHi} Hz · f₉₀: ${f90Shown.toFixed(1)} Hz)`, color: '#f97316' },
-            { name: `v(t): ${velShown.toFixed(2)} m/s · Năng lượng: ${energyShown.toFixed(1)} dB`, color: '#ffffff' }
+            { name: `v(t): ${velShown.toFixed(2)} m/s · ${ui('Năng lượng:', 'Energy:')} ${energyShown.toFixed(1)} dB`, color: '#ffffff' }
         ]);
         return;
     }
@@ -2897,11 +2933,11 @@ function drawCurrent() {
     if (energyVals.length === 0) {
         drawLineChart([0, 0], '#00e5ff', width, height, 'Doppler (dB)', false, []);
     } else {
-        drawLineChart(energyVals, '#00e5ff', width, height, 'Doppler (dB)', false, [{ value: 6.0, color: 'rgba(239,68,68,0.75)', label: 'Ngưỡng' }]);
+        drawLineChart(energyVals, '#00e5ff', width, height, 'Doppler (dB)', false, [{ value: 6.0, color: 'rgba(239,68,68,0.75)', label: ui('Ngưỡng', 'Threshold') }]);
     }
     const lastDb = energyVals.length ? Number(energyVals[energyVals.length - 1]) : 0;
     setLegend([
-        { name: `Năng lượng Doppler: ${lastDb.toFixed(1)} dB`, color: lastDb >= 6.0 ? '#ef4444' : '#00e5ff' }
+        { name: `${ui('Năng lượng Doppler:', 'Doppler energy:')} ${lastDb.toFixed(1)} dB`, color: lastDb >= 6.0 ? '#ef4444' : '#00e5ff' }
     ]);
 }
 
@@ -3269,7 +3305,7 @@ function renderCfrUI() {
         } else if (cfrState.capture_mode === 'multi') {
             cfrElements.targetDisplay.textContent = selectedMultiTargets.length > 0
                 ? selectedMultiTargets.map((t, i) => getDeviceDisplayName(t.mac, t.hostname || `TX${i + 1}`)).join(' · ')
-                : `Chưa chọn thiết bị (bấm + trên Radar · max ${cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT})`;
+                : `${ui('Chưa chọn thiết bị (bấm + trên Radar · max', 'No device selected (click + on the radar · max')} ${cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT})`;
         } else {
             if (currentProberConfig.target_ip && currentProberConfig.target_ip !== 'auto') {
                 const matched = Array.isArray(currentProberConfig.clients) ? currentProberConfig.clients.find(c => c.ip === currentProberConfig.target_ip) : null;
@@ -3314,7 +3350,7 @@ function renderCfrUI() {
         btn.disabled = cfrState.running;
         btn.title = cfrState.running
             ? (currentLang === 'vi' ? 'Dừng phiên thu hiện tại trước khi đổi sang Thu 1 / Đa thiết bị' : 'Stop capture before switching Single / Multi mode')
-            : (btn.dataset.captureMode === 'multi' ? 'Thu & XLTH đồng thời tối đa 10 thiết bị (2.4 GHz + 5 GHz)' : 'Thu & xử lý 1 thiết bị');
+            : (btn.dataset.captureMode === 'multi' ? ui('Thu & XLTH đồng thời tối đa 10 thiết bị (2.4 GHz + 5 GHz)', 'Capture and process up to 10 devices (2.4 GHz and 5 GHz)') : ui('Thu & xử lý 1 thiết bị', 'Capture and process one device'));
     });
     document.querySelectorAll('#cfr-rate-chips .cfr-bw-chip').forEach(btn => {
         btn.classList.remove('unsupported');
@@ -3332,7 +3368,7 @@ function renderCfrUI() {
     if (cfrElements.errorBanner) {
         const bwMap = { 0: '20 MHz', 1: '40 MHz', 2: '80 MHz', 3: '160 MHz', 4: '320 MHz' };
         if (cfrState.last_error && !cfrState.running) {
-            cfrElements.errorBanner.textContent = `[Lỗi] ${cfrState.last_error}`;
+            cfrElements.errorBanner.textContent = `${ui('[Lỗi]', '[Error]')} ${cfrState.last_error}`;
             cfrElements.errorBanner.hidden = false;
         } else if (uiLockNotice.text && performance.now() < uiLockNotice.expiresAt) {
             cfrElements.errorBanner.textContent = uiLockNotice.text;
@@ -3347,13 +3383,13 @@ function renderCfrUI() {
                 }).join(', ');
                 const okTargets = (cfrState.targets || []).filter(t => !t.bandwidth_fallback && t.cfr_enabled);
                 const okNote = okTargets.length > 0
-                    ? `; giữ nguyên: ${okTargets.map(t => `${t.mac} (${bwMap[t.bandwidth] || t.bandwidth})`).join(', ')}`
+                    ? `; ${ui('giữ nguyên:', 'unchanged:')} ${okTargets.map(t => `${t.mac} (${bwMap[t.bandwidth] || t.bandwidth})`).join(', ')}`
                     : '';
-                cfrElements.errorBanner.textContent = `[Cảnh báo] Driver từ chối (EINVAL): ${details}${okNote}. Doppler & biểu đồ đã tự cắt subband 20 MHz.`;
+                cfrElements.errorBanner.textContent = `${ui('[Cảnh báo] Driver từ chối', '[Warning] Driver rejected the request')} (EINVAL): ${details}${okNote}. ${ui('Doppler & biểu đồ đã tự cắt subband 20 MHz.', 'Doppler and charts now use a 20 MHz subband.')}`;
             } else {
                 const reqStr = bwMap[cfrState.requested_bandwidth] || `${cfrState.requested_bandwidth}`;
                 const curStr = bwMap[cfrState.bandwidth] || `${cfrState.bandwidth}`;
-                cfrElements.errorBanner.textContent = `[Cảnh báo] Driver từ chối ${reqStr} (EINVAL) và tự hạ xuống ${curStr}; Doppler & biểu đồ đã tự cắt subband.`;
+                cfrElements.errorBanner.textContent = `${ui('[Cảnh báo] Driver từ chối', '[Warning] Driver rejected')} ${reqStr} (EINVAL) ${ui('và tự hạ xuống', 'and switched to')} ${curStr}; ${ui('Doppler & biểu đồ đã tự cắt subband.', 'Doppler and charts now use a subband.')}`;
             }
             cfrElements.errorBanner.hidden = false;
         } else {
@@ -3533,7 +3569,7 @@ async function startCfrCapture(target = null) {
         const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
         if (!selectedMultiTargets || selectedMultiTargets.length === 0) {
             if (cfrElements.errorBanner) {
-                cfrElements.errorBanner.textContent = `Vui lòng chọn 1–${maxT} thiết bị trên 2.4 GHz và/hoặc 5 GHz ở danh sách bên dưới.`;
+                cfrElements.errorBanner.textContent = `${ui('Vui lòng chọn', 'Select')} 1–${maxT} ${ui('thiết bị trên 2.4 GHz và/hoặc 5 GHz ở danh sách bên dưới.', 'devices on 2.4 GHz or 5 GHz from the list below.')}`;
                 cfrElements.errorBanner.hidden = false;
             }
             if (proberElements.selectionBadge) {
@@ -3675,7 +3711,7 @@ async function startCfrCapture(target = null) {
             connectStream(true);
             if (autoProbe) loadProberStatus();
         } else {
-            cfrState.last_error = data.error || data.message || 'Lỗi khởi chạy capture';
+            cfrState.last_error = data.error || data.message || ui('Lỗi khởi chạy capture', 'Could not start capture');
             renderCfrUI();
         }
     } catch (err) {
@@ -3793,7 +3829,7 @@ function renderProberUI(data, isFullRender = true) {
         const maxT = cfrState.max_multi_targets || MAX_MULTI_TARGETS_DEFAULT;
         if (proberElements.selectionBadge) {
             if (selectedMultiTargets.length === 0) {
-                proberElements.selectionBadge.textContent = `Đa thiết bị (2.4 GHz + 5 GHz): Chưa chọn (0/${maxT})`;
+                proberElements.selectionBadge.textContent = `${ui('Đa thiết bị (2.4 GHz + 5 GHz): Chưa chọn', 'Multi-device (2.4 GHz + 5 GHz) · None selected')} (0/${maxT})`;
                 proberElements.selectionBadge.classList.remove('selected');
             } else {
                 const bandCounts = {};
@@ -3805,7 +3841,7 @@ function renderProberUI(data, isFullRender = true) {
                 proberElements.selectionBadge.classList.add('selected');
                 proberElements.selectionBadge.replaceChildren();
                 const prefix = document.createElement('span');
-                prefix.textContent = `Đã chọn ${selectedMultiTargets.length}/${maxT} TX (${bandSummary}):`;
+                prefix.textContent = `${ui('Đã chọn', 'Selected')} ${selectedMultiTargets.length}/${maxT} TX (${bandSummary}):`;
                 proberElements.selectionBadge.appendChild(prefix);
                 selectedMultiTargets.forEach((t, idx) => {
                     const pill = document.createElement('span');
@@ -3818,7 +3854,7 @@ function renderProberUI(data, isFullRender = true) {
                         const rmBtn = document.createElement('button');
                         rmBtn.type = 'button';
                         rmBtn.className = 'sel-tx-remove';
-                        rmBtn.title = `Bỏ chọn ${t.hostname || t.mac}`;
+                        rmBtn.title = `${ui('Bỏ chọn', 'Deselect')} ${t.hostname || t.mac}`;
                         rmBtn.textContent = '×';
                         rmBtn.addEventListener('click', ev => {
                             ev.stopPropagation();
@@ -4087,7 +4123,7 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                 const toggleSelection = () => {
                     if (isLockedInMulti) return;
                     if (cfrState.running) {
-                        showCfrLockNotice('Đang thu CSI cho thiết bị hiện tại. Hãy nhấn [Dừng thu] trước khi chuyển hoặc bỏ chọn thiết bị.');
+                        showCfrLockNotice(ui('Đang thu CSI cho thiết bị hiện tại. Hãy nhấn [Dừng thu] trước khi chuyển hoặc bỏ chọn thiết bị.', 'Stop CSI capture before switching or deselecting a device.'));
                         input.checked = isSelected;
                         return;
                     }
@@ -4102,7 +4138,7 @@ function renderCardsTables(cards, clients, currentTargetIp) {
                         } else {
                             if (selectedMultiTargets.length >= maxT) {
                                 if (cfrElements.errorBanner) {
-                                    cfrElements.errorBanner.textContent = `Chế độ đa thiết bị hỗ trợ chọn tối đa ${maxT} thiết bị (tổng 2.4 GHz + 5 GHz). Bỏ chọn 1 thiết bị trước khi thêm.`;
+                                    cfrElements.errorBanner.textContent = `${ui('Chế độ đa thiết bị hỗ trợ chọn tối đa', 'Select up to')} ${maxT} ${ui('thiết bị (tổng 2.4 GHz + 5 GHz). Bỏ chọn 1 thiết bị trước khi thêm.', 'devices across both bands. Deselect one before adding another.')}`;
                                     cfrElements.errorBanner.hidden = false;
                                 }
                                 input.checked = false;
@@ -4688,7 +4724,7 @@ function initSidebarQr() {
     container.innerHTML = '';
     const host = location.hostname || '192.168.5.1';
     const port = location.port ? (':' + location.port) : '';
-    const url = `${location.protocol}//${host}${port}/gioithieu`;
+    const url = `${location.protocol}//${host}${port}/gioithieu?lang=${currentLang}`;
     try {
         new QRCode(container, {
             text: url,
@@ -4772,7 +4808,7 @@ function resolveTxHostname(d, fallbackIdx) {
         ? currentProberConfig.clients.find(c => c.mac && c.mac.toUpperCase() === macU)
         : null;
     if (matched && matched.hostname) return matched.hostname;
-    return d?.mac || `Thiết bị ${fallbackIdx + 1}`;
+    return d?.mac || `${ui('Thiết bị', 'Device')} ${fallbackIdx + 1}`;
 }
 
 function getMultiTxListSnapshot(msData) {
@@ -4849,27 +4885,27 @@ function getSignalQualityMeta(rssiDbm) {
     const r = Number.isFinite(Number(rssiDbm)) ? Number(rssiDbm) : -65;
     if (r >= -50) {
         return {
-            label: 'Rất tốt',
+            label: ui('Rất tốt', 'Very good'),
             tier: 'excellent',
             normR: 0.08 + Math.max(0, Math.min(1, (-35 - r) / 15)) * 0.14
         };
     }
     if (r >= -65) {
         return {
-            label: 'Tốt',
+            label: ui('Tốt', 'Good'),
             tier: 'good',
             normR: 0.28 + ((-50 - r) / 15) * 0.22
         };
     }
     if (r >= -75) {
         return {
-            label: 'Khá',
+            label: ui('Khá', 'Fair'),
             tier: 'fair',
             normR: 0.54 + ((-65 - r) / 10) * 0.22
         };
     }
     return {
-        label: 'Yếu',
+        label: ui('Yếu', 'Weak'),
         tier: 'weak',
         normR: 0.80 + Math.max(0, Math.min(1, (-75 - r) / 15)) * 0.20
     };
@@ -4878,7 +4914,7 @@ function getSignalQualityMeta(rssiDbm) {
 function removeTargetDeviceByMac(mac) {
     if (!mac) return false;
     if (cfrState.running) {
-        showCfrLockNotice('Đang thu CSI. Hãy nhấn [Dừng thu] trước khi xóa thiết bị khỏi hàng.');
+        showCfrLockNotice(ui('Đang thu CSI. Hãy nhấn [Dừng thu] trước khi xóa thiết bị khỏi hàng.', 'Stop CSI capture before removing a device from the queue.'));
         return false;
     }
 
@@ -4986,7 +5022,7 @@ function getInspectedDeviceInfo() {
     const cli = mac ? clients.find(c => c.mac && c.mac.toLowerCase() === mac.toLowerCase()) : null;
     const txIdx = mac ? txList.findIndex(t => t.mac && t.mac.toLowerCase() === mac.toLowerCase()) : -1;
     const fallbackTag = txIdx >= 0 ? `TX${txIdx + 1}` : 'TX1';
-    const rawName = cli?.hostname || dev?.hostname || mac || 'Chưa chọn thiết bị';
+    const rawName = cli?.hostname || dev?.hostname || mac || ui('Chưa chọn thiết bị', 'No device selected');
     const alias = getDeviceAlias(mac);
     const displayName = alias || rawName;
     const band = inferBandFromClientOrIface(dev?.band || cli?.band, dev?.iface || cli?.iface) || 'Wi-Fi';
@@ -4999,8 +5035,8 @@ function previewNonCapturingDeviceByMac(mac) {
     inspectedPreviewMac = mac;
     updateDopplerKpiUI(null);
     updateStabilityUI({ link_stability_score: 0 }, false);
-    if (domElements.presenceValue) domElements.presenceValue.textContent = 'Chưa thu CSI';
-    if (domElements.presenceCaption) domElements.presenceCaption.textContent = 'Các thiết bị đang thu vẫn chạy bình thường';
+    if (domElements.presenceValue) domElements.presenceValue.textContent = ui('Chưa thu CSI', 'CSI capture off');
+    if (domElements.presenceCaption) domElements.presenceCaption.textContent = ui('Các thiết bị đang thu vẫn chạy bình thường', 'Other devices are still capturing');
     const presCard = document.getElementById('inspector-presence-card');
     if (presCard) presCard.classList.remove('is-alert');
     updateInspectorHeaderUI();
@@ -5047,7 +5083,7 @@ function focusDeviceByMac(mac, isUserManual = false) {
     } else {
         updateStabilityUI({ link_stability_score: 0 }, false);
         if (domElements.presenceValue) domElements.presenceValue.textContent = '—';
-        if (domElements.presenceCaption) domElements.presenceCaption.textContent = 'Đang nạp tín hiệu Doppler...';
+        if (domElements.presenceCaption) domElements.presenceCaption.textContent = ui('Đang nạp tín hiệu Doppler...', 'Loading Doppler signal…');
     }
     connectStream(true);
     pollDopplerHeatmap();
@@ -5065,8 +5101,8 @@ function setRadarAutoFocus(enabled) {
         btn.classList.toggle('active', radarAutoFocusEnabled);
         btn.setAttribute('aria-pressed', radarAutoFocusEnabled ? 'true' : 'false');
         btn.textContent = radarAutoFocusEnabled
-            ? '✓ Tự động lấy nét'
-            : '○ Tự động lấy nét';
+            ? ui('✓ Tự động lấy nét', '✓ Auto focus')
+            : ui('○ Tự động lấy nét', '○ Auto focus');
     }
 }
 
@@ -5103,8 +5139,8 @@ function handleNewDeviceRadarAdd(cli) {
     if (!cli || !cli.mac) return;
     if (cfrState.running) {
         showCfrLockNotice(cfrState.capture_mode === 'multi'
-            ? 'Đang thu CSI đa thiết bị. Hãy nhấn [Dừng thu] trước khi chuyển hoặc thêm thiết bị khác.'
-            : 'Đang thu CSI cho thiết bị hiện tại. Hãy nhấn [Dừng thu] trước khi chuyển sang thiết bị khác.');
+            ? ui('Đang thu CSI đa thiết bị. Hãy nhấn [Dừng thu] trước khi chuyển hoặc thêm thiết bị khác.', 'Stop multi-device capture before switching or adding devices.')
+            : ui('Đang thu CSI cho thiết bị hiện tại. Hãy nhấn [Dừng thu] trước khi chuyển sang thiết bị khác.', 'Stop CSI capture before switching devices.'));
         return;
     }
     clearCfrLockNotice();
@@ -5121,7 +5157,7 @@ function handleNewDeviceRadarAdd(cli) {
         if (!exist) {
             if (selectedMultiTargets.length >= maxT) {
                 if (cfrElements.errorBanner) {
-                    cfrElements.errorBanner.textContent = `Tối đa ${maxT} thiết bị đồng thời. Hãy bỏ bớt 1 thiết bị trước khi thêm.`;
+                    cfrElements.errorBanner.textContent = `${ui('Tối đa', 'Limit of')} ${maxT} ${ui('thiết bị đồng thời. Hãy bỏ bớt 1 thiết bị trước khi thêm.', 'simultaneous devices. Remove one before adding another.')}`;
                     cfrElements.errorBanner.hidden = false;
                 }
                 return;
@@ -5174,7 +5210,7 @@ function openDeviceRenameForm(mac) {
     const currentAlias = getDeviceAlias(mac);
     const cli = (currentProberConfig?.clients || []).find(c => c.mac && c.mac.toLowerCase() === mac.toLowerCase());
     input.value = currentAlias || '';
-    input.placeholder = `Tên mới cho ${cli?.hostname || mac} (vd: Phòng ngủ)...`;
+    input.placeholder = `${ui('Tên mới cho', 'New name for')} ${cli?.hostname || mac} ${ui('(vd: Phòng ngủ)', '(e.g. Bedroom)')}...`;
     form.hidden = false;
     input.focus();
     input.select();
@@ -5199,7 +5235,7 @@ function updateInspectorHeaderUI() {
             const prefix = info.alias ? '' : `${info.fallbackTag} · `;
             titleEl.textContent = `${prefix}${info.displayName}`;
         } else {
-            titleEl.textContent = 'Chưa chọn thiết bị';
+            titleEl.textContent = ui('Chưa chọn thiết bị', 'No device selected');
         }
     }
     if (bandEl) {
@@ -5209,10 +5245,10 @@ function updateInspectorHeaderUI() {
         if (info.mac) {
             const rssiVal = info.cli ? parseClientRssiNum(info.cli) : Number(info.dev?.rssi_comb_db);
             const rssiTxt = Number.isFinite(rssiVal) && rssiVal < 0 ? ` · RSSI: ${rssiVal} dBm` : '';
-            const origTag = info.alias && info.rawName && info.rawName !== info.alias ? `Gốc: ${info.rawName} · ` : '';
+            const origTag = info.alias && info.rawName && info.rawName !== info.alias ? `${ui('Gốc:', 'Original:')} ${info.rawName} · ` : '';
             subEl.textContent = `${origTag}MAC: ${info.mac}${info.ip ? ` · IP: ${info.ip}` : ''}${rssiTxt}`;
         } else {
-            subEl.textContent = 'Chọn một thiết bị trên Radar';
+            subEl.textContent = ui('Chọn một thiết bị trên Radar', 'Select a device on the radar');
         }
     }
     if (renameBtn) {
@@ -5231,7 +5267,7 @@ function updateInspectorHeaderUI() {
     if (queueBtn) {
         if (info.mac && !cfrState.running) {
             queueBtn.hidden = false;
-            queueBtn.textContent = isInQueue ? '× Xóa khỏi hàng' : '+ Thêm vào luồng';
+            queueBtn.textContent = isInQueue ? ui('× Xóa khỏi hàng', '× Remove from queue') : ui('+ Thêm vào luồng', '+ Add to capture');
             queueBtn.classList.toggle('is-queued', isInQueue);
             queueBtn.onclick = () => {
                 if (isInQueue) {
@@ -5263,19 +5299,19 @@ function updateInspectorHeaderUI() {
     }
     if (statusPill) {
         if (info.isPreviewOnly) {
-            statusPill.textContent = 'CHƯA THU CSI';
+            statusPill.textContent = ui('CHƯA THU CSI', 'CSI CAPTURE OFF');
             statusPill.className = 'dp-state-pill';
         } else if (!info.mac || (!cfrState.running && !info.dev)) {
-            statusPill.textContent = 'CHỜ DỮ LIỆU';
+            statusPill.textContent = ui('CHỜ DỮ LIỆU', 'WAITING FOR DATA');
             statusPill.className = 'dp-state-pill';
         } else if (isFall) {
-            statusPill.textContent = '● PHÁT HIỆN NGÃ';
+            statusPill.textContent = ui('● PHÁT HIỆN NGÃ', '● FALL DETECTED');
             statusPill.className = 'dp-state-pill is-moving';
         } else if (isMoving) {
-            statusPill.textContent = '● CÓ CHUYỂN ĐỘNG';
+            statusPill.textContent = ui('● CÓ CHUYỂN ĐỘNG', '● MOTION');
             statusPill.className = 'dp-state-pill is-moving';
         } else {
-            statusPill.textContent = '● KHÔNG CHUYỂN ĐỘNG';
+            statusPill.textContent = ui('● KHÔNG CHUYỂN ĐỘNG', '● NO MOTION');
             statusPill.className = 'dp-state-pill';
         }
     }
@@ -5307,7 +5343,7 @@ function updateInspectorHeaderUI() {
             ? txList
             : (singleMac ? [{ mac: singleMac, mac_key: singleMac.toLowerCase(), ip: cfrState.target_ip || cfrState.targetIp || '', band: latestFrame?.distance_band || '', doppler_energy_db: latestFrame?.doppler_energy_db || 0, presence_status: latestFrame?.presence_status, wave_detected: latestFrame?.wave_detected }] : []);
 
-        const pillsSig = pillItems.map((d, idx) => {
+        const pillsSig = currentLang + pillItems.map((d, idx) => {
             const mk = (d.mac_key || d.mac || '').toLowerCase();
             const moving = d.presence_status === 'human_moving' || d.wave_detected;
             const labelName = getDeviceDisplayName(d.mac, `TX${idx + 1}`);
@@ -5343,7 +5379,7 @@ function updateInspectorHeaderUI() {
                     const rmBtn = document.createElement('button');
                     rmBtn.type = 'button';
                     rmBtn.className = 'inspector-pill-remove';
-                    rmBtn.title = `Xóa ${labelName} khỏi hàng`;
+                    rmBtn.title = `${ui('Xóa', 'Remove')} ${labelName} ${ui('khỏi hàng', 'from queue')}`;
                     rmBtn.textContent = '×';
                     rmBtn.addEventListener('click', ev => {
                         ev.stopPropagation();
@@ -5434,7 +5470,7 @@ function renderTxTooltipContent(item, stateKey) {
     const meta = RADAR_STATE_META[stateKey] || RADAR_STATE_META.still;
     const dispName = getDeviceDisplayName(item.mac, item.hostname || item.ip || item.mac);
     const bandMeta = getBandDisplayMeta(item.band);
-    const energyStr = item.inCapture && item.tx ? `${Number(item.tx.doppler_energy_db || 0).toFixed(1)} dB` : 'Chưa thu';
+    const energyStr = item.inCapture && item.tx ? `${Number(item.tx.doppler_energy_db || 0).toFixed(1)} dB` : ui('Chưa thu', 'Not capturing');
     const rssiStr = Number.isFinite(item.rssi) && item.rssi < 0 ? `${item.rssi} dBm` : '—';
 
     tip.replaceChildren();
@@ -5451,7 +5487,7 @@ function renderTxTooltipContent(item, stateKey) {
     [
         ['MAC', item.mac],
         ['IP / RSSI', `${item.ip || '—'} · ${rssiStr}`],
-        ['Năng lượng', energyStr]
+        [ui('Năng lượng', 'Energy'), energyStr]
     ].forEach(([k, v]) => {
         const row = document.createElement('div');
         row.className = 'tx-tooltip-row';
@@ -5687,8 +5723,8 @@ function renderDeviceListTable(items) {
         const isFall = item.inCapture && ((item.tx && item.tx.wave_detected) || window.__fallModelAlarms?.has(item.mac_key));
         const isMoving = item.inCapture && !isFall && item.tx && item.tx.presence_status === 'human_moving';
         const stateKey = !item.inCapture ? 'offline' : isFall ? 'fall' : isMoving ? 'motion' : 'still';
-        const meta = RADAR_STATE_META[stateKey] || RADAR_STATE_META.still || { label: 'Tĩnh', color: '#22D3EE' };
-        const stateLabel = !item.inCapture ? 'Xung quanh' : meta.label;
+        const meta = RADAR_STATE_META[stateKey] || RADAR_STATE_META.still || { label: ui('Tĩnh', 'Still'), color: '#22D3EE' };
+        const stateLabel = !item.inCapture ? ui('Xung quanh', 'Nearby') : meta.label;
         const active = item.inCapture && cfrState.running && item.tx;
         const energyStr = active && Number.isFinite(Number(item.tx.doppler_energy_db)) ? `${Number(item.tx.doppler_energy_db).toFixed(1)} dB` : '—';
         const f90Val = item.tx?.doppler_f90_hz ?? item.tx?.f90_hz ?? item.tx?.doppler_velocity_mps;
@@ -5710,7 +5746,7 @@ function renderDeviceListTable(items) {
                 <td><span class="table-state-pill" style="color:${meta.color}">${stateLabel}</span></td>
                 <td>
                     <div class="table-action-group">
-                        <button type="button" class="tbl-btn" data-tbl-inspect="${item.mac_key}">Phân tích</button>
+                        <button type="button" class="tbl-btn" data-tbl-inspect="${item.mac_key}">${ui('Phân tích', 'Inspect')}</button>
                     </div>
                 </td>
             </tr>
@@ -5725,7 +5761,7 @@ function renderDeviceListTable(items) {
             const btn = document.getElementById('cfr-drawer-toggle-btn');
             if (btn) {
                 btn.setAttribute('aria-expanded', 'false');
-                btn.querySelector('span').textContent = 'Chi tiết & Danh sách ▾';
+                btn.querySelector('span').textContent = ui('Chi tiết & Danh sách ▾', 'Details & devices ▾');
             }
         };
     });
@@ -5832,7 +5868,7 @@ function renderRadarTopology() {
         : (cfrState.running && latestFrame ? 1 : 0);
 
     if (radarSvgRouterG && radarSvgRouterG.subText) {
-        const prefix = cfrState.running ? `RX · Thu CSI (${liveCount}/${staticCnt + movingCnt + fallCnt} TX)` : `RX · ${items.length} thiết bị`;
+        const prefix = cfrState.running ? `RX · ${ui('Thu CSI', 'Capturing CSI')} (${liveCount}/${staticCnt + movingCnt + fallCnt} TX)` : `RX · ${items.length} ${ui('thiết bị', 'devices')}`;
         if (radarSvgRouterG.subText.textContent !== prefix) {
             radarSvgRouterG.subText.textContent = prefix;
         }
@@ -5937,7 +5973,7 @@ function updateMultiTxWorkspaceDOM(msData) {
     }
     if (presEl) {
         if (!fusion || txList.length === 0) {
-            presEl.textContent = 'CHỜ DỮ LIỆU';
+            presEl.textContent = ui('CHỜ DỮ LIỆU', 'WAITING FOR DATA');
             presEl.className = 'motion-chip';
         } else {
             const p = formatMultiPresenceBadge({
@@ -6019,11 +6055,11 @@ function updateMultiTxWorkspaceDOM(msData) {
                         <strong data-role="name">${escapeHtml(resolveTxHostname(d, idx))}</strong>
                     </div>
                     <div class="radar-node-label-actions">
-                        <button type="button" class="radar-node-rename-btn" data-role="rename" title="Đặt tên thiết bị">✎</button>
-                        <button type="button" class="radar-node-remove-btn" data-role="remove" title="Xóa khỏi hàng">×</button>
+                        <button type="button" class="radar-node-rename-btn" data-role="rename" title="${ui('Đặt tên thiết bị', 'Rename device')}">✎</button>
+                        <button type="button" class="radar-node-remove-btn" data-role="remove" title="${ui('Xóa khỏi hàng', 'Remove from queue')}">×</button>
                     </div>
                 </div>
-                <div class="multi-tx-mini-stat" data-role="stat">0.0 dB · TĨNH</div>
+                <div class="multi-tx-mini-stat" data-role="stat">0.0 dB · ${ui('TĨNH', 'STILL')}</div>
                 <div class="multi-tx-mini-bar"><div data-role="bar" style="width:4%;background:${color}"></div></div>
             `;
             card._refs = {
@@ -6070,7 +6106,7 @@ function updateMultiTxWorkspaceDOM(msData) {
             r.tagEl.style.background = isMoving ? '#ef4444' : TX_PALETTE[idx % TX_PALETTE.length];
         }
         if (r.nameEl) r.nameEl.textContent = resolveTxHostname(d, idx);
-        if (r.statEl) r.statEl.textContent = `${dbVal.toFixed(1)} dB · ${isMoving ? 'ĐỘNG' : (d.motion_calibrated ? 'TĨNH' : 'HIỆU CHUẨN')}`;
+        if (r.statEl) r.statEl.textContent = `${dbVal.toFixed(1)} dB · ${isMoving ? ui('ĐỘNG', 'MOVING') : (d.motion_calibrated ? ui('TĨNH', 'STILL') : ui('HIỆU CHUẨN', 'CALIBRATING'))}`;
         if (r.barEl) {
             r.barEl.style.width = `${Math.max(4, Math.min(100, (dbVal / 30.0) * 100)).toFixed(1)}%`;
             r.barEl.style.background = color;
@@ -6175,8 +6211,8 @@ function initRadarAndInspectorControls() {
             drawerEl.hidden = nextHidden;
             drawerBtn.setAttribute('aria-expanded', nextHidden ? 'false' : 'true');
             drawerBtn.querySelector('span').textContent = nextHidden
-                ? 'Chi tiết & Danh sách ▾'
-                : 'Chi tiết & Danh sách ▴';
+                ? ui('Chi tiết & Danh sách ▾', 'Details & devices ▾')
+                : ui('Chi tiết & Danh sách ▴', 'Details & devices ▴');
             if (!nextHidden) renderRadarTopology();
         });
     }

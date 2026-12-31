@@ -5,7 +5,7 @@
     const button = document.createElement('button');
     button.className = 'tab-btn';
     button.dataset.view = 'fall_detection';
-    button.textContent = 'Phát hiện ngã';
+    button.textContent = ui('Phát hiện ngã', 'Fall detection');
     nav.appendChild(button);
     const panel = document.createElement('section');
     panel.id = 'fall-detection-panel';
@@ -13,7 +13,7 @@
     panel.hidden = true;
     panel.style.cssText = 'padding:0;overflow:hidden';
     const frame = document.createElement('iframe');
-    frame.title = 'Kiểm thử phát hiện ngã';
+    frame.title = ui('Kiểm thử phát hiện ngã', 'Fall detection test');
     frame.style.cssText = 'display:block;width:100%;height:calc(100vh - 150px);min-height:600px;border:0;background:#070b13';
     panel.appendChild(frame);
     main.insertBefore(panel, main.querySelector('footer'));
@@ -29,7 +29,7 @@
                 body: new URLSearchParams({mac, name, initial: initial ? '1' : '0'})
             }, 3500);
             if (!res.ok) throw new Error();
-        }).catch(() => console.warn('Chưa đồng bộ được tên thiết bị với dịch vụ cảnh báo.'));
+        }).catch(() => console.warn(ui('Chưa đồng bộ được tên thiết bị với dịch vụ cảnh báo.', 'Unable to sync device name with the alert service.')));
     }
     window.addEventListener('csi-alias-change', e => syncAlias(e.detail.mac, e.detail.name, false));
     // Keep the fall tab usable even if dashboard assets were cached separately.
@@ -91,8 +91,8 @@
         panel.hidden = false;
         fallVisible = true;
         const english = currentLang === 'en';
-        button.textContent = english ? 'Fall detection' : 'Phát hiện ngã';
-        document.getElementById('page-title').textContent = button.textContent;
+        button.firstChild.nodeValue = english ? 'Fall detection' : 'Phát hiện ngã';
+        document.getElementById('page-title').textContent = button.firstChild.nodeValue;
         document.querySelectorAll('.tab-btn').forEach(tab => {
             tab.classList.toggle('active', tab === button);
         });
@@ -100,7 +100,7 @@
             const url = new URL(window.location.href);
             url.port = '5245';
             url.pathname = '/';
-            url.search = '';
+            url.search = '?lang=' + currentLang;
             url.hash = '';
             frame.src = url.href;
         } else frame.contentWindow.postMessage('fall-show',service.origin);
@@ -124,6 +124,50 @@
     toast.style.cssText = 'position:fixed;top:16px;right:16px;z-index:9999;max-width:360px;background:#2b0d14;border:1px solid #ff4d67;color:#fff;padding:12px 14px;border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.45);font:13px/1.45 "Segoe UI",system-ui,sans-serif';
     toast.innerHTML = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px"><strong style="color:#ff7b8e">CẢNH BÁO PHÁT HIỆN NGÃ</strong><button type="button" data-close style="background:none;border:0;color:#ffd0d7;cursor:pointer;font-size:16px;line-height:1">×</button></div><div data-msg style="margin:6px 0 8px"></div><div style="display:flex;gap:8px"><button type="button" data-view style="background:#ff4d67;border:0;color:#fff;padding:5px 10px;border-radius:6px;cursor:pointer;font-weight:600">Mở tab Phát hiện ngã</button></div>';
     document.body.appendChild(toast);
+    let lastAlert = null;
+    function renderAlert() {
+        if (!lastAlert) return;
+        const {mac, score, time} = lastAlert;
+        toast.querySelector('[data-msg]').textContent =
+            `TX ${mac} · ${ui('Điểm', 'Score')} ${score} · ${ui('Lúc', 'Time')} ${time.toLocaleTimeString(ui('vi-VN', 'en-GB'))}`;
+    }
+    function syncLanguage() {
+        const label = ui('Phát hiện ngã', 'Fall detection');
+        button.firstChild.nodeValue = label;
+        frame.title = ui('Kiểm thử phát hiện ngã', 'Fall detection test');
+        if (fallVisible) document.getElementById('page-title').textContent = label;
+        toast.querySelector('strong').textContent = ui('CẢNH BÁO PHÁT HIỆN NGÃ', 'FALL ALERT');
+        toast.querySelector('[data-view]').textContent = ui('Mở tab Phát hiện ngã', 'Open fall detection');
+        toast.querySelector('[data-close]').setAttribute('aria-label', ui('Đóng', 'Close'));
+        renderAlert();
+        if (frame.hasAttribute('src')) frame.contentWindow.postMessage({lang: currentLang}, service.origin);
+    }
+    // The notifier keeps running even when the fall iframe has never been opened.
+    let languageSync = Promise.resolve();
+    function saveNotificationLanguage() {
+        const lang = currentLang;
+        languageSync = languageSync.then(async () => {
+            for (let attempt = 0; attempt < 3 && lang === currentLang; attempt++) {
+                try {
+                    const res = await fetchWithTimeout(service.origin + '/api/blynk/language', {
+                        method: 'POST', headers: {'X-Fall-Control': '1'},
+                        body: new URLSearchParams({lang})
+                    }, 3500);
+                    if (res.ok) return;
+                    if (res.status < 500) break;
+                } catch { /* The fall service may still be starting. */ }
+                if (attempt < 2) await new Promise(resolve => setTimeout(resolve, 1000));
+            }
+            if (lang === currentLang) console.warn(ui('Chưa lưu được ngôn ngữ Blynk.', 'Could not save the Blynk language.'));
+        });
+    }
+    window.addEventListener('csi-language', () => {
+        syncLanguage();
+        saveNotificationLanguage();
+    });
+    frame.addEventListener('load', syncLanguage);
+    syncLanguage();
+    saveNotificationLanguage();
     let hideTimer = 0;
     toast.querySelector('[data-close]').onclick = () => { toast.hidden = true; };
     toast.querySelector('[data-view]').onclick = () => {
@@ -187,8 +231,8 @@
                 seeded = true;
                 if (newest) {
                     const scoreStr = newest.logit ? newest.a.score.toFixed(2) : (newest.a.score * 100).toFixed(1) + '%';
-                    toast.querySelector('[data-msg]').textContent =
-                        `TX ${newest.mac} · Điểm ${scoreStr} · Lúc ${new Date(newest.a.wall_ms || Date.now()).toLocaleTimeString('vi-VN')}`;
+                    lastAlert = {mac: newest.mac, score: scoreStr, time: new Date(newest.a.wall_ms || Date.now())};
+                    renderAlert();
                     toast.hidden = false;
                     if (!fallVisible) badge.hidden = false;
                     clearTimeout(hideTimer);

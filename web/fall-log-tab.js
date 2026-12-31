@@ -54,20 +54,20 @@
     }
 
     const ACTIONS = [
-        { id: 'fall', label: 'Ngã', expectFall: true },
-        { id: 'walk_fall', label: 'Đang đi rồi ngã', expectFall: true },
-        { id: 'stand_up', label: 'Đứng lên', expectFall: false },
-        { id: 'sit_down', label: 'Ngồi xuống', expectFall: false },
-        { id: 'lie_down', label: 'Nằm xuống', expectFall: false },
-        { id: 'walk', label: 'Đi lại', expectFall: false },
-        { id: 'walk_stop', label: 'Đi rồi dừng', expectFall: false },
-        { id: 'stay_still', label: 'Ở yên', expectFall: false }
+        { id: 'fall', get label() { return ui('Ngã', 'Fall'); }, expectFall: true },
+        { id: 'walk_fall', get label() { return ui('Đang đi rồi ngã', 'Walk then fall'); }, expectFall: true },
+        { id: 'stand_up', get label() { return ui('Đứng lên', 'Stand up'); }, expectFall: false },
+        { id: 'sit_down', get label() { return ui('Ngồi xuống', 'Sit down'); }, expectFall: false },
+        { id: 'lie_down', get label() { return ui('Nằm xuống', 'Lie down'); }, expectFall: false },
+        { id: 'walk', get label() { return ui('Đi lại', 'Walk'); }, expectFall: false },
+        { id: 'walk_stop', get label() { return ui('Đi rồi dừng', 'Walk then stop'); }, expectFall: false },
+        { id: 'stay_still', get label() { return ui('Ở yên', 'Stay still'); }, expectFall: false }
     ];
     const ACTION_MAP = Object.fromEntries(ACTIONS.map(a => [a.id, a]));
 
     function gtLabel(type) {
         if (ACTION_MAP[type]) return ACTION_MAP[type].label;
-        if (type === 'non_fall') return 'Không ngã';
+        if (type === 'non_fall') return ui('Không ngã', 'No fall');
         return '—';
     }
 
@@ -81,7 +81,7 @@
     }
 
     function fmtTime(ms) {
-        return new Date(ms || Date.now()).toLocaleTimeString('vi-VN', { hour12: false });
+        return new Date(ms || Date.now()).toLocaleTimeString(ui('vi-VN', 'en-GB'), { hour12: false });
     }
 
     function fmtEnergy(event) {
@@ -94,21 +94,21 @@
     }
 
     function energyResult(event) {
-        if (event?.energy_gate === false) return 'Tắt';
-        if (event?.energy_gate && !Number.isFinite(event.energy_db)) return 'Thiếu dữ liệu';
-        return event?.energy_pass === true ? 'Đạt' : event?.energy_pass === false ? 'Dưới ngưỡng' : '—';
+        if (event?.energy_gate === false) return ui('Tắt', 'Off');
+        if (event?.energy_gate && !Number.isFinite(event.energy_db)) return ui('Thiếu dữ liệu', 'Missing data');
+        return event?.energy_pass === true ? ui('Đạt', 'Passed') : event?.energy_pass === false ? ui('Dưới ngưỡng', 'Below threshold') : '—';
     }
 
     function reasonLabel(event) {
         return ({
-            NGA: 'Báo ngã', im_lang: 'Trong 10 s sau báo ngã', luat_nhe_bo: 'Yên dưới 50%',
-            bung_yeu: 'Burst yếu', thieu_tin_hieu: 'Thiếu CSI',
-            energy_missing: 'Thiếu năng lượng', energy_low: 'Dưới 10 dB'
+            NGA: ui('Báo ngã', 'Fall alert'), im_lang: ui('Trong 10 s sau báo ngã', 'Within 10 s of previous alert'), luat_nhe_bo: ui('Yên dưới 50%', 'Still for less than 50%'),
+            bung_yeu: ui('Burst yếu', 'Weak burst'), thieu_tin_hieu: ui('Thiếu CSI', 'Missing CSI'),
+            energy_missing: ui('Thiếu năng lượng', 'Missing energy'), energy_low: ui('Dưới 10 dB', 'Below 10 dB')
         })[event.reason] || '—';
     }
 
     function profileLabel(id) {
-        if (id === 'v131t') return '1.3.1 (bản thử C1)';
+        if (id === 'v131t') return ui('1.3.1 (bản thử C1)', '1.3.1 (C1 trial)');
         return id === 'v131' ? '1.3.1' : id === 'v13_10s' ? '1.3 (10s)' : '—';
     }
 
@@ -294,7 +294,7 @@
     const button = document.createElement('button');
     button.className = 'tab-btn';
     button.dataset.view = 'fall_log';
-    button.textContent = 'Log kiểm thử';
+    button.textContent = ui('Log kiểm thử', 'Test log');
     nav.appendChild(button);
 
     const panel = document.createElement('section');
@@ -304,61 +304,61 @@
     panel.innerHTML = `
         <div class="fl-top-head">
             <div class="fl-top-title">
-                <h2>Đối chiếu Model · Kết quả cuối</h2>
-                <span class="fl-status-txt" id="fl-conn-status">Đang chờ tín hiệu</span>
+                <h2 data-en="Model output and final decision">Đối chiếu Model · Kết quả cuối</h2>
+                <span class="fl-status-txt" id="fl-conn-status" data-en="Waiting for signal">Đang chờ tín hiệu</span>
                 <span class="fl-meta-txt" id="fl-conn-meta">—</span>
             </div>
             <div class="fl-toolbar">
-                <button type="button" class="fl-btn" id="fl-btn-export">Xuất CSV</button>
-                <button type="button" class="fl-btn" id="fl-btn-clear">Xóa log</button>
+                <button type="button" class="fl-btn" id="fl-btn-export" data-en="Export CSV">Xuất CSV</button>
+                <button type="button" class="fl-btn" id="fl-btn-clear" data-en="Clear log">Xóa log</button>
             </div>
         </div>
 
         <div class="fl-hero-grid">
             <article class="fl-hero-card" id="fl-card-model">
-                <div class="fl-hero-lbl">Model (chính)</div>
+                <div class="fl-hero-lbl" data-en="Primary model">Model (chính)</div>
                 <div class="fl-hero-val" id="fl-live-model">—</div>
-                <div class="fl-hero-sub" id="fl-live-model-meta">Ngưỡng — · điểm gần nhất —</div>
+                <div class="fl-hero-sub" id="fl-live-model-meta" data-en="Threshold — · latest score —">Ngưỡng — · điểm gần nhất —</div>
             </article>
             <article class="fl-hero-card" id="fl-card-final">
-                <div class="fl-hero-lbl">Kết quả cuối cùng</div>
+                <div class="fl-hero-lbl" data-en="Final decision">Kết quả cuối cùng</div>
                 <div class="fl-hero-val" id="fl-live-final">—</div>
-                <div class="fl-hero-sub" id="fl-live-final-meta">Theo cảnh báo của bộ phát hiện ngã</div>
+                <div class="fl-hero-sub" id="fl-live-final-meta" data-en="Based on the fall detector alert">Theo cảnh báo của bộ phát hiện ngã</div>
             </article>
         </div>
 
         <section class="fl-section-card">
-            <div class="fl-section-title">Bấm đúng lúc bắt đầu động tác</div>
+            <div class="fl-section-title" data-en="Press a button when the action starts">Bấm đúng lúc bắt đầu động tác</div>
             <div class="fl-press-row" id="fl-press-row">
                 ${ACTIONS.map(a => `<button type="button" class="fl-press-btn" data-gt="${a.id}" data-expect="${a.expectFall ? 'fall' : 'non_fall'}">${a.label}</button>`).join('')}
             </div>
             <div class="fl-undo-row">
-                <button type="button" class="fl-btn" id="fl-btn-undo">Bỏ lần bấm cuối</button>
-                <span id="fl-last-press">Chưa bấm động tác nào</span>
+                <button type="button" class="fl-btn" id="fl-btn-undo" data-en="Undo last press">Bỏ lần bấm cuối</button>
+                <span id="fl-last-press" data-en="No action recorded">Chưa bấm động tác nào</span>
             </div>
         </section>
 
         <section class="fl-section-card">
             <div class="fl-section-head">
-                <div class="fl-section-title">Mức chuyển động, 30 giây gần nhất</div>
+                <div class="fl-section-title" data-en="Motion in the last 30 seconds">Mức chuyển động, 30 giây gần nhất</div>
                 <div style="display:flex;align-items:center;gap:8px">
                     <span class="fl-meta-txt" id="fl-motion-span">—</span>
-                    <select class="fl-tx-select" id="fl-tx-select" aria-label="Chọn TX hiển thị chuyển động"></select>
+                    <select class="fl-tx-select" id="fl-tx-select" aria-label="Chọn TX hiển thị chuyển động" data-en-aria-label="Choose TX for the motion chart"></select>
                 </div>
             </div>
             <canvas class="fl-motion-canvas" id="fl-motion-canvas"></canvas>
         </section>
 
         <section class="fl-section-card">
-            <div class="fl-section-title">Đếm theo lần bấm</div>
+            <div class="fl-section-title" data-en="Results by action">Đếm theo lần bấm</div>
             <div class="fl-table-wrap">
                 <table class="fl-table">
                     <thead>
                         <tr>
-                            <th>Động tác</th>
-                            <th>Cần</th>
-                            <th>Model báo ngã</th>
-                            <th>Kết quả cuối báo ngã</th>
+                            <th data-en="Action">Động tác</th>
+                            <th data-en="Expected">Cần</th>
+                            <th data-en="Model detections">Model báo ngã</th>
+                            <th data-en="Final alerts">Kết quả cuối báo ngã</th>
                         </tr>
                     </thead>
                     <tbody id="fl-count-tbody"></tbody>
@@ -367,20 +367,20 @@
         </section>
 
         <section class="fl-section-card">
-            <div class="fl-section-title">Nhật ký sự kiện (khi Model báo ngã hoặc kết thúc lượt bấm động tác)</div>
+            <div class="fl-section-title" data-en="Event log for suspected falls and completed trials">Nhật ký sự kiện (khi Model báo ngã hoặc kết thúc lượt bấm động tác)</div>
             <div class="fl-table-wrap fl-recent-scroll">
                 <table class="fl-table">
                     <thead>
                         <tr>
-                            <th>Lúc</th>
-                            <th>TX</th><th>Phiên bản</th>
+                            <th data-en="Time">Lúc</th>
+                            <th>TX</th><th data-en="Version">Phiên bản</th>
                             <th>Model</th>
-                            <th>Điểm</th>
-                            <th>Năng lượng (dB)</th>
-                            <th>Lọc năng lượng</th>
-                            <th>Yên (%)</th><th>Burst (s)</th><th>Lý do</th>
-                            <th>Kết quả cuối</th>
-                            <th>Thực tế</th>
+                            <th data-en="Score">Điểm</th>
+                            <th data-en="Energy (dB)">Năng lượng (dB)</th>
+                            <th data-en="Energy gate">Lọc năng lượng</th>
+                            <th data-en="Still (%)">Yên (%)</th><th>Burst (s)</th><th data-en="Reason">Lý do</th>
+                            <th data-en="Final decision">Kết quả cuối</th>
+                            <th data-en="Actual action">Thực tế</th>
                         </tr>
                     </thead>
                     <tbody id="fall-log-tbody"></tbody>
@@ -389,6 +389,13 @@
         </section>
     `;
     main.insertBefore(panel, main.querySelector('footer'));
+    translateLabels(panel);
+    window.addEventListener('csi-language', () => {
+        button.textContent = ui('Log kiểm thử', 'Test log');
+        if (logVisible) document.getElementById('page-title').textContent = button.textContent;
+        panel.querySelectorAll('[data-gt]').forEach(el => { el.textContent = gtLabel(el.dataset.gt); });
+        renderAll();
+    });
 
     // ------------------------------------------------------------------------
     // 3. Action Press & Export Controls
@@ -460,16 +467,18 @@
     };
 
     document.getElementById('fl-btn-export').onclick = () => {
-        const header = ['Luc','TX','Phien_ban','Model','Diem_Model','Nang_luong_dB','Loc_nang_luong','Yen_pct','Burst_s','Ly_do','Ket_qua_cuoi','Thuc_te'];
+        const header = currentLang === 'en'
+            ? ['Time','TX','Version','Model','Model_score','Energy_dB','Energy_gate','Still_pct','Burst_s','Reason','Final_decision','Actual_action']
+            : ['Luc','TX','Phien_ban','Model','Diem_Model','Nang_luong_dB','Loc_nang_luong','Yen_pct','Burst_s','Ly_do','Ket_qua_cuoi','Thuc_te'];
         const rows = state.logs.map(item => [
             fmtTime(item.wall_ms),
             item.mac || '', profileLabel(item.profile),
-            item.model_alarm ? 'Nghi nga' : 'Khong phai nga',
+            item.model_alarm ? ui('Nghi nga', 'Suspected fall') : ui('Khong phai nga', 'No fall'),
             item.model_score_str || '',
             Number.isFinite(item.energy_db) ? item.energy_db : '',
             energyResult(item),
             Number.isFinite(item.still_share) ? item.still_share * 100 : '', item.burst_s ?? '', reasonLabel(item),
-            item.final_alarm ? 'Bao nga' : (item.blocked ? 'Khong bao nga (Bi chan)' : 'Khong bao nga'),
+            item.final_alarm ? ui('Bao nga', 'Fall alert') : (item.blocked ? ui('Khong bao nga (Bi chan)', 'Blocked') : ui('Khong bao nga', 'No alert')),
             gtLabel(item.actual)
         ]);
         const csv = [header, ...rows].map(r => r.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',')).join('\n');
@@ -490,8 +499,8 @@
         const info = document.getElementById('fl-last-press');
         if (info) {
             info.textContent = last
-                ? `Lần bấm cuối: ${gtLabel(last.type)}, giây ${last.pressSessionSec.toFixed(1)}`
-                : 'Chưa bấm động tác nào';
+                ? `${ui('Lần bấm cuối:', 'Last action:')} ${gtLabel(last.type)}, ${ui('giây ', 'at ')}${last.pressSessionSec.toFixed(1)}${ui("", " s")}`
+                : ui('Chưa bấm động tác nào', 'No action recorded');
         }
     }
 
@@ -527,8 +536,8 @@
         panel.hidden = false;
         logVisible = true;
 
-        button.textContent = 'Log kiểm thử';
-        document.getElementById('page-title').textContent = 'Log kiểm thử';
+        button.textContent = ui('Log kiểm thử', 'Test log');
+        document.getElementById('page-title').textContent = ui('Log kiểm thử', 'Test log');
         document.querySelectorAll('.tab-btn').forEach(tab => {
             tab.classList.toggle('active', tab === button);
         });
@@ -695,11 +704,11 @@
 
         const rows = cur?.filtered || [];
         if (rows.length < 2) {
-            if (spanEl) spanEl.textContent = 'Đang tích lũy dữ liệu…';
+            if (spanEl) spanEl.textContent = ui('Đang tích lũy dữ liệu…', 'Collecting data…');
             ctx.fillStyle = '#64748B';
             ctx.font = '11px "Inter", sans-serif';
             ctx.textAlign = 'center';
-            ctx.fillText('Chờ dữ liệu chuyển động…', w / 2, h / 2 - 4);
+            ctx.fillText(ui('Chờ dữ liệu chuyển động…', 'Waiting for motion data…'), w / 2, h / 2 - 4);
             ctx.restore();
             return;
         }
@@ -708,7 +717,7 @@
         const tStart = tEnd - 30.0;
         const actualSpan = Math.min(30.0, Math.max(0, tEnd - Math.max(tStart, rows[0][0])));
         if (spanEl) {
-            spanEl.textContent = `Đang vẽ ${actualSpan.toFixed(1)}/30.0 giây`;
+            spanEl.textContent = `${ui('Đang vẽ', 'Showing')} ${actualSpan.toFixed(1)}/30.0 ${ui('giây', 'seconds')}`;
         }
 
         const xOf = t => padL + ((Math.max(tStart, Math.min(tEnd, t)) - tStart) / 30.0) * pw;
@@ -724,7 +733,7 @@
             ctx.lineTo(x, padT + ph);
             ctx.stroke();
             ctx.textAlign = rel === -30 ? 'left' : (rel === 0 ? 'right' : 'center');
-            ctx.fillText(rel === 0 ? 'Hiện tại' : `${rel}s`, x, padT + ph + 3);
+            ctx.fillText(rel === 0 ? ui('Hiện tại', 'Now') : `${rel}s`, x, padT + ph + 3);
         }
 
         let maxV = 0.05;
@@ -757,13 +766,13 @@
         const stEl = document.getElementById('fl-conn-status');
         const metaEl = document.getElementById('fl-conn-meta');
         if (stEl) {
-            stEl.textContent = lastPollError ? 'Mất kết nối' : (cur?.running ? 'Đang nhận tín hiệu' : 'Đã dừng');
+            stEl.textContent = lastPollError ? ui('Mất kết nối', 'Disconnected') : (cur?.running ? ui('Đang nhận tín hiệu', 'Receiving signal') : ui('Đã dừng', 'Stopped'));
             stEl.className = 'fl-status-txt' + (!lastPollError && cur?.running ? ' live' : '');
         }
         if (metaEl) {
             const sec = cur ? Math.max(0, cur.t - cur.t0).toFixed(0) : '0';
             metaEl.textContent = cur
-                ? `${cur.mac} · ${cur.rateHz ? cur.rateHz.toFixed(0) + ' gói/giây' : '—'} · phiên ${sec} giây`
+                ? `${cur.mac} · ${cur.rateHz ? cur.rateHz.toFixed(0) + ui(' gói/giây', ' packets/s') : '—'} · ${ui('phiên', 'session')} ${sec} ${ui('giây', 'seconds')}`
                 : '—';
         }
 
@@ -781,20 +790,20 @@
         }
 
         cModel.className = 'fl-hero-card ' + (cur.modelAlarm ? 'is-fall' : '');
-        document.getElementById('fl-live-model').textContent = cur.modelAlarm ? 'Nghi ngã' : cur.score == null ? 'Chờ đỉnh' : 'Không phải ngã';
+        document.getElementById('fl-live-model').textContent = cur.modelAlarm ? ui('Nghi ngã', 'Suspected fall') : cur.score == null ? ui('Chờ đỉnh', 'Waiting for peak') : ui('Không phải ngã', 'No fall');
         document.getElementById('fl-live-model-meta').textContent =
-            `Ngưỡng ${fmtScore(cur.tau, cur.logit)} · điểm gần nhất ${fmtScore(cur.score, cur.logit)}`;
+            `${ui('Ngưỡng', 'Threshold')} ${fmtScore(cur.tau, cur.logit)} · ${ui('điểm gần nhất', 'latest score')} ${fmtScore(cur.score, cur.logit)}`;
 
         cFinal.className = 'fl-hero-card ' + (cur.finalAlarm ? 'is-fall' : '');
-        document.getElementById('fl-live-final').textContent = cur.finalAlarm ? 'Báo ngã' : cur.pending ? 'Chờ xác nhận (10 s)' : 'Không báo ngã';
+        document.getElementById('fl-live-final').textContent = cur.finalAlarm ? ui('Báo ngã', 'Fall alert') : cur.pending ? ui('Chờ xác nhận (10 s)', 'Awaiting confirmation (10 s)') : ui('Không báo ngã', 'No alert');
         const meta = document.getElementById('fl-live-final-meta');
         if (Number.isFinite(cur.energyThreshold)) {
             const ev = cur.lastEvent;
             const value = ev ? fmtEnergy({ ...ev, energy_threshold_db: cur.energyThreshold }) : '—';
-            meta.textContent = `Energy Gate ${cur.gate ? 'bật' : 'tắt'} · ≥ ${cur.energyThreshold} dB (±${cur.energyRadius} s)` +
-                (ev ? ` · Lần nghi ngã gần nhất: ${value} dB · ${energyResult(ev)}` : '');
+            meta.textContent = `Energy Gate ${cur.gate ? ui('bật', 'on') : ui('tắt', 'off')} · ≥ ${cur.energyThreshold} dB (±${cur.energyRadius} s)` +
+                (ev ? ` · ${ui('Lần nghi ngã gần nhất:', 'Last suspected fall:')} ${value} dB · ${energyResult(ev)}` : '');
         } else {
-            meta.textContent = 'Theo cảnh báo của bộ phát hiện ngã';
+            meta.textContent = ui('Theo cảnh báo của bộ phát hiện ngã', 'Based on the fall detector alert');
         }
     }
 
@@ -808,7 +817,7 @@
             return `
                 <tr>
                     <td><strong>${a.label}</strong></td>
-                    <td>${a.expectFall ? 'báo' : 'không báo'}</td>
+                    <td>${a.expectFall ? ui('báo', 'Alert') : ui('không báo', 'No alert')}</td>
                     <td class="mono">${sum(list, 'modelHit')}/${list.length}</td>
                     <td class="mono">${sum(list, 'finalHit')}/${list.length}</td>
                 </tr>
@@ -817,8 +826,8 @@
 
         tbody.innerHTML = rowsHtml + `
             <tr>
-                <td><strong>Báo ngoài các lần bấm</strong></td>
-                <td>không báo</td>
+                <td><strong>${ui('Báo ngoài các lần bấm', 'Alerts outside trials')}</strong></td>
+                <td>${ui('không báo', 'No alert')}</td>
                 <td class="mono">${state.outside.model}</td>
                 <td class="mono">${state.outside.final}</td>
             </tr>
@@ -829,7 +838,7 @@
         const tbody = document.getElementById('fall-log-tbody');
         if (!tbody) return;
         if (!state.logs.length) {
-            tbody.innerHTML = '<tr><td colspan="12" style="text-align:center;color:#64748B;padding:20px">Chưa có dữ liệu chuyển động.</td></tr>';
+            tbody.innerHTML = ui('<tr><td colspan="12" style="text-align:center;color:#64748B;padding:20px">Chưa có dữ liệu chuyển động.</td></tr>', '<tr><td colspan="12" style="text-align:center;color:#64748B;padding:20px">No motion data yet.</td></tr>');
             return;
         }
         tbody.innerHTML = state.logs.map(item => `
@@ -837,14 +846,14 @@
                 <td class="mono">${fmtTime(item.wall_ms)}</td>
                 <td class="mono">${/^[0-9A-F:]{17}$/.test(item.mac) ? item.mac : '—'}</td>
                 <td>${profileLabel(item.profile)}</td>
-                <td class="${item.model_alarm ? 'fl-txt-fall' : 'fl-txt-muted'}">${item.model_alarm ? 'Nghi ngã' : 'Không phải ngã'}</td>
+                <td class="${item.model_alarm ? 'fl-txt-fall' : 'fl-txt-muted'}">${item.model_alarm ? ui('Nghi ngã', 'Suspected fall') : ui('Không phải ngã', 'No fall')}</td>
                 <td class="mono">${item.model_score_str || '—'}</td>
                 <td class="mono">${fmtEnergy(item)}</td>
                 <td class="${item.energy_gate && item.energy_pass === false ? 'fl-txt-warn' : ''}">${energyResult(item)}</td>
                 <td>${Number.isFinite(item.still_share) ? (100 * item.still_share).toFixed(1) : '—'}</td>
                 <td>${Number.isFinite(item.burst_s) ? item.burst_s.toFixed(1) : '—'}</td>
                 <td>${reasonLabel(item)}</td>
-                <td class="${item.final_alarm ? 'fl-txt-fall' : (item.blocked ? 'fl-txt-warn' : 'fl-txt-muted')}">${item.final_alarm ? 'Báo ngã' : (item.blocked ? 'Không (Bị chặn)' : 'Không báo ngã')}</td>
+                <td class="${item.final_alarm ? 'fl-txt-fall' : (item.blocked ? 'fl-txt-warn' : 'fl-txt-muted')}">${item.final_alarm ? ui('Báo ngã', 'Fall alert') : (item.blocked ? ui('Không (Bị chặn)', 'Blocked') : ui('Không báo ngã', 'No alert'))}</td>
                 <td class="${item.actual ? (isFallAction(item.actual) ? 'fl-txt-fall' : 'fl-txt-pass') : 'fl-txt-muted'}">${gtLabel(item.actual)}</td>
             </tr>
         `).join('');
